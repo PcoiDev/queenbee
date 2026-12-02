@@ -42,6 +42,7 @@ mod natro;
 mod rdp;
 mod rdpwrapkit;
 mod registry;
+mod revolution;
 mod sessions;
 mod shared;
 mod shell;

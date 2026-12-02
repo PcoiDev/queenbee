@@ -8,7 +8,9 @@
 //! 4. restarts the macro if it crashes;
 //! 5. obeys Queenbee's orders (restart / stop the macro, sign out);
 //! 6. writes its status every 2 seconds so Queenbee can show it;
-//! 7. keeps the session light: only Roblox and the macro (`light.rs`).
+//! 7. keeps the session light: only Roblox and the macro (`light.rs`);
+//! 8. applies the Revolution Macro settings Queenbee sends, and shows it
+//!    this bee's movement profiles (`revolution.rs`).
 
 use std::path::Path;
 use std::thread::JoinHandle;
@@ -24,8 +26,8 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::w;
 
 use crate::jobs::{self, BeeJob, MacroJob};
-use crate::light;
 use crate::shared::{self, AgentCommand, AgentStatus, Plan};
+use crate::{light, revolution};
 
 /// Bee Swarm Simulator, opened through the Roblox protocol.
 const BEE_SWARM_LINK: &str = "roblox://experiences/start?placeId=1537690962";
@@ -63,8 +65,14 @@ pub fn run() -> anyhow::Result<()> {
     agent.on_session_start();
     let started = Instant::now();
     let mut lightened_again = false;
+    let mut turns: u32 = 0;
 
     loop {
+        // About once a minute: Queenbee can read this bee's profiles.
+        if turns.is_multiple_of(30) {
+            revolution::mirror_profiles(&agent.user, &appdata());
+        }
+        turns = turns.wrapping_add(1);
         agent.watch_install();
         if !lightened_again && started.elapsed() >= LIGHTEN_AGAIN_AFTER {
             lightened_again = true;
@@ -143,6 +151,8 @@ impl Agent {
             // Slow and nothing waits for it: its own thread, never joined.
             std::thread::spawn(light::remove_apps);
         }
+        // Settings sent while the bee was off: before the macro starts.
+        self.apply_revolution_settings();
         let Some(plan) = self.plan() else { return };
         if (plan.start_macro || plan.open_roblox) && !roblox_installed() {
             // Takes a minute or two: done in the background, the rest waits.
@@ -219,19 +229,11 @@ impl Agent {
                 self.stop_macro();
                 self.message = "Macro stopped.".into();
             }
-            AgentCommand::ExportSettings => {
-                self.message = match shared::revolution_export(&appdata()) {
-                    Ok(()) => "Revolution Macro settings exported to the Drop folder.".into(),
-                    Err(e) => format!("Cannot export the settings: {e:#}"),
-                };
-            }
             AgentCommand::ImportSettings => {
+                // Revolution writes its settings back when it runs: close it.
                 let was_running = self.wanted;
                 self.stop_macro();
-                self.message = match shared::revolution_import(&appdata()) {
-                    Ok(()) => "Revolution Macro settings imported.".into(),
-                    Err(e) => format!("Cannot import the settings: {e:#}"),
-                };
+                self.apply_revolution_settings();
                 if was_running {
                     self.start_macro();
                 }
@@ -246,6 +248,16 @@ impl Agent {
                     WTSLogoffSession(Some(WTS_CURRENT_SERVER_HANDLE), WTS_CURRENT_SESSION, false)
                 };
             }
+        }
+    }
+
+    /// Applies the Revolution settings Queenbee sent, if any (the macro
+    /// must be stopped).
+    fn apply_revolution_settings(&mut self) {
+        match revolution::apply_incoming(&self.user, &appdata()) {
+            Ok(true) => self.message = "Revolution Macro settings applied.".into(),
+            Ok(false) => {}
+            Err(e) => self.message = format!("Cannot apply the Revolution settings: {e:#}"),
         }
     }
 

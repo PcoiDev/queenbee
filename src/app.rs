@@ -8,18 +8,18 @@
 //!
 //! Layout (a fixed-size window):
 //! ```text
-//! ┌ Hive · Bee · Macro · System ─────────────────── New bee ┐
+//! ┌ Hive · Macro · System ────────────────────────── New bee ┐
 //! │ page of the selected tab                              │
-//! │   Bee and Macro pages: sections on the left,          │
-//! │   bee picker on the right                             │
+//! │   Macro page: sections on the left, bee picker right  │
 //! ├───────────────────────────────────────────────────────┤
 //! │ ▶ Start all F1  ⏸ Pause all F2  ■ Stop all F3   2 of 3 │
 //! └───────────────────────────────────────────────────────┘
 //! ```
-//! - Hive: every bee at a glance, with an on/off switch each; click one to
-//!   open its settings;
-//! - Bee: the selected bee's settings, saved as you change them;
-//! - Macro: the selected bee's Natro settings, applied live;
+//! - Hive: running bees and memory at a glance, then every bee with an
+//!   on/off switch; click one to open its settings right under it (saved
+//!   as you change them);
+//! - Macro: the selected bee's Natro settings (applied live), or its
+//!   Revolution presets and the copy window;
 //! - System: macro locations, RDPWrapKit, folders.
 //!
 //! Opening or closing a session freezes the PC for about a second (Windows
@@ -28,7 +28,7 @@
 //! warns first if your own Roblox or Discord runs.
 //!
 //! Dialogs: New bee, delete confirmation, freeze warning, Windows password,
-//! RDPWrapKit, close confirmation. Right-click menus on the bees and on the
+//! RDPWrapKit, close confirmation, copy Revolution settings. Right-click menus on the bees and on the
 //! empty part of a page.
 
 use std::cell::RefCell;
@@ -48,6 +48,7 @@ use crate::config::{self, Bee, Config, MacroKind, RESOLUTIONS, ThemeChoice};
 use crate::ini::Setting;
 use crate::natro::OwnerCheck;
 use crate::rdpwrapkit::{self, InstallEvent};
+use crate::revolution::{self, Location, Parts, Summary};
 use crate::sessions::{self, Session, SessionState};
 use crate::shared::{self, AgentCommand, AgentStatus};
 use crate::{admin, credentials, jobs, natro, rdp, registry, shell};
@@ -56,7 +57,7 @@ use crate::{admin, credentials, jobs, natro, rdp, registry, shell};
 mod ui {
     slint::include_modules!();
 }
-use ui::{App, AppWindow, BeeRow, NatroCopy, Tone};
+use ui::{App, AppWindow, BeeRow, CopyTarget, NatroCopy, PresetRow, Tone};
 
 const NATRO_DOWNLOAD_URL: &str = "https://github.com/NatroTeam/NatroMacro/releases";
 /// How often session and macro states are read again.
@@ -79,13 +80,12 @@ fn key(user: &str) -> String {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
     Hive,
-    Bee,
     Macro,
     System,
 }
 
 impl Page {
-    const ALL: [Page; 4] = [Page::Hive, Page::Bee, Page::Macro, Page::System];
+    const ALL: [Page; 3] = [Page::Hive, Page::Macro, Page::System];
 
     /// Position in `ALL` (and of its tab).
     fn index(self) -> usize {
@@ -95,7 +95,6 @@ impl Page {
     fn label(self) -> &'static str {
         match self {
             Page::Hive => "Hive",
-            Page::Bee => "Bee",
             Page::Macro => "Macro",
             Page::System => "System",
         }
@@ -200,6 +199,48 @@ pub struct QueenbeeApp {
     /// again from scratch" (text boxes typed in keep their own text).
     natro_visible: Vec<usize>,
     natro_reset: bool,
+    /// The selected bee's Revolution settings, read again every few seconds.
+    revolution_view: Option<RevolutionView>,
+}
+
+/// What a Revolution bee's settings hold, as last read.
+struct RevolutionView {
+    user: String,
+    read_at: Instant,
+    summary: Option<Summary>,
+    /// Settings sent while the bee was off.
+    pending: bool,
+}
+
+/// A place Revolution settings can be copied from or to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Spot {
+    /// Your own Revolution Macro.
+    Pc,
+    Bee(String),
+    /// A saved export, by name.
+    Export(String),
+    /// A new saved export, named in the window (only as a target).
+    NewExport,
+}
+
+/// The copy window.
+struct CopyForm {
+    sources: Vec<Spot>,
+    source: usize,
+    /// Where it can go, ticked or not, with a word about each.
+    targets: Vec<CopyChoice>,
+    /// What the source holds, or why it can't be read.
+    summary: Result<Summary, String>,
+    parts: Parts,
+    export_name: String,
+    error: Option<String>,
+}
+
+struct CopyChoice {
+    spot: Spot,
+    on: bool,
+    note: String,
 }
 
 /// RDPWrapKit installation steps.
@@ -225,7 +266,12 @@ enum Dialog {
         dont_ask: bool,
     },
     /// Closing Queenbee while bees are on.
-    Quit { stop: bool, dont_ask: bool },
+    Quit {
+        stop: bool,
+        dont_ask: bool,
+    },
+    /// Copy Revolution Macro settings.
+    Copy(Box<CopyForm>),
 }
 
 struct NewBeeForm {
@@ -327,12 +373,12 @@ enum Action {
     Delete(String),
     Password(String),
     OpenFolder(PathBuf),
-    /// Revolution Macro settings: bee -> Drop folder.
-    RevolutionExport(String),
-    /// Revolution Macro settings: Drop folder -> bee.
-    RevolutionImport(String),
-    /// Revolution Macro settings: this PC -> Drop folder -> bee.
-    RevolutionFromPc(String),
+    /// Open the copy window for Revolution settings: from this bee
+    /// (`from`), or to this bee (`to`).
+    CopyRevolution {
+        from: Option<String>,
+        to: Option<String>,
+    },
     ApplyNatro,
     UndoNatro,
     /// Copy your Natro folder again into the bee's own copy.
@@ -379,6 +425,7 @@ impl QueenbeeApp {
             form_changed: false,
             natro_visible: Vec::new(),
             natro_reset: false,
+            revolution_view: None,
         };
         app.reload_config();
         app.selected = app.config.bees.first().map(|bee| key(&bee.windows_user));
@@ -547,10 +594,7 @@ impl QueenbeeApp {
                 if status.roblox_running {
                     ("In Bee Swarm Simulator".into(), Tone::Normal)
                 } else {
-                    (
-                        "Macro running, Roblox not open yet".into(),
-                        Tone::Secondary,
-                    )
+                    ("Macro running, Roblox not open yet".into(), Tone::Secondary)
                 }
             }
             (Some(status), _) if status.macro_running => (status.message.clone(), Tone::Normal),
@@ -754,15 +798,7 @@ impl QueenbeeApp {
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = Command::new("explorer.exe").arg(dir).spawn();
             }
-            Action::RevolutionExport(user) => self.revolution_order(&user, AgentCommand::ExportSettings),
-            Action::RevolutionImport(user) => self.revolution_order(&user, AgentCommand::ImportSettings),
-            Action::RevolutionFromPc(user) => {
-                let appdata = std::env::var_os("APPDATA").unwrap_or_default();
-                match shared::revolution_export(std::path::Path::new(&appdata)) {
-                    Ok(()) => self.revolution_order(&user, AgentCommand::ImportSettings),
-                    Err(e) => self.set_status(format!("Cannot read this PC's settings: {e:#}"), true),
-                }
-            }
+            Action::CopyRevolution { from, to } => self.open_copy(from, to),
             Action::OpenPage(user, page) => {
                 self.perform(Action::Select(user));
                 self.perform(Action::Show(page));
@@ -1270,15 +1306,239 @@ impl QueenbeeApp {
         }
     }
 
-    /// Asks a running bee to export or import its Revolution Macro settings.
-    fn revolution_order(&mut self, user: &str, command: AgentCommand) {
-        if self.agent_status(user).is_none() {
-            self.set_status(format!("Start {user} first: its session must be open."), true);
+    // ----- Revolution Macro settings -----
+
+    fn spot_label(spot: &Spot) -> String {
+        match spot {
+            Spot::Pc => "Your PC".into(),
+            Spot::Bee(user) => user.clone(),
+            Spot::Export(name) => format!("Saved: {name}"),
+            Spot::NewExport => "New saved export".into(),
+        }
+    }
+
+    /// Where a place keeps its settings (`None`: your Revolution isn't set,
+    /// or a new export).
+    fn spot_location(&self, spot: &Spot) -> Option<Location> {
+        match spot {
+            Spot::Pc => self
+                .config
+                .general
+                .revolution_exe
+                .as_deref()
+                .map(revolution::pc_location),
+            Spot::Bee(user) => Some(revolution::bee_location(user)),
+            Spot::Export(name) => Some(revolution::export_location(name)),
+            Spot::NewExport => None,
+        }
+    }
+
+    fn revolution_bees(&self) -> Vec<String> {
+        self.config
+            .bees
+            .iter()
+            .filter(|bee| bee.roblox.macro_kind == MacroKind::Revolution)
+            .map(|bee| bee.windows_user.clone())
+            .collect()
+    }
+
+    /// Opens the copy window: from `from` (a bee) or your PC, to `to`.
+    fn open_copy(&mut self, from: Option<String>, to: Option<String>) {
+        let mut sources = Vec::new();
+        if self.config.general.revolution_exe.is_some() {
+            sources.push(Spot::Pc);
+        }
+        sources.extend(self.revolution_bees().into_iter().map(Spot::Bee));
+        sources.extend(revolution::saved_exports().into_iter().map(Spot::Export));
+        if sources.is_empty() {
+            self.set_status("Choose RevolutionMacro.exe in the System tab first.", true);
             return;
         }
-        match shared::send_command(user, command) {
-            Ok(()) => self.set_status("Done in a few seconds (see the Drop folder).", false),
-            Err(e) => self.set_status(format!("{e:#}"), true),
+        let wanted = from.map(Spot::Bee);
+        let source = wanted
+            .and_then(|spot| sources.iter().position(|s| *s == spot))
+            .unwrap_or(0);
+        let ticked: Vec<Spot> = to.map(Spot::Bee).into_iter().collect();
+        let mut form = CopyForm {
+            targets: self.copy_targets(&sources[source], &ticked),
+            summary: Err(String::new()),
+            parts: Parts::default(),
+            export_name: revolution::clean_export_name(
+                &Self::spot_label(&sources[source]).replace("Saved: ", ""),
+            ),
+            error: None,
+            sources,
+            source,
+        };
+        form.summary = self.copy_summary(&form);
+        self.dialog = Some(Dialog::Copy(Box::new(form)));
+        self.form_changed = true;
+    }
+
+    /// Where settings from `source` can go: the other Revolution bees, your
+    /// PC, a new export. `ticked` stay ticked.
+    fn copy_targets(&self, source: &Spot, ticked: &[Spot]) -> Vec<CopyChoice> {
+        let mut spots: Vec<Spot> = self.revolution_bees().into_iter().map(Spot::Bee).collect();
+        if self.config.general.revolution_exe.is_some() {
+            spots.push(Spot::Pc);
+        }
+        spots.push(Spot::NewExport);
+        spots
+            .into_iter()
+            .filter(|spot| spot != source)
+            .map(|spot| {
+                let note = match &spot {
+                    Spot::Bee(user) if revolution::pending(user) => {
+                        "settings already waiting".into()
+                    }
+                    Spot::Bee(user) if self.agent_status(user).is_some() => {
+                        "on: applied now, its macro restarts".into()
+                    }
+                    Spot::Bee(_) => "off: applied when it starts".into(),
+                    Spot::Pc if !jobs::running_here(&[revolution::EXE_NAME]).is_empty() => {
+                        "close your Revolution first".into()
+                    }
+                    Spot::Pc => "your own Revolution Macro".into(),
+                    _ => "in the Drop folder".into(),
+                };
+                CopyChoice {
+                    on: ticked.contains(&spot),
+                    spot,
+                    note,
+                }
+            })
+            .collect()
+    }
+
+    fn copy_summary(&self, form: &CopyForm) -> Result<Summary, String> {
+        let spot = &form.sources[form.source];
+        let location = self
+            .spot_location(spot)
+            .ok_or_else(|| "Choose RevolutionMacro.exe in the System tab first.".to_owned())?;
+        revolution::summary(&location).map_err(|_| match spot {
+            Spot::Bee(user) => {
+                format!("{user} has no Revolution settings yet: they appear after its first start.")
+            }
+            _ => "No Revolution settings here yet: start Revolution once.".to_owned(),
+        })
+    }
+
+    /// Another source was picked in the copy window.
+    fn copy_source_changed(&mut self, index: usize) {
+        let Some(Dialog::Copy(mut form)) = self.dialog.take() else {
+            return;
+        };
+        if index < form.sources.len() && index != form.source {
+            form.source = index;
+            let ticked: Vec<Spot> = form
+                .targets
+                .iter()
+                .filter(|choice| choice.on)
+                .map(|choice| choice.spot.clone())
+                .collect();
+            form.targets = self.copy_targets(&form.sources[index], &ticked);
+            form.summary = self.copy_summary(&form);
+            form.error = None;
+        }
+        self.dialog = Some(Dialog::Copy(form));
+    }
+
+    /// Does the copy. `false` = something failed: the window stays open
+    /// and says what.
+    fn copy_revolution(&mut self, form: &mut CopyForm) -> bool {
+        let Some(from) = self.spot_location(&form.sources[form.source]) else {
+            form.error = Some("Choose RevolutionMacro.exe in the System tab first.".into());
+            return false;
+        };
+        let chosen: Vec<Spot> = form
+            .targets
+            .iter()
+            .filter(|choice| choice.on)
+            .map(|choice| choice.spot.clone())
+            .collect();
+        if chosen.iter().any(|spot| *spot != Spot::NewExport) && !form.parts.any() {
+            form.error = Some("Tick at least one thing to copy.".into());
+            return false;
+        }
+        let (mut done, mut errors) = (Vec::new(), Vec::new());
+        for spot in chosen {
+            let result = match &spot {
+                Spot::Bee(user) => self
+                    .send_revolution(&from, user, form.parts)
+                    .map(|now| format!("{user} ({})", if now { "now" } else { "when it starts" })),
+                Spot::Pc if !jobs::running_here(&[revolution::EXE_NAME]).is_empty() => {
+                    Err(anyhow::anyhow!("close your Revolution Macro first"))
+                }
+                Spot::Pc => match self.spot_location(&Spot::Pc) {
+                    Some(to) => {
+                        revolution::apply(&from, &to, form.parts).map(|()| "your PC".to_owned())
+                    }
+                    None => continue,
+                },
+                Spot::NewExport => {
+                    let name = revolution::clean_export_name(&form.export_name);
+                    revolution::save_export(&from, &name).map(|()| format!("export \"{name}\""))
+                }
+                Spot::Export(_) => continue,
+            };
+            match result {
+                Ok(text) => done.push(text),
+                Err(e) => errors.push(format!("{}: {e:#}", Self::spot_label(&spot))),
+            }
+        }
+        if !done.is_empty() {
+            self.set_status(
+                format!("Revolution settings copied to {}.", done.join(", ")),
+                false,
+            );
+        }
+        if errors.is_empty() {
+            self.revolution_view = None; // read again
+            true
+        } else {
+            form.error = Some(errors.join("\n"));
+            false
+        }
+    }
+
+    /// Sends settings to a bee; `Ok(true)` if it applies them now (on).
+    fn send_revolution(&self, from: &Location, user: &str, parts: Parts) -> anyhow::Result<bool> {
+        if !shared::bee_dir(user).exists() {
+            anyhow::bail!("start it once first");
+        }
+        revolution::send_to_bee(from, user, parts)?;
+        if self.agent_status(user).is_some() {
+            shared::send_command(user, AgentCommand::ImportSettings)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Reads the selected Revolution bee's settings again if they are a few
+    /// seconds old (the bee may have changed them).
+    fn refresh_revolution_view(&mut self) {
+        let Some(bee) = self.selected_bee() else {
+            self.revolution_view = None;
+            return;
+        };
+        if bee.roblox.macro_kind != MacroKind::Revolution {
+            self.revolution_view = None;
+            return;
+        }
+        let user = key(&bee.windows_user);
+        let fresh = self.revolution_view.as_ref().is_some_and(|view| {
+            view.user == user && view.read_at.elapsed() < Duration::from_secs(3)
+        });
+        if !fresh {
+            // Settings from the time every bee shared one copy: now its own.
+            let _ = revolution::adopt_shared_settings(&user);
+            self.revolution_view = Some(RevolutionView {
+                summary: revolution::summary(&revolution::bee_location(&user)).ok(),
+                pending: revolution::pending(&user),
+                user,
+                read_at: Instant::now(),
+            });
         }
     }
 
@@ -1315,7 +1575,12 @@ impl QueenbeeApp {
         if !self.config.general.stop_bees_on_close {
             return;
         }
-        for bee in self.config.bees.iter().filter(|bee| self.state(bee).is_on()) {
+        for bee in self
+            .config
+            .bees
+            .iter()
+            .filter(|bee| self.state(bee).is_on())
+        {
             let _ = shared::send_command(&bee.windows_user, AgentCommand::SignOut);
         }
     }
@@ -1396,7 +1661,11 @@ impl QueenbeeApp {
             }
             "select" => Action::Select(user),
             "show" => Action::Show(Page::ALL.get(number).copied().unwrap_or(Page::Hive)),
-            "bee-settings" => Action::OpenPage(user, Page::Bee),
+            "bee-settings" => {
+                // Its settings open under its row in the Hive.
+                ui.global::<App>().set_hive_open(true);
+                Action::OpenPage(user, Page::Hive)
+            }
             "macro-settings" => Action::OpenPage(user, Page::Macro),
             "start" => Action::Start(user),
             "pause" => Action::Pause(user),
@@ -1410,15 +1679,30 @@ impl QueenbeeApp {
             "open-natro" => Action::OpenFolder(shared::natro_dir(&user)),
             "open-backups" => Action::OpenFolder(shared::backups_dir(&user)),
             "open-drop" => Action::OpenFolder(shared::drop_dir()),
-            "open-rev-export" => Action::OpenFolder(shared::revolution_export_dir()),
+            "open-rev-exports" => Action::OpenFolder(revolution::exports_dir()),
             "open-shared" => Action::OpenFolder(shared::root()),
             "open-app-dir" => match config::app_dir() {
                 Ok(dir) => Action::OpenFolder(dir),
                 Err(_) => return,
             },
-            "rev-export" => Action::RevolutionExport(user),
-            "rev-import" => Action::RevolutionImport(user),
-            "rev-from-pc" => Action::RevolutionFromPc(user),
+            "rev-copy-to" => Action::CopyRevolution {
+                from: None,
+                to: Some(user),
+            },
+            "rev-copy-from" => Action::CopyRevolution {
+                from: Some(user),
+                to: None,
+            },
+            "rc-source" => return self.copy_source_changed(number),
+            "rc-target" => {
+                if let Some(Dialog::Copy(form)) = &mut self.dialog
+                    && let Some(choice) = form.targets.get_mut(number)
+                {
+                    choice.on = !choice.on;
+                    form.error = None;
+                }
+                return;
+            }
             "update-natro" => Action::UpdateNatro(user),
             "fix-natro" => Action::FixNatro(user),
             "apply-natro" => Action::ApplyNatro,
@@ -1545,6 +1829,19 @@ impl QueenbeeApp {
                     self.save_config();
                 }
                 self.perform(action);
+            }
+            ("copy", Some(Dialog::Copy(mut form))) => {
+                form.parts = Parts {
+                    presets: g.get_rc_p_presets(),
+                    app: g.get_rc_p_app(),
+                    hotbar: g.get_rc_p_hotbar(),
+                    accounts: g.get_rc_p_accounts(),
+                    profiles: g.get_rc_p_profiles(),
+                };
+                form.export_name = g.get_rc_export_name().into();
+                if !self.copy_revolution(&mut form) {
+                    self.dialog = Some(Dialog::Copy(form));
+                }
             }
             ("quit", Some(Dialog::Quit { .. })) => {
                 self.config.general.stop_bees_on_close = g.get_quit_stop();
@@ -1688,7 +1985,10 @@ impl QueenbeeApp {
             .map(|status| status.memory_used_mb)
             .sum();
         g.set_page(self.page.index() as i32);
-        update_model(&models.bees, bees.iter().map(|bee| self.bee_row(bee)).collect());
+        update_model(
+            &models.bees,
+            bees.iter().map(|bee| self.bee_row(bee)).collect(),
+        );
         update_model(
             &models.names,
             bees.iter().map(|bee| s(&bee.windows_user)).collect(),
@@ -1699,7 +1999,11 @@ impl QueenbeeApp {
             .as_ref()
             .and_then(|user| bees.iter().position(|bee| &key(&bee.windows_user) == user));
         g.set_selected_index(selected_index.map_or(-1, |i| i as i32));
-        g.set_selected_user(selected.as_ref().map_or_else(SharedString::new, |bee| s(&bee.windows_user)));
+        g.set_selected_user(
+            selected
+                .as_ref()
+                .map_or_else(SharedString::new, |bee| s(&bee.windows_user)),
+        );
         g.set_running_text(
             match bees.len() {
                 0 => "No bees yet".to_owned(),
@@ -1753,9 +2057,14 @@ impl QueenbeeApp {
         // ----- Hive: memory of all the bees, against this PC's -----
         let allowed_mb: u64 = bees.iter().map(|bee| u64::from(bee.memory_limit_mb)).sum();
         let total = self.total_ram_mb.max(1) as f32;
-        g.set_memory_text(
-            format!("{} of {}", gigabytes(used_mb), gigabytes(self.total_ram_mb)).into(),
-        );
+        g.set_stat_running(format!("{running} of {}", bees.len()).into());
+        g.set_stat_used(gigabytes(used_mb).into());
+        g.set_stat_total(format!("of {}", gigabytes(self.total_ram_mb)).into());
+        g.set_stat_allowed(if allowed_mb == 0 {
+            "No limits".into()
+        } else {
+            gigabytes(allowed_mb).into()
+        });
         g.set_mem_used(used_mb as f32 / total);
         g.set_mem_allowed(allowed_mb as f32 / total);
         g.set_mem_warning(allowed_mb as f32 > total * 0.9);
@@ -1781,7 +2090,12 @@ impl QueenbeeApp {
             let b = &edit.bee;
             g.set_b_roblox(s(&b.roblox.username));
             g.set_b_notes(s(&b.roblox.notes));
-            g.set_b_macro(MacroKind::ALL.iter().position(|k| *k == b.roblox.macro_kind).unwrap_or(0) as i32);
+            g.set_b_macro(
+                MacroKind::ALL
+                    .iter()
+                    .position(|k| *k == b.roblox.macro_kind)
+                    .unwrap_or(0) as i32,
+            );
             g.set_b_start_macro(b.start_macro);
             g.set_b_open_roblox(b.open_roblox);
             let res = RESOLUTIONS
@@ -1790,6 +2104,28 @@ impl QueenbeeApp {
             g.set_b_res(res.map_or(-1, |i| i as i32));
             g.set_b_memory(b.memory_limit_mb as i32);
         }
+
+        // ----- Revolution settings of the selected bee -----
+        self.refresh_revolution_view();
+        let view = self.revolution_view.as_ref();
+        let summary = view.and_then(|view| view.summary.as_ref());
+        g.set_r_pending(view.is_some_and(|view| view.pending));
+        g.set_r_has_settings(summary.is_some());
+        update_model(
+            &models.presets,
+            summary.map(preset_rows).unwrap_or_default(),
+        );
+        g.set_r_line(s(&match summary {
+            Some(summary) if !summary.presets.is_empty() => {
+                let names: Vec<&str> = summary.presets.iter().map(|p| p.name.as_str()).collect();
+                format!("{} preset(s): {}", names.len(), names.join(", "))
+            }
+            Some(_) => "No presets yet".to_owned(),
+            None => "No settings yet: Revolution creates them at its first start".to_owned(),
+        }));
+        g.set_r_profiles(s(&summary
+            .map(|s| s.profiles.join(", "))
+            .unwrap_or_default()));
 
         // ----- Natro settings (Macro page) -----
         let natro_shown = self.page == Page::Macro
@@ -1806,7 +2142,11 @@ impl QueenbeeApp {
             match &editor.rows {
                 Ok(rows) => {
                     let filter = editor.search.trim().to_lowercase();
-                    let section = editor.sections.get(editor.section).cloned().unwrap_or_default();
+                    let section = editor
+                        .sections
+                        .get(editor.section)
+                        .cloned()
+                        .unwrap_or_default();
                     let visible: Vec<usize> = rows
                         .iter()
                         .enumerate()
@@ -1840,7 +2180,9 @@ impl QueenbeeApp {
                     g.set_n_loaded(true);
                     g.set_n_error(SharedString::new());
                     g.set_n_changed(
-                        rows.iter().filter(|row| row.setting.value != row.original).count() as i32,
+                        rows.iter()
+                            .filter(|row| row.setting.value != row.original)
+                            .count() as i32,
                     );
                     if self.natro_reset || visible != self.natro_visible {
                         // New text boxes: the old ones may hold typed text.
@@ -1854,7 +2196,11 @@ impl QueenbeeApp {
                 Err(error) => {
                     g.set_n_loaded(false);
                     // Any other problem (unreadable file…) is worth showing.
-                    let shown = if error.contains("doesn't exist yet") { "" } else { error };
+                    let shown = if error.contains("doesn't exist yet") {
+                        ""
+                    } else {
+                        error
+                    };
                     g.set_n_error(s(shown));
                     g.set_n_changed(0);
                     models.natro.set_vec(Vec::new());
@@ -1918,6 +2264,7 @@ impl QueenbeeApp {
             Some(Dialog::Delete { .. }) => "delete",
             Some(Dialog::SessionWarning { .. }) => "warn",
             Some(Dialog::Quit { .. }) => "quit",
+            Some(Dialog::Copy(_)) => "copy",
         }));
         g.set_password_open(self.password_dialog.is_some());
         g.set_install_open(matches!(self.install, Install::Confirming));
@@ -1929,7 +2276,12 @@ impl QueenbeeApp {
                     g.set_nb_user(s(&form.user));
                     g.set_nb_password(SharedString::new());
                     g.set_nb_roblox(s(&form.roblox));
-                    g.set_nb_macro(MacroKind::ALL.iter().position(|k| *k == form.macro_kind).unwrap_or(0) as i32);
+                    g.set_nb_macro(
+                        MacroKind::ALL
+                            .iter()
+                            .position(|k| *k == form.macro_kind)
+                            .unwrap_or(0) as i32,
+                    );
                     g.set_nb_res(
                         RESOLUTIONS
                             .iter()
@@ -1943,6 +2295,15 @@ impl QueenbeeApp {
                 Some(Dialog::Quit { stop, dont_ask }) => {
                     g.set_quit_stop(*stop);
                     g.set_quit_dont_ask(*dont_ask);
+                }
+                Some(Dialog::Copy(form)) => {
+                    g.set_rc_source(form.source as i32);
+                    g.set_rc_export_name(s(&form.export_name));
+                    g.set_rc_p_presets(form.parts.presets);
+                    g.set_rc_p_app(form.parts.app);
+                    g.set_rc_p_hotbar(form.parts.hotbar);
+                    g.set_rc_p_accounts(form.parts.accounts);
+                    g.set_rc_p_profiles(form.parts.profiles);
                 }
                 None => {}
             }
@@ -1966,6 +2327,56 @@ impl QueenbeeApp {
                 )
                 .into(),
             ),
+            Some(Dialog::Copy(form)) => {
+                update_model(
+                    &models.sources,
+                    form.sources
+                        .iter()
+                        .map(|spot| s(&Self::spot_label(spot)))
+                        .collect(),
+                );
+                g.set_rc_source(form.source as i32);
+                let (presets, extra, error) = match &form.summary {
+                    Ok(summary) => {
+                        let mut extra = Vec::new();
+                        if !summary.profiles.is_empty() {
+                            extra.push(format!(
+                                "Movement profiles: {}",
+                                summary.profiles.join(", ")
+                            ));
+                        }
+                        if summary.accounts + summary.servers > 0 {
+                            extra.push(format!(
+                                "{} account(s), {} private server(s)",
+                                summary.accounts, summary.servers
+                            ));
+                        }
+                        (preset_rows(summary), extra.join("\n"), String::new())
+                    }
+                    Err(error) => (Vec::new(), String::new(), error.clone()),
+                };
+                update_model(&models.copy_presets, presets);
+                g.set_rc_extra(extra.into());
+                g.set_rc_error(error.into());
+                update_model(
+                    &models.targets,
+                    form.targets
+                        .iter()
+                        .map(|choice| CopyTarget {
+                            label: s(&Self::spot_label(&choice.spot)),
+                            note: s(&choice.note),
+                            on: choice.on,
+                        })
+                        .collect(),
+                );
+                g.set_rc_export_on(
+                    form.targets
+                        .iter()
+                        .any(|c| c.on && c.spot == Spot::NewExport),
+                );
+                g.set_rc_can_copy(form.summary.is_ok() && form.targets.iter().any(|c| c.on));
+                g.set_rc_message(s(form.error.as_deref().unwrap_or("")));
+            }
             Some(Dialog::Quit { .. }) => g.set_quit_text(
                 format!(
                     "{} bee(s) are on. They keep running without Queenbee, but you can't \
@@ -2007,6 +2418,12 @@ struct Models {
     sections: Rc<VecModel<SharedString>>,
     natro: Rc<VecModel<ui::NatroRow>>,
     copies: Rc<VecModel<NatroCopy>>,
+    /// The selected Revolution bee's presets.
+    presets: Rc<VecModel<PresetRow>>,
+    /// Copy window: sources, what the source holds, targets.
+    sources: Rc<VecModel<SharedString>>,
+    copy_presets: Rc<VecModel<PresetRow>>,
+    targets: Rc<VecModel<CopyTarget>>,
 }
 
 impl Models {
@@ -2017,6 +2434,10 @@ impl Models {
             sections: Rc::new(VecModel::default()),
             natro: Rc::new(VecModel::default()),
             copies: Rc::new(VecModel::default()),
+            presets: Rc::new(VecModel::default()),
+            sources: Rc::new(VecModel::default()),
+            copy_presets: Rc::new(VecModel::default()),
+            targets: Rc::new(VecModel::default()),
         };
         let g = ui.global::<App>();
         g.set_bees(ModelRc::from(models.bees.clone()));
@@ -2024,6 +2445,10 @@ impl Models {
         g.set_n_sections(ModelRc::from(models.sections.clone()));
         g.set_n_rows(ModelRc::from(models.natro.clone()));
         g.set_natro_copies(ModelRc::from(models.copies.clone()));
+        g.set_r_presets(ModelRc::from(models.presets.clone()));
+        g.set_rc_sources(ModelRc::from(models.sources.clone()));
+        g.set_rc_presets(ModelRc::from(models.copy_presets.clone()));
+        g.set_rc_targets(ModelRc::from(models.targets.clone()));
         let resolutions: Vec<SharedString> = RESOLUTIONS
             .iter()
             .map(|(w, h)| format!("{w} x {h}").into())
@@ -2044,6 +2469,23 @@ fn update_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T
             model.set_row_data(index, row);
         }
     }
+}
+
+/// Presets as the window lists them.
+fn preset_rows(summary: &Summary) -> Vec<PresetRow> {
+    summary
+        .presets
+        .iter()
+        .map(|preset| PresetRow {
+            name: preset.name.as_str().into(),
+            details: if preset.details.is_empty() {
+                "No AI settings".into()
+            } else {
+                preset.details.as_str().into()
+            },
+            is_default: preset.name == summary.default_preset,
+        })
+        .collect()
 }
 
 /// Natro on/off settings: value 0 or 1, and a name that reads like a check
@@ -2172,9 +2614,10 @@ pub fn run() -> Result<(), slint::PlatformError> {
     let models = Rc::new(Models::new(&ui));
     let g = ui.global::<App>();
 
-    // Debug builds: `QUEENBEE_PAGE=macro` opens on that tab (`bee:2` on its
-    // third section), `new` on the New bee dialog, `warn` on the freeze
-    // warning (for previews).
+    // Debug builds: `QUEENBEE_PAGE=macro` opens on that tab (`hive:2`: the
+    // first bee's settings open on their third section), `new` on the New
+    // bee dialog, `warn` on the freeze warning, `copy` on the copy window
+    // (for previews).
     #[cfg(debug_assertions)]
     if let Ok(value) = std::env::var("QUEENBEE_PAGE") {
         let (name, section) = value.split_once(':').unwrap_or((&value, "0"));
@@ -2185,9 +2628,16 @@ pub fn run() -> Result<(), slint::PlatformError> {
             .find(|page| page.label().eq_ignore_ascii_case(name))
             .unwrap_or(Page::Hive);
         match app.page {
-            Page::Bee => g.set_bee_section(section),
+            Page::Hive if value.contains(':') => {
+                g.set_bee_section(section);
+                g.set_hive_open(true);
+            }
             Page::System => g.set_system_section(section),
             _ => {}
+        }
+        if name == "copy" {
+            let first = app.revolution_bees().into_iter().next();
+            app.open_copy(None, first);
         }
         if name == "new" {
             app.open_new_bee();
@@ -2201,7 +2651,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
             app.form_changed = true;
         }
         // Open off-screen, so a preview never covers what you're doing.
-        ui.window().set_position(slint::PhysicalPosition::new(-4000, -4000));
+        ui.window()
+            .set_position(slint::PhysicalPosition::new(-4000, -4000));
     }
 
     // Clicks.
@@ -2217,10 +2668,11 @@ pub fn run() -> Result<(), slint::PlatformError> {
         }
     };
     g.on_act(callback(|app, ui, kind, arg| app.act(&kind, &arg, ui)));
-    g.on_bee_changed(callback(|app, _, field, value| app.bee_changed(&field, &value)));
-    let natro_set = callback(|app, _, index, value| {
-        app.natro_set(index.parse().unwrap_or(usize::MAX), &value)
-    });
+    g.on_bee_changed(callback(|app, _, field, value| {
+        app.bee_changed(&field, &value)
+    }));
+    let natro_set =
+        callback(|app, _, index, value| app.natro_set(index.parse().unwrap_or(usize::MAX), &value));
     g.on_natro_set(move |index, value| natro_set(index.to_string().into(), value));
     let dialog_ok = callback(|app, ui, name, _| app.dialog_ok(&name, ui));
     g.on_dialog_ok(move |name| dialog_ok(name, SharedString::new()));
@@ -2348,7 +2800,9 @@ mod preview {
                 Some((_, at)) => (PointerEventButton::Right, at),
                 None => (PointerEventButton::Right, click),
             };
-            let Some((x, y)) = at.split_once(',') else { continue };
+            let Some((x, y)) = at.split_once(',') else {
+                continue;
+            };
             let number = |text: &str| text.trim().parse().unwrap_or(0.0);
             let position = LogicalPosition::new(number(x), number(y));
             window.dispatch_event(WindowEvent::PointerMoved { position });
@@ -2412,7 +2866,11 @@ mod preview {
         for byte in bytes {
             crc ^= u32::from(*byte);
             for _ in 0..8 {
-                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
             }
         }
         !crc

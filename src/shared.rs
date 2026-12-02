@@ -8,12 +8,13 @@
 //! ```text
 //! C:\ProgramData\Queenbee\
 //!   bin\queenbee.exe          copy of Queenbee, run as the "agent" in each session
-//!   bin\RevolutionMacro.exe   copy of Revolution Macro (its data stays per account)
 //!   bees\<user>\plan.toml     what the agent must start (written by Queenbee)
 //!   bees\<user>\command.txt   order for the agent: restart-macro, stop-macro…
 //!   bees\<user>\status.toml   what the agent is doing (written by the agent)
 //!   bees\<user>\Natro\        this bee's own copy of Natro Macro
+//!   bees\<user>\Revolution\   or of Revolution Macro (see `revolution.rs`)
 //!   bees\<user>\backups\      macro settings saved before each change
+//!   Drop\                     shared by your PC and every bee, to pass files
 //! ```
 //!
 //! `bees\<user>` is made writable by that bot account (and only by it, plus
@@ -61,63 +62,6 @@ pub fn drop_dir() -> PathBuf {
     root().join("Drop")
 }
 
-/// Revolution Macro settings, as exported (inside the Drop folder).
-pub fn revolution_export_dir() -> PathBuf {
-    drop_dir().join("RevolutionMacro")
-}
-
-/// What is copied of `%APPDATA%\RevolutionMacro`: settings, presets (movement
-/// profiles, patterns), last state and the window's own saved choices. Never
-/// `.auth`, nor the DLLs, fonts and models it downloads again.
-const REVOLUTION_PARTS: [&str; 4] = [
-    "settings",
-    "profiles",
-    ".state",
-    r"WebView2\EBWebView\Default\Local Storage",
-];
-
-/// Copies the Revolution Macro settings of the account whose `%APPDATA%` is
-/// `appdata` into the Drop folder, replacing the previous export.
-pub fn revolution_export(appdata: &Path) -> anyhow::Result<()> {
-    let (from, to) = (appdata.join("RevolutionMacro"), revolution_export_dir());
-    if !REVOLUTION_PARTS.iter().any(|part| from.join(part).exists()) {
-        bail!("no Revolution Macro settings in {}: start it once", from.display());
-    }
-    let _ = std::fs::remove_dir_all(&to);
-    for part in REVOLUTION_PARTS {
-        copy_part(&from.join(part), &to.join(part))?;
-    }
-    Ok(())
-}
-
-/// Copies a file or a folder, if it exists.
-fn copy_part(from: &Path, to: &Path) -> anyhow::Result<()> {
-    if from.is_dir() {
-        copy_dir(from, to)
-    } else if from.is_file() {
-        if let Some(dir) = to.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::copy(from, to).with_context(|| format!("cannot copy {}", from.display()))?;
-        Ok(())
-    } else {
-        Ok(())
-    }
-}
-
-/// Copies the exported settings over those of the account whose
-/// `%APPDATA%` is `appdata`. Revolution Macro must be closed.
-pub fn revolution_import(appdata: &Path) -> anyhow::Result<()> {
-    let (from, to) = (revolution_export_dir(), appdata.join("RevolutionMacro"));
-    if !from.exists() {
-        bail!("nothing exported yet: export settings from a bee or from this PC first");
-    }
-    for part in REVOLUTION_PARTS {
-        copy_part(&from.join(part), &to.join(part))?;
-    }
-    Ok(())
-}
-
 fn plan_path(user: &str) -> PathBuf {
     bee_dir(user).join("plan.toml")
 }
@@ -163,7 +107,7 @@ impl Plan {
 pub fn macro_command(bee: &Bee) -> PathBuf {
     match bee.roblox.macro_kind {
         MacroKind::Natro => natro_dir(&bee.windows_user).join("START.bat"),
-        MacroKind::Revolution => bin_dir().join("RevolutionMacro.exe"),
+        MacroKind::Revolution => crate::revolution::bee_exe(&bee.windows_user),
     }
 }
 
@@ -208,7 +152,7 @@ pub fn prepare_bee(bee: &Bee, general: &General) -> anyhow::Result<()> {
             let Some(source) = &general.revolution_exe else {
                 bail!("choose RevolutionMacro.exe in Settings first");
             };
-            copy_if_changed(source, &bin_dir().join("RevolutionMacro.exe"))?;
+            crate::revolution::prepare_bee(user, source)?;
         }
     }
 
@@ -259,7 +203,7 @@ fn grant_modify(dir: &Path, user: &str) -> anyhow::Result<()> {
 /// Copies a file unless the target already has the same size and date.
 /// If the target is in use (agent running), the copy is skipped: the next
 /// start will pick up the new version.
-fn copy_if_changed(source: &Path, target: &Path) -> anyhow::Result<()> {
+pub fn copy_if_changed(source: &Path, target: &Path) -> anyhow::Result<()> {
     let same = |a: &Path, b: &Path| -> Option<bool> {
         let (a, b) = (a.metadata().ok()?, b.metadata().ok()?);
         Some(a.len() == b.len() && a.modified().ok()? <= b.modified().ok()?)
@@ -276,6 +220,18 @@ fn copy_if_changed(source: &Path, target: &Path) -> anyhow::Result<()> {
         Err(e) if e.raw_os_error() == Some(32) && target.exists() => Ok(()),
         Err(e) => Err(e).with_context(|| format!("cannot copy to {}", target.display())),
     }
+}
+
+/// Copies a file unless the target is at least as recent (a program that
+/// updates itself keeps its newer version). Skipped if the target runs.
+pub fn copy_if_newer(source: &Path, target: &Path) -> anyhow::Result<()> {
+    let date = |path: &Path| path.metadata().and_then(|m| m.modified()).ok();
+    if let (Some(source_date), Some(target_date)) = (date(source), date(target))
+        && target_date >= source_date
+    {
+        return Ok(());
+    }
+    copy_if_changed(source, target)
 }
 
 /// Copies your Natro folder again over the bee's copy (to update Natro),
@@ -351,9 +307,8 @@ pub enum AgentCommand {
     StopMacro,
     /// Stop the macro and sign the bee's session out.
     SignOut,
-    /// Copy the Revolution Macro settings of this bee into the Drop folder.
-    ExportSettings,
-    /// Replace them with the ones in the Drop folder (restarts the macro).
+    /// Apply the Revolution Macro settings Queenbee sent (closes the macro
+    /// meanwhile, see `revolution.rs`).
     ImportSettings,
 }
 
@@ -364,7 +319,6 @@ impl AgentCommand {
             AgentCommand::RestartMacro => "restart-macro",
             AgentCommand::StopMacro => "stop-macro",
             AgentCommand::SignOut => "sign-out",
-            AgentCommand::ExportSettings => "export-settings",
             AgentCommand::ImportSettings => "import-settings",
         }
     }
@@ -375,7 +329,6 @@ impl AgentCommand {
             "restart-macro" => Some(AgentCommand::RestartMacro),
             "stop-macro" => Some(AgentCommand::StopMacro),
             "sign-out" => Some(AgentCommand::SignOut),
-            "export-settings" => Some(AgentCommand::ExportSettings),
             "import-settings" => Some(AgentCommand::ImportSettings),
             _ => None,
         }
@@ -452,7 +405,6 @@ mod tests {
             AgentCommand::RestartMacro,
             AgentCommand::StopMacro,
             AgentCommand::SignOut,
-            AgentCommand::ExportSettings,
             AgentCommand::ImportSettings,
         ] {
             assert_eq!(AgentCommand::parse(command.as_str()), Some(command));
