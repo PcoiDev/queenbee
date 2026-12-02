@@ -2217,6 +2217,16 @@ impl QueenbeeApp {
                         }
                     },
                 );
+                widgets::card_row(
+                    ui,
+                    "Drop folder",
+                    "Files shared with every bee (shortcut on their desktop)",
+                    |ui| {
+                        if theme::light_button(ui, "Open", c.link).clicked() {
+                            actions.push(Action::OpenFolder(shared::drop_dir()));
+                        }
+                    },
+                );
                 if let Ok(dir) = config::app_dir() {
                     widgets::card_row(ui, "Queenbee settings", "Your bees and .rdp files", |ui| {
                         if theme::light_button(ui, "Open", c.link).clicked() {

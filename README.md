@@ -29,6 +29,10 @@ manages their sessions and gives you a single control point.
   closes them, and turns off tips, background apps and visual effects. The
   sessions share nothing with your PC but copy and paste (no printers,
   drives, sound or devices).
+- **Debloat and Drop folder**: in light sessions the agent also uninstalls
+  Copilot, Teams, Xbox, news… for that account only (once, no admin rights).
+  `C:\ProgramData\Queenbee\Drop` is shared by your PC and every bee, with a
+  shortcut on each bee's desktop (System tab, "Drop folder").
 - **Agent**: `queenbee.exe --agent` runs hidden in each bee session (logon
   task). It installs Roblox for the account if needed, starts the macro in a
   job object, restarts it if it crashes, and reports its state.
