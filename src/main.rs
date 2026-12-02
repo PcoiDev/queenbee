@@ -23,7 +23,8 @@
 //! - `rdpwrapkit`  : RDPWrapKit detection and installation
 //! - `registry`    : registry helpers
 //! - `shell`       : opening URLs, running a program as administrator
-//! - `theme`, `widgets`, `app` : the interface
+//! - `app`         : the interface: its logic here, its look in `ui/*.slint`
+//!   (Slint, Windows 11 Fluent style, compiled by `build.rs`)
 
 // In release builds, don't open a console window next to the app.
 // In debug builds we keep it to see error messages and `println!`.
@@ -44,13 +45,10 @@ mod registry;
 mod sessions;
 mod shared;
 mod shell;
-mod theme;
-mod widgets;
 
-use eframe::egui;
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
-fn main() -> eframe::Result {
+fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--agent") => {
@@ -63,37 +61,18 @@ fn main() -> eframe::Result {
         _ => {}
     }
 
-    prepare_this_pc();
-
-    let viewport = egui::ViewportBuilder::default()
-        .with_title("Queenbee")
-        // Fixed size, like Revolution Macro: everything is laid out for it.
-        .with_inner_size([640.0, 440.0])
-        .with_resizable(false)
-        .with_maximize_button(false);
-    // Debug builds, previews (`QUEENBEE_PAGE` set): open off-screen without
-    // taking the focus, so a screenshot never covers what you're doing.
+    // Debug previews drawn off-screen (`QUEENBEE_SNAPSHOT`) leave this PC
+    // alone: they must not replace the bees' agent with a debug build.
     #[cfg(debug_assertions)]
-    let viewport = if std::env::var_os("QUEENBEE_PAGE").is_some() {
-        viewport
-            .with_position([-4000.0, -4000.0])
-            .with_active(false)
-    } else {
-        viewport
-    };
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Queenbee",
-        options,
-        Box::new(|creation_context| {
-            // Fonts and colors, applied once at startup.
-            theme::install(&creation_context.egui_ctx, config::ThemeChoice::System);
-            Ok(Box::new(app::QueenbeeApp::new(&creation_context.egui_ctx)))
-        }),
-    )
+    let preview = std::env::var_os("QUEENBEE_SNAPSHOT").is_some();
+    #[cfg(not(debug_assertions))]
+    let preview = false;
+    if !preview {
+        prepare_this_pc();
+    }
+
+    // A fixed-size window (720 x 520, see `ui/app.slint`).
+    app::run()
 }
 
 /// Small things checked at every start (no admin rights needed).
