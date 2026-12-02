@@ -48,7 +48,7 @@ pub struct General {
 }
 
 /// A bee: a Windows account dedicated to a bot and its RDP session.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bee {
     /// Name of the local Windows account (e.g. "bot1").
@@ -88,7 +88,7 @@ pub struct Bee {
 
 /// Roblox account associated with a bee. Informative only: Queenbee
 /// never logs into Roblox itself.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RobloxAccount {
     #[serde(default)]

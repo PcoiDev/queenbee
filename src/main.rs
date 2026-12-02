@@ -21,7 +21,7 @@
 //! - `rdpwrapkit`  : RDPWrapKit detection and installation
 //! - `registry`    : registry helpers
 //! - `shell`       : opening URLs, running a program as administrator
-//! - `theme`, `list_view`, `app` : the interface
+//! - `theme`, `widgets`, `app` : the interface
 
 // In release builds, don't open a console window next to the app.
 // In debug builds we keep it to see error messages and `println!`.
@@ -34,7 +34,6 @@ mod config;
 mod credentials;
 mod ini;
 mod jobs;
-mod list_view;
 mod natro;
 mod rdp;
 mod rdpwrapkit;
@@ -43,6 +42,7 @@ mod sessions;
 mod shared;
 mod shell;
 mod theme;
+mod widgets;
 
 use eframe::egui;
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
@@ -65,8 +65,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Queenbee")
-            .with_inner_size([1040.0, 640.0])
-            .with_min_inner_size([760.0, 460.0]),
+            .with_inner_size([1060.0, 680.0])
+            .with_min_inner_size([860.0, 520.0]),
         ..Default::default()
     };
     eframe::run_native(
