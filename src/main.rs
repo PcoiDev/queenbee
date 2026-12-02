@@ -90,7 +90,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(|creation_context| {
             // Fonts and colors, applied once at startup.
-            theme::install(&creation_context.egui_ctx);
+            theme::install(&creation_context.egui_ctx, config::ThemeChoice::System);
             Ok(Box::new(app::QueenbeeApp::new(&creation_context.egui_ctx)))
         }),
     )
