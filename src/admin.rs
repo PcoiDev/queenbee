@@ -30,19 +30,18 @@ use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    DACL_SECURITY_INFORMATION, LookupAccountNameW, PSECURITY_DESCRIPTOR, PSID, SID_NAME_USE,
+    DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, LookupAccountNameW,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SID_NAME_USE,
 };
 use windows::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, REG_DWORD, RegDeleteKeyValueW, RegSetKeyValueW,
+    HKEY_LOCAL_MACHINE, REG_BINARY, REG_DWORD, RegDeleteKeyValueW, RegSetKeyValueW,
 };
-use windows::Win32::System::RemoteDesktop::{
-    WTS_CURRENT_SERVER_HANDLE, WTSGetListenerSecurityW, WTSLogoffSession, WTSSetListenerSecurityW,
-};
+use windows::Win32::System::RemoteDesktop::{WTS_CURRENT_SERVER_HANDLE, WTSLogoffSession};
 use windows::Win32::UI::Shell::DeleteProfileW;
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use zeroize::Zeroizing;
 
-use crate::{config, credentials, sessions, shared, shell};
+use crate::{config, credentials, registry, sessions, shared, shell};
 
 /// Accounts listed here (value 0) are hidden from the Windows login screen.
 const HIDDEN_ACCOUNTS_KEY: &str =
@@ -51,8 +50,10 @@ const HIDDEN_ACCOUNTS_KEY: &str =
 const BEES_GROUP: &str = "Queenbee Bees";
 /// "Allow log on through Remote Desktop Services".
 const REMOTE_LOGON_RIGHT: &str = "SeRemoteInteractiveLogonRight";
-/// The Remote Desktop listener.
-const RDP_LISTENER: PCWSTR = w!("RDP-Tcp");
+/// Registry keys of the Remote Desktop listener and of its defaults.
+const RDP_LISTENER_KEY: &str =
+    r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp";
+const WINSTATIONS_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations";
 /// Listener rights: query (CC), log on (WP), connect (CR). The same as what
 /// Windows gives its "Remote Desktop Users" group.
 const LISTENER_ACCESS: &str = "CCWPCR";
@@ -393,79 +394,102 @@ fn grant_remote_logon_right(sid_text: &str) -> anyhow::Result<()> {
 }
 
 /// Adds an "allow" entry for `sid` to the permissions of the Remote Desktop
-/// listener (RDP-Tcp), unless it is already there. Applied immediately.
+/// listener (RDP-Tcp), unless it is already there.
+///
+/// The permissions live in the registry: `RDP-Tcp\Security` if they were
+/// ever customized, otherwise the Windows default `WinStations\DefaultSecurity`.
+/// (Windows Home doesn't support the API made for this, WTSSetListenerSecurity.)
+/// The Remote Desktop service only reads them when it starts, so we restart
+/// it after a change: this happens once, when the first bee is set up.
 fn allow_on_listener(sid: &str) -> anyhow::Result<()> {
-    let sddl = listener_sddl()?;
+    let current = registry::read_binary(HKEY_LOCAL_MACHINE, RDP_LISTENER_KEY, "Security")
+        .or_else(|| registry::read_binary(HKEY_LOCAL_MACHINE, WINSTATIONS_KEY, "DefaultSecurity"))
+        .context("cannot find the Remote Desktop permissions in the registry")?;
+    let sddl = descriptor_to_sddl(&current)?;
     let Some(updated) = sddl_with_access(&sddl, sid) else {
         return Ok(()); // already allowed
     };
-    let updated = HSTRING::from(updated);
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    // SAFETY: the descriptor is allocated by Windows and freed with LocalFree.
-    unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            &updated,
-            SDDL_REVISION_1,
-            &mut descriptor,
-            None,
-        )?;
-        let result = WTSSetListenerSecurityW(
-            Some(WTS_CURRENT_SERVER_HANDLE),
-            std::ptr::null(),
-            0,
-            RDP_LISTENER,
-            DACL_SECURITY_INFORMATION,
-            descriptor,
+    let bytes = sddl_to_descriptor(&updated)?;
+
+    let key = HSTRING::from(RDP_LISTENER_KEY);
+    // SAFETY: valid strings; `bytes` lives during the call.
+    let status = unsafe {
+        RegSetKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            &key,
+            w!("Security"),
+            REG_BINARY.0,
+            Some(bytes.as_ptr().cast()),
+            bytes.len() as u32,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        bail!(
+            "cannot update the Remote Desktop permissions (error {})",
+            status.0
         );
-        LocalFree(Some(HLOCAL(descriptor.0)));
-        result.context("cannot update the Remote Desktop permissions")?;
+    }
+    restart_remote_desktop_service()
+}
+
+/// Restarts TermService (and the services depending on it) so it reads its
+/// permissions again. Open Remote Desktop sessions get disconnected, not
+/// closed: their programs keep running.
+fn restart_remote_desktop_service() -> anyhow::Result<()> {
+    let stop = Command::new("net")
+        .args(["stop", "TermService", "/y"])
+        .output()
+        .context("cannot run net")?;
+    let start = Command::new("net")
+        .args(["start", "TermService"])
+        .output()
+        .context("cannot run net")?;
+    // "Already started" is fine: only fail if the service isn't running now.
+    if !start.status.success() && !stop.status.success() {
+        bail!(
+            "cannot restart the Remote Desktop service: {}",
+            String::from_utf8_lossy(&start.stderr).trim()
+        );
     }
     Ok(())
 }
 
-/// Current permissions of the RDP-Tcp listener, as text (SDDL: "D:(A;;…)").
-fn listener_sddl() -> anyhow::Result<String> {
-    // SAFETY: first call asks for the size, second fills a buffer that big;
-    // the SDDL text is freed with LocalFree.
+/// Binary security descriptor -> text ("O:…G:…D:(A;;…)").
+fn descriptor_to_sddl(descriptor: &[u8]) -> anyhow::Result<String> {
+    let mut text = PWSTR::null();
+    // SAFETY: `descriptor` is a self-relative security descriptor read from
+    // the registry; the text is freed with LocalFree.
     unsafe {
-        let mut needed = 0u32;
-        let _ = WTSGetListenerSecurityW(
-            Some(WTS_CURRENT_SERVER_HANDLE),
-            std::ptr::null(),
-            0,
-            RDP_LISTENER,
-            DACL_SECURITY_INFORMATION,
-            None,
-            0,
-            &mut needed,
-        );
-        if needed == 0 {
-            bail!("cannot read the Remote Desktop permissions (is RDPWrapKit installed?)");
-        }
-        let mut buffer = vec![0u8; needed as usize];
-        let descriptor = PSECURITY_DESCRIPTOR(buffer.as_mut_ptr().cast());
-        WTSGetListenerSecurityW(
-            Some(WTS_CURRENT_SERVER_HANDLE),
-            std::ptr::null(),
-            0,
-            RDP_LISTENER,
-            DACL_SECURITY_INFORMATION,
-            Some(descriptor),
-            needed,
-            &mut needed,
-        )
-        .context("cannot read the Remote Desktop permissions")?;
-        let mut text = PWSTR::null();
         ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor,
+            PSECURITY_DESCRIPTOR(descriptor.as_ptr() as *mut _),
             SDDL_REVISION_1,
-            DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut text,
             None,
-        )?;
+        )
+        .context("cannot read the Remote Desktop permissions")?;
         let sddl = text.to_string();
         LocalFree(Some(HLOCAL(text.0.cast())));
         Ok(sddl?)
+    }
+}
+
+/// Text -> binary security descriptor, as stored in the registry.
+fn sddl_to_descriptor(sddl: &str) -> anyhow::Result<Vec<u8>> {
+    let sddl = HSTRING::from(sddl);
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    let mut size = 0u32;
+    // SAFETY: the descriptor is allocated by Windows, copied, then freed.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            &sddl,
+            SDDL_REVISION_1,
+            &mut descriptor,
+            Some(&mut size),
+        )?;
+        let bytes = std::slice::from_raw_parts(descriptor.0 as *const u8, size as usize).to_vec();
+        LocalFree(Some(HLOCAL(descriptor.0)));
+        Ok(bytes)
     }
 }
 
@@ -686,6 +710,26 @@ mod tests {
         assert_eq!(
             sddl_with_access(with_audit, sid).unwrap(),
             format!("D:(A;;CC;;;IU)(A;;CCWPCR;;;{sid})S:(AU;FA;CC;;;WD)")
+        );
+    }
+
+    #[test]
+    fn real_listener_permissions_can_be_extended() {
+        // Read-only: nothing is written to the registry.
+        let current = registry::read_binary(HKEY_LOCAL_MACHINE, RDP_LISTENER_KEY, "Security")
+            .or_else(|| {
+                registry::read_binary(HKEY_LOCAL_MACHINE, WINSTATIONS_KEY, "DefaultSecurity")
+            })
+            .expect("Remote Desktop permissions not found");
+        let sddl = descriptor_to_sddl(&current).unwrap();
+        println!("{sddl}");
+        let sid = "S-1-5-21-1-2-3-1009";
+        let updated = sddl_with_access(&sddl, sid).unwrap();
+        let bytes = sddl_to_descriptor(&updated).unwrap();
+        assert!(
+            descriptor_to_sddl(&bytes)
+                .unwrap()
+                .contains(&format!("(A;;CCWPCR;;;{sid})"))
         );
     }
 }

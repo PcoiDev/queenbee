@@ -1140,6 +1140,12 @@ impl QueenbeeApp {
                      hidden from the login screen, and only runs Roblox and its macro."
                 };
                 ui.label(RichText::new(explanation).color(c.text_secondary));
+                ui.label(
+                    RichText::new(
+                        "For the very first bee, the Remote Desktop service also restarts once                          (open sessions are disconnected, their programs keep running).",
+                    )
+                    .color(c.text_secondary),
+                );
                 if let Some(error) = &form.error {
                     ui.label(RichText::new(error).color(c.error));
                 }

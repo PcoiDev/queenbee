@@ -2,8 +2,8 @@
 
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    HKEY, REG_DWORD, RRF_NOEXPAND, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
-    RegGetValueW, RegSetKeyValueW,
+    HKEY, REG_DWORD, RRF_NOEXPAND, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ,
+    RRF_RT_REG_SZ, RegGetValueW, RegSetKeyValueW,
 };
 use windows::core::HSTRING;
 
@@ -79,4 +79,38 @@ pub fn write_dword(root: HKEY, subkey: &str, value: &str, data: u32) -> windows:
         )
     }
     .ok()
+}
+
+/// Reads raw bytes (REG_BINARY). `None` if it doesn't exist.
+pub fn read_binary(root: HKEY, subkey: &str, value: &str) -> Option<Vec<u8>> {
+    let (subkey, value) = (HSTRING::from(subkey), HSTRING::from(value));
+    let mut size = 0u32;
+    // SAFETY: first call only asks for the size; the second fills a buffer
+    // of exactly that size.
+    unsafe {
+        let status = RegGetValueW(
+            root,
+            &subkey,
+            &value,
+            RRF_RT_REG_BINARY,
+            None,
+            None,
+            Some(&mut size),
+        );
+        if status != ERROR_SUCCESS || size == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u8; size as usize];
+        let status = RegGetValueW(
+            root,
+            &subkey,
+            &value,
+            RRF_RT_REG_BINARY,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut size),
+        );
+        buffer.truncate(size as usize);
+        (status == ERROR_SUCCESS).then_some(buffer)
+    }
 }
