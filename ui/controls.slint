@@ -1,8 +1,9 @@
 // Queenbee look: Windows 11 (Fluent). Colors of the Settings app, light
-// or dark; the standard controls (buttons, drop-downs, text boxes) come
-// from Slint's Fluent style, the rest is drawn here in the same spirit.
+// or dark; drop-downs and text boxes come from Slint's Fluent style, the
+// rest is drawn here in the same spirit. Everything clickable shows the
+// hand cursor.
 
-import { Palette, Button, Spinner } from "std-widgets.slint";
+import { Palette, Spinner } from "std-widgets.slint";
 
 /// Meaning of a colored text or badge.
 export enum Tone { secondary, normal, accent, success, warning, error }
@@ -29,6 +30,14 @@ export global Theme {
     out property <color> track: dark ? #FFFFFF1F : #0000001A;
     out property <color> subtle-hover: dark ? #FFFFFF0F : #0000000A;
     out property <color> subtle-pressed: dark ? #FFFFFF0A : #00000006;
+    /// Buttons (Fluent "control fill").
+    out property <color> control: dark ? #FFFFFF0F : #FFFFFFB3;
+    out property <color> control-hover: dark ? #FFFFFF15 : #F9F9F980;
+    out property <color> control-pressed: dark ? #FFFFFF08 : #F9F9F94D;
+    out property <color> control-stroke: dark ? #FFFFFF14 : #0000001A;
+    out property <color> accent-disabled: dark ? #FFFFFF28 : #00000037;
+    /// Background of a bee's settings opened in the Hive.
+    out property <color> inset: dark ? #FFFFFF08 : #00000006;
     /// Yellow and neutral notification bars.
     out property <color> caution-bg: dark ? #433519 : #FFF4CE;
     out property <color> info-bg: dark ? #2B2B2B : #F6F6F6;
@@ -164,6 +173,59 @@ export component LinkButton {
     }
 }
 
+/// Push button, Fluent look: `primary` = filled with the accent color
+/// (the main action), otherwise light with a thin border. Slint's own
+/// Button can't show the hand cursor, hence this one.
+export component Btn {
+    in property <string> text;
+    /// Optional icon before the text.
+    in property <string> glyph;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked();
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    height: 32px;
+    min-width: max(72px, label.preferred-width);
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-action-default => { if enabled { clicked(); } }
+
+    Rectangle {
+        border-radius: 4px;
+        background: root.primary
+            ? (!root.enabled ? Theme.accent-disabled : touch.pressed ? Theme.accent.transparentize(0.2) : touch.has-hover ? Theme.accent-hover : Theme.accent)
+            : (!root.enabled ? Theme.subtle-pressed : touch.pressed ? Theme.control-pressed : touch.has-hover ? Theme.control-hover : Theme.control);
+        border-width: root.primary ? 0 : 1px;
+        border-color: Theme.control-stroke;
+        animate background { duration: 90ms; }
+    }
+
+    label := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        alignment: center;
+        if root.glyph != "": Icon {
+            glyph: root.glyph;
+            font-size: 12px;
+            color: caption.color;
+        }
+        caption := Text {
+            text: root.text;
+            vertical-alignment: center;
+            color: !root.enabled ? Theme.text-disabled : root.primary ? Theme.accent-text : Theme.text;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+    }
+}
+
 /// Square icon button (the memory stepper's arrows).
 export component IconButton {
     in property <string> glyph;
@@ -186,6 +248,7 @@ export component IconButton {
 
     touch := TouchArea {
         enabled: root.enabled;
+        mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
 }
@@ -281,7 +344,7 @@ export component InfoBar inherits Rectangle {
         }
         if root.button != "": VerticalLayout {
             alignment: center;
-            Button {
+            Btn {
                 text: root.button;
                 primary: true;
                 clicked => { root.clicked(); }
@@ -335,7 +398,8 @@ export component SelectorBar {
     }
 }
 
-/// Mutually exclusive choices in one box (theme, macro in New bee…).
+/// Mutually exclusive choices (theme, macro in New bee…): a rounded track,
+/// the chosen one filled with the accent color.
 export component Segmented inherits Rectangle {
     in property <[string]> items;
     in property <int> current;
@@ -343,39 +407,38 @@ export component Segmented inherits Rectangle {
     horizontal-stretch: 0;
     vertical-stretch: 0;
     height: 32px;
-    border-radius: 4px;
-    background: Theme.subtle-hover;
+    border-radius: self.height / 2;
+    background: Theme.card;
     border-width: 1px;
-    border-color: Theme.card-stroke;
+    border-color: Theme.control-stroke;
 
     HorizontalLayout {
         padding: 3px;
         spacing: 2px;
         for item[i] in root.items: Rectangle {
             property <bool> selected: i == root.current;
-            border-radius: 3px;
-            background: selected ? Theme.dialog : touch.has-hover ? Theme.subtle-hover : transparent;
-            drop-shadow-blur: selected ? 2px : 0;
-            drop-shadow-color: #0000002A;
-            drop-shadow-offset-y: 1px;
+            border-radius: self.height / 2;
+            background: selected
+                ? (touch.has-hover ? Theme.accent-hover : Theme.accent)
+                : touch.pressed ? Theme.subtle-pressed : touch.has-hover ? Theme.subtle-hover : transparent;
+            animate background { duration: 150ms; easing: ease-out; }
+            accessible-role: button;
+            accessible-label: item;
+            accessible-checkable: true;
+            accessible-checked: selected;
+            accessible-action-default => { root.picked(i); }
 
             HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
+                padding-left: 14px;
+                padding-right: 14px;
                 Text {
                     text: item;
-                    color: selected ? Theme.text : Theme.text-secondary;
+                    color: selected ? Theme.accent-text : Theme.text-secondary;
+                    font-weight: selected ? 600 : 400;
                     vertical-alignment: center;
                     horizontal-alignment: center;
+                    animate color { duration: 150ms; }
                 }
-            }
-            if selected: Rectangle {
-                x: 6px;
-                y: parent.height - 2px;
-                width: parent.width - 12px;
-                height: 2px;
-                border-radius: 1px;
-                background: Theme.accent;
             }
             touch := TouchArea {
                 mouse-cursor: pointer;
@@ -385,13 +448,60 @@ export component Segmented inherits Rectangle {
     }
 }
 
+/// A number at a glance (top of the Hive): icon and label, big value,
+/// then `@children` (a gauge, a line of text…).
+export component StatTile inherits Rectangle {
+    in property <string> glyph;
+    in property <string> label;
+    in property <string> value;
+    in property <Tone> tone: Tone.normal;
+    horizontal-stretch: 1;
+    border-radius: 6px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.card-stroke;
+
+    VerticalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 10px;
+        padding-bottom: 12px;
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 6px;
+            Icon {
+                glyph: root.glyph;
+                font-size: 12px;
+                width: 14px;
+                color: Theme.accent;
+            }
+            Text {
+                text: root.label;
+                font-size: 12px;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+        }
+        Text {
+            text: root.value;
+            font-size: 20px;
+            font-weight: 600;
+            color: Theme.tone(root.tone);
+            overflow: elide;
+        }
+        @children
+    }
+}
+
 /// Horizontal bar: `allowed` (light) under `used` (accent), both 0 to 1.
 export component Gauge inherits Rectangle {
     in property <float> used;
     in property <float> allowed;
     in property <bool> allowed-warning;
-    width: 150px;
-    height: 8px;
+    min-width: 60px;
+    horizontal-stretch: 1;
+    height: 6px;
     border-radius: 4px;
     background: Theme.track;
     clip: true;
@@ -399,14 +509,14 @@ export component Gauge inherits Rectangle {
     Rectangle {
         x: 0;
         width: parent.width * clamp(root.allowed, 0, 1);
-        border-radius: 4px;
+        border-radius: 3px;
         background: root.allowed-warning ? Theme.warning.transparentize(0.5) : Theme.accent.transparentize(0.7);
         animate width { duration: 500ms; easing: ease-out; }
     }
     Rectangle {
         x: 0;
         width: parent.width * clamp(root.used, 0, 1);
-        border-radius: 4px;
+        border-radius: 3px;
         background: Theme.accent;
         animate width { duration: 500ms; easing: ease-out; }
     }
@@ -509,6 +619,7 @@ export component MenuEntry {
 
     touch := TouchArea {
         enabled: root.enabled;
+        mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
 }
@@ -588,6 +699,7 @@ export component BarButton {
 
     touch := TouchArea {
         enabled: root.enabled;
+        mouse-cursor: pointer;
         clicked => { root.clicked(); }
         Tooltip {
             text: @markdown("\{root.tooltip}");
@@ -661,14 +773,14 @@ export component DialogFrame {
                         padding-right: 22px;
                         spacing: 8px;
                         alignment: end;
-                        Button {
+                        Btn {
                             text: root.ok-text;
                             primary: true;
                             enabled: root.ok-enabled;
                             min-width: 110px;
                             clicked => { root.ok(); }
                         }
-                        Button {
+                        Btn {
                             text: root.cancel-text;
                             min-width: 110px;
                             clicked => { root.cancel(); }
@@ -728,5 +840,68 @@ export component SwitchLine {
             wrap: word-wrap;
             horizontal-stretch: 1;
         }
+    }
+}
+
+/// Check box and text, for a list of choices (where to copy…).
+export component CheckLine {
+    in property <string> text;
+    /// Small gray text after it.
+    in property <string> note;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+    height: 30px;
+    opacity: enabled ? 1 : 0.5;
+    accessible-role: checkbox;
+    accessible-label: text;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-action-default => { if enabled { toggled(!checked); } }
+
+    Rectangle {
+        border-radius: 4px;
+        background: touch.has-hover && root.enabled ? Theme.subtle-hover : transparent;
+    }
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                background: root.checked ? (touch.has-hover ? Theme.accent-hover : Theme.accent) : Theme.control;
+                border-width: root.checked ? 0 : 1px;
+                border-color: Theme.strong-stroke;
+                animate background { duration: 100ms; }
+                if root.checked: Icon {
+                    glyph: "\u{E73E}";
+                    font-size: 11px;
+                    color: Theme.accent-text;
+                }
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: root.note;
+            color: Theme.text-secondary;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.toggled(!root.checked); }
     }
 }

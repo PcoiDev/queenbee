@@ -1,8 +1,11 @@
 // Queenbee window. Layout (fixed size):
 //
-//   Hive · Bee · Macro · System ............................ [New bee]
+//   Hive · Macro · System .................................. [New bee]
 //   info bars (task running, RDPWrapKit, macro not set)
-//   page of the selected tab (Bee / Macro: sections left, bee picker right)
+//   page of the selected tab
+//     Hive: numbers at a glance, then the bees; click one to open its
+//     settings right under it
+//     Macro: the selected bee's macro settings (bee picker on the right)
 //   ----------------------------------------------------------------
 //   [Start all F1] [Pause all F2] [Stop all F3] ....... 2 of 3 running
 //
@@ -10,11 +13,11 @@
 // `app.rs`; every click goes back to Rust through `App.act(kind, user)`
 // (or the few specific callbacks below). The business logic stays in Rust.
 
-import { Button, ComboBox, LineEdit, ScrollView, Palette } from "std-widgets.slint";
+import { ComboBox, LineEdit, ScrollView, Palette } from "std-widgets.slint";
 import {
     Theme, Tone, Icon, Badge, ToggleSwitch, LinkButton, SettingCard, InfoBar, SelectorBar,
     Segmented, Gauge, MemoryField, MenuEntry, MenuSeparator, MenuFrame, BarButton, DialogFrame,
-    Note, Tip, SwitchLine
+    Note, Tip, SwitchLine, Btn, StatTile, CheckLine
 } from "controls.slint";
 
 export { Tone }
@@ -45,6 +48,21 @@ export struct NatroRow {
     changed: bool,
     switch: bool,
     section: string,
+}
+
+/// A Revolution Macro preset: its name and what its AI does
+/// ("AI · blue hive · movement: …").
+export struct PresetRow {
+    name: string,
+    details: string,
+    is-default: bool,
+}
+
+/// A place the copy window can copy to (a bee, your PC, a new export).
+export struct CopyTarget {
+    label: string,
+    note: string,
+    on: bool,
 }
 
 /// A bee's Natro copy: 0 fixed, 1 closes every Roblox, 2 unknown version,
@@ -84,13 +102,18 @@ export global App {
     in property <int> mem-default: 4096;
 
     // ----- Hive -----
-    in property <string> memory-text;
+    /// The selected bee's settings are open under its row.
+    in-out property <bool> hive-open;
+    in property <string> stat-running;
+    in property <string> stat-used;
+    in property <string> stat-total;
+    in property <string> stat-allowed;
     in property <float> mem-used;
     in property <float> mem-allowed;
     in property <bool> mem-warning;
     in property <bool> some-off;
 
-    // ----- Selected bee (Bee and Macro pages) -----
+    // ----- Selected bee (Hive and Macro pages) -----
     in property <BeeRow> sel;
     in property <string> b-host;
     in property <bool> b-managed;
@@ -104,6 +127,15 @@ export global App {
     in property <[string]> resolutions;
     in property <int> b-memory;
     in property <int> b-natro-check;
+
+    // ----- The selected bee's Revolution Macro settings -----
+    in property <[PresetRow]> r-presets;
+    in property <bool> r-has-settings;
+    /// One line: "2 presets: Default, Mine".
+    in property <string> r-line;
+    in property <string> r-profiles;
+    /// Settings sent while the bee was off, applied when it starts.
+    in property <bool> r-pending;
 
     // ----- Natro settings -----
     in property <bool> n-loaded;
@@ -153,6 +185,22 @@ export global App {
     in property <string> pw-user;
     in property <string> pw-target;
     in-out property <string> pw-text;
+    // Copy Revolution settings.
+    in property <[string]> rc-sources;
+    in-out property <int> rc-source;
+    in property <[PresetRow]> rc-presets;
+    in property <string> rc-extra;
+    in property <string> rc-error;
+    in property <[CopyTarget]> rc-targets;
+    in property <bool> rc-export-on;
+    in-out property <string> rc-export-name;
+    in-out property <bool> rc-p-presets;
+    in-out property <bool> rc-p-app;
+    in-out property <bool> rc-p-hotbar;
+    in-out property <bool> rc-p-profiles;
+    in-out property <bool> rc-p-accounts;
+    in property <bool> rc-can-copy;
+    in property <string> rc-message;
 
     /// Everything simple: `act("start", "bot1")`, `act("start-all", "")`…
     callback act(string, string);
@@ -237,7 +285,7 @@ component NoBee {
         HorizontalLayout {
             alignment: center;
             padding-top: 8px;
-            Button {
+            Btn {
                 text: "New bee";
                 primary: true;
                 clicked => { App.act("new-bee", ""); }
@@ -246,8 +294,7 @@ component NoBee {
     }
 }
 
-/// Top of the Bee and Macro pages: `@children` on the left, bee picker on
-/// the right.
+/// Top of the Macro page: `@children` on the left, bee picker on the right.
 component PageHeader {
     height: 36px;
     HorizontalLayout {
@@ -284,7 +331,7 @@ component NatroFolderCard inherits SettingCard {
         text: "Open";
         clicked => { App.act("open-natro", root.user); }
     }
-    if root.check == 1: Button {
+    if root.check == 1: Btn {
         text: "Fix";
         clicked => { App.act("fix-natro", root.user); }
     }
@@ -302,22 +349,28 @@ component NatroFolderCard inherits SettingCard {
 // ---------------------------------------------------------------------------
 
 /// One bee: state dot, name, what it does, memory, state badge, on/off
-/// switch. Click: its settings. Right click: its menu.
+/// switch. Click: opens (or closes) its settings under it. Right click:
+/// its menu.
 component BeeRowView inherits Rectangle {
     in property <BeeRow> bee;
     in property <bool> selected;
+    in property <bool> open;
     callback menu(length, length);
     height: 44px;
     border-radius: 4px;
-    background: touch.has-hover ? Theme.card-hover : Theme.card;
+    background: root.open || touch.has-hover ? Theme.card-hover : Theme.card;
     border-width: 1px;
-    border-color: Theme.card-stroke;
+    border-color: root.open ? Theme.accent.transparentize(0.4) : Theme.card-stroke;
 
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => {
-            App.act("select", root.bee.user);
-            App.act("show", "1");
+            if root.open {
+                App.hive-open = false;
+            } else {
+                App.act("select", root.bee.user);
+                App.hive-open = true;
+            }
         }
         pointer-event(event) => {
             if event.button == PointerEventButton.right && event.kind == PointerEventKind.up {
@@ -337,7 +390,7 @@ component BeeRowView inherits Rectangle {
 
     HorizontalLayout {
         padding-left: 14px;
-        padding-right: 12px;
+        padding-right: 10px;
         spacing: 10px;
         VerticalLayout {
             alignment: center;
@@ -390,6 +443,230 @@ component BeeRowView inherits Rectangle {
                 }
             }
         }
+        Icon {
+            width: 16px;
+            glyph: root.open ? "\u{E70E}" : "\u{E70D}";
+            font-size: 10px;
+            color: Theme.text-secondary;
+        }
+    }
+}
+
+/// The selected bee's settings, opened under its row in the Hive. Saved as
+/// you change them.
+component BeeEditor inherits Rectangle {
+    border-radius: 4px;
+    background: Theme.inset;
+
+    VerticalLayout {
+        padding: 8px;
+        padding-left: 12px;
+        spacing: 3px;
+        HorizontalLayout {
+            alignment: start;
+            SelectorBar {
+                items: ["Account", "Macro", "Session"];
+                current <=> App.bee-section;
+            }
+        }
+        if App.bee-section == 0: VerticalLayout {
+            spacing: 3px;
+            SettingCard {
+                title: "Windows account";
+                description: "Queenbee connects to it at " + App.b-host;
+                Text {
+                    text: App.sel.user;
+                    font-weight: 600;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Badge { text: App.b-managed ? "Made by Queenbee" : "Existing"; }
+                }
+            }
+            SettingCard {
+                title: "Windows password";
+                description: "Saved encrypted in the Windows Credential Manager";
+                VerticalLayout {
+                    alignment: center;
+                    Badge {
+                        text: App.b-has-password ? "Saved" : "Missing";
+                        tone: App.b-has-password ? Tone.success : Tone.error;
+                    }
+                }
+                Btn {
+                    text: "Change…";
+                    clicked => { App.act("password", App.sel.user); }
+                }
+            }
+            SettingCard {
+                title: "Roblox account";
+                description: "Just a reminder: Queenbee never logs into Roblox";
+                LineEdit {
+                    width: 180px;
+                    placeholder-text: "Username";
+                    text <=> App.b-roblox;
+                    edited(text) => { App.bee-changed("roblox", text); }
+                }
+            }
+            SettingCard {
+                title: "Notes";
+                LineEdit {
+                    width: 260px;
+                    placeholder-text: "Anything to remember";
+                    text <=> App.b-notes;
+                    edited(text) => { App.bee-changed("notes", text); }
+                }
+            }
+            SettingCard {
+                title: "Delete this bee";
+                description: "Asks for administrator rights";
+                Btn {
+                    text: "Delete…";
+                    clicked => { App.act("delete", App.sel.user); }
+                }
+            }
+        }
+        if App.bee-section == 1: VerticalLayout {
+            spacing: 3px;
+            SettingCard {
+                title: "Macro";
+                description: "Changing it restarts the macro";
+                ComboBox {
+                    width: 180px;
+                    model: ["Natro Macro", "Revolution Macro"];
+                    current-index <=> App.b-macro;
+                    selected => { App.bee-changed("macro", App.b-macro); }
+                }
+            }
+            if App.b-macro == 1: SettingCard {
+                title: "Revolution settings";
+                description: App.r-pending ? "New settings waiting: applied when this bee starts" : App.r-line;
+                LinkButton {
+                    text: "Details";
+                    clicked => { App.act("macro-settings", App.sel.user); }
+                }
+                Btn {
+                    text: "Import…";
+                    glyph: "\u{E8B5}";
+                    clicked => { App.act("rev-copy-to", App.sel.user); }
+                }
+            }
+            if App.b-macro == 0: SettingCard {
+                title: "Natro settings";
+                description: "Fields, hive, planters… of this bee's Natro";
+                Btn {
+                    text: "Open";
+                    clicked => { App.act("macro-settings", App.sel.user); }
+                }
+            }
+            SettingCard {
+                title: "Start with the session";
+                description: "Starts the macro as soon as the session opens";
+                ToggleSwitch {
+                    on: App.b-start-macro;
+                    toggled(on) => { App.bee-changed("start-macro", on ? "1" : "0"); }
+                }
+            }
+            SettingCard {
+                title: "Open Bee Swarm";
+                description: "Also opens the game, for macros that don't do it themselves";
+                ToggleSwitch {
+                    on: App.b-open-roblox;
+                    toggled(on) => { App.bee-changed("open-roblox", on ? "1" : "0"); }
+                }
+            }
+            if App.b-macro == 0: NatroFolderCard {
+                user: App.sel.user;
+                check: App.b-natro-check;
+            }
+        }
+        if App.bee-section == 2: VerticalLayout {
+            spacing: 3px;
+            SettingCard {
+                title: "Session";
+                description: "Opening or closing it freezes this PC for about a second";
+                if App.sel.running: LinkButton {
+                    text: "Pause";
+                    clicked => { App.act("pause", App.sel.user); }
+                    Tooltip {
+                        text: @markdown("Stop the macro, keep the session open");
+                    }
+                }
+                if App.sel.on: LinkButton {
+                    text: "Show";
+                    clicked => { App.act("open-window", App.sel.user); }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Badge {
+                        text: App.sel.state;
+                        tone: App.sel.state-tone;
+                    }
+                }
+                ToggleSwitch {
+                    on: App.sel.on;
+                    toggled(on) => { App.act(on ? "start" : "stop", App.sel.user); }
+                }
+            }
+            SettingCard {
+                title: "Resolution";
+                description: "Applies the next time the session opens";
+                ComboBox {
+                    width: 150px;
+                    model: App.resolutions;
+                    current-index <=> App.b-res;
+                    selected => { App.bee-changed("resolution", App.b-res); }
+                }
+            }
+            SettingCard {
+                title: "Memory limit";
+                description: "Hard cap for the macro and Roblox together, applied live";
+                MemoryField {
+                    limit-mb: App.b-memory;
+                    min-mb: App.mem-min;
+                    max-mb: App.mem-max;
+                    default-mb: App.mem-default;
+                    changed(mb) => { App.bee-changed("memory", mb); }
+                }
+            }
+            SettingCard {
+                title: "Light session";
+                description: "Only Roblox and the macro run: no OneDrive, Edge, Teams, tips or background apps. Only for accounts Queenbee made.";
+                Badge {
+                    text: App.b-managed ? "On" : "Off: existing account";
+                    tone: App.b-managed ? Tone.success : Tone.secondary;
+                }
+            }
+        }
+    }
+}
+
+/// Title above a group of cards, with a gray hint on the right.
+component SectionHeader {
+    in property <string> text;
+    in property <string> hint;
+    HorizontalLayout {
+        padding-top: 12px;
+        padding-bottom: 4px;
+        padding-left: 2px;
+        spacing: 8px;
+        Text {
+            text: root.text;
+            font-size: 14px;
+            font-weight: 600;
+            color: Theme.text;
+        }
+        Text {
+            text: root.hint;
+            font-size: 12px;
+            color: Theme.text-secondary;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
     }
 }
 
@@ -406,206 +683,61 @@ component HivePage {
         VerticalLayout {
             alignment: start;
             spacing: 3px;
-            for row in App.bees: BeeRowView {
-                bee: row;
-                selected: row.user == App.selected-user;
-                menu(x, y) => { root.menu(row, x, y); }
-            }
-            Rectangle { height: 3px; }
-            SettingCard {
-                title: "Memory";
-                description: "Blue: what the bees use now. Light part: what their limits allow. The whole bar is this PC's memory.";
-                Text {
-                    text: App.memory-text;
-                    color: Theme.text;
-                    vertical-alignment: center;
+            // At a glance: the whole hive, apart from the list of bees.
+            HorizontalLayout {
+                spacing: 6px;
+                StatTile {
+                    glyph: "\u{E768}";
+                    label: "Running";
+                    value: App.stat-running;
+                    Note { text: App.some-off ? "Some bees are off" : "Every bee is on"; }
                 }
-                VerticalLayout {
-                    alignment: center;
-                    Gauge {
-                        used: App.mem-used;
-                        allowed: App.mem-allowed;
-                        allowed-warning: App.mem-warning;
+                StatTile {
+                    glyph: "\u{E9D9}";
+                    label: "Memory in use";
+                    value: App.stat-used;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            Gauge {
+                                used: App.mem-used;
+                                allowed: App.mem-allowed;
+                                allowed-warning: App.mem-warning;
+                            }
+                        }
+                        Note {
+                            text: App.stat-total;
+                            wrap: no-wrap;
+                        }
                     }
                 }
+                StatTile {
+                    glyph: "\u{E72E}";
+                    label: "Limits allowed";
+                    value: App.stat-allowed;
+                    tone: App.mem-warning ? Tone.warning : Tone.normal;
+                    Note { text: App.mem-warning ? "More than this PC can spare" : "The bees' limits added up"; }
+                }
+            }
+            SectionHeader {
+                text: "Bees";
+                hint: "Click a bee to change its settings";
+            }
+            for row in App.bees: VerticalLayout {
+                spacing: 3px;
+                BeeRowView {
+                    bee: row;
+                    selected: row.user == App.selected-user;
+                    open: row.user == App.selected-user && App.hive-open;
+                    menu(x, y) => { root.menu(row, x, y); }
+                }
+                if row.user == App.selected-user && App.hive-open: BeeEditor { }
             }
             if App.some-off: VerticalLayout {
-                padding-top: 4px;
+                padding-top: 6px;
                 Tip {
                     text: "Start your bees before you play, and leave them on: opening or closing a session freezes this PC for about a second.";
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Bee
-// ---------------------------------------------------------------------------
-
-component BeePage {
-    VerticalLayout {
-        spacing: 8px;
-        PageHeader {
-            SelectorBar {
-                items: ["Account", "Macro", "Session"];
-                current <=> App.bee-section;
-            }
-        }
-        ScrollView {
-            vertical-stretch: 1;
-            VerticalLayout {
-                alignment: start;
-                spacing: 3px;
-                if App.bee-section == 0: VerticalLayout {
-                    spacing: 3px;
-                    SettingCard {
-                        title: "Windows account";
-                        description: "Queenbee connects to it at " + App.b-host;
-                        Text {
-                            text: App.sel.user;
-                            font-weight: 600;
-                            color: Theme.text;
-                            vertical-alignment: center;
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            Badge { text: App.b-managed ? "Made by Queenbee" : "Existing"; }
-                        }
-                    }
-                    SettingCard {
-                        title: "Windows password";
-                        description: "Saved encrypted in the Windows Credential Manager";
-                        VerticalLayout {
-                            alignment: center;
-                            Badge {
-                                text: App.b-has-password ? "Saved" : "Missing";
-                                tone: App.b-has-password ? Tone.success : Tone.error;
-                            }
-                        }
-                        Button {
-                            text: "Change…";
-                            clicked => { App.act("password", App.sel.user); }
-                        }
-                    }
-                    SettingCard {
-                        title: "Roblox account";
-                        description: "Just a reminder: Queenbee never logs into Roblox";
-                        LineEdit {
-                            width: 180px;
-                            placeholder-text: "Username";
-                            text <=> App.b-roblox;
-                            edited(text) => { App.bee-changed("roblox", text); }
-                        }
-                    }
-                    SettingCard {
-                        title: "Notes";
-                        LineEdit {
-                            width: 260px;
-                            placeholder-text: "Anything to remember";
-                            text <=> App.b-notes;
-                            edited(text) => { App.bee-changed("notes", text); }
-                        }
-                    }
-                    SettingCard {
-                        title: "Delete this bee";
-                        description: "Asks for administrator rights";
-                        Button {
-                            text: "Delete…";
-                            clicked => { App.act("delete", App.sel.user); }
-                        }
-                    }
-                }
-                if App.bee-section == 1: VerticalLayout {
-                    spacing: 3px;
-                    SettingCard {
-                        title: "Macro";
-                        description: "Changing it restarts the macro";
-                        ComboBox {
-                            width: 180px;
-                            model: ["Natro Macro", "Revolution Macro"];
-                            current-index <=> App.b-macro;
-                            selected => { App.bee-changed("macro", App.b-macro); }
-                        }
-                    }
-                    SettingCard {
-                        title: "Start with the session";
-                        description: "Starts the macro as soon as the session opens";
-                        ToggleSwitch {
-                            on: App.b-start-macro;
-                            toggled(on) => { App.bee-changed("start-macro", on ? "1" : "0"); }
-                        }
-                    }
-                    SettingCard {
-                        title: "Open Bee Swarm";
-                        description: "Also opens the game, for macros that don't do it themselves";
-                        ToggleSwitch {
-                            on: App.b-open-roblox;
-                            toggled(on) => { App.bee-changed("open-roblox", on ? "1" : "0"); }
-                        }
-                    }
-                    if App.b-macro == 0: NatroFolderCard {
-                        user: App.sel.user;
-                        check: App.b-natro-check;
-                    }
-                }
-                if App.bee-section == 2: VerticalLayout {
-                    spacing: 3px;
-                    SettingCard {
-                        title: "Session";
-                        description: "Opening or closing it freezes this PC for about a second";
-                        if App.sel.running: LinkButton {
-                            text: "Pause";
-                            clicked => { App.act("pause", App.sel.user); }
-                            Tooltip {
-                                text: @markdown("Stop the macro, keep the session open");
-                            }
-                        }
-                        if App.sel.on: LinkButton {
-                            text: "Show";
-                            clicked => { App.act("open-window", App.sel.user); }
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            Badge {
-                                text: App.sel.state;
-                                tone: App.sel.state-tone;
-                            }
-                        }
-                        ToggleSwitch {
-                            on: App.sel.on;
-                            toggled(on) => { App.act(on ? "start" : "stop", App.sel.user); }
-                        }
-                    }
-                    SettingCard {
-                        title: "Resolution";
-                        description: "Applies the next time the session opens";
-                        ComboBox {
-                            width: 150px;
-                            model: App.resolutions;
-                            current-index <=> App.b-res;
-                            selected => { App.bee-changed("resolution", App.b-res); }
-                        }
-                    }
-                    SettingCard {
-                        title: "Memory limit";
-                        description: "Hard cap for the macro and Roblox together, applied live";
-                        MemoryField {
-                            limit-mb: App.b-memory;
-                            min-mb: App.mem-min;
-                            max-mb: App.mem-max;
-                            default-mb: App.mem-default;
-                            changed(mb) => { App.bee-changed("memory", mb); }
-                        }
-                    }
-                    SettingCard {
-                        title: "Light session";
-                        description: "Only Roblox and the macro run: no OneDrive, Edge, Teams, tips or background apps. Only for accounts Queenbee made.";
-                        Badge {
-                            text: App.b-managed ? "On" : "Off: existing account";
-                            tone: App.b-managed ? Tone.success : Tone.secondary;
-                        }
-                    }
                 }
             }
         }
@@ -632,7 +764,7 @@ component RevolutionPage {
                 spacing: 3px;
                 SettingCard {
                     title: "Revolution Macro";
-                    description: "Its settings are in its own window, inside the bee's session";
+                    description: "This bee runs its own copy, with its own settings";
                     VerticalLayout {
                         alignment: center;
                         Badge {
@@ -640,37 +772,59 @@ component RevolutionPage {
                             tone: App.sel.running ? Tone.success : Tone.secondary;
                         }
                     }
-                    Button {
+                    Btn {
                         text: App.sel.on ? "Show window" : "Start";
                         primary: true;
                         clicked => { App.act(App.sel.on ? "open-window" : "start", App.sel.user); }
                     }
                 }
-                SettingCard {
-                    title: "Settings and presets";
-                    description: "Export copies this bee's Revolution Macro settings and presets to the Drop folder; Import applies them to this bee (the macro restarts). From my PC uses the ones of your own Revolution Macro. The bee must be on.";
-                    Button {
-                        text: "Export";
-                        enabled: App.sel.agent;
-                        clicked => { App.act("rev-export", App.sel.user); }
-                    }
-                    Button {
-                        text: "Import";
-                        enabled: App.sel.agent;
-                        clicked => { App.act("rev-import", App.sel.user); }
-                    }
-                    Button {
-                        text: "From my PC";
-                        enabled: App.sel.agent;
-                        clicked => { App.act("rev-from-pc", App.sel.user); }
-                    }
+                if App.r-pending: InfoBar {
+                    text: "New settings are waiting: " + App.sel.user + " applies them when it starts.";
+                    caution: false;
                 }
                 SettingCard {
-                    title: "Drop folder";
-                    description: "Where exported settings are kept";
-                    Button {
+                    title: "Import and export";
+                    description: "Presets with their AI and hive color, app settings, hotbar, movement profiles. From or to your PC, another bee, or a saved export.";
+                    Btn {
+                        text: "Export…";
+                        glyph: "\u{EDE1}";
+                        enabled: App.r-has-settings;
+                        clicked => { App.act("rev-copy-from", App.sel.user); }
+                    }
+                    Btn {
+                        text: "Import…";
+                        glyph: "\u{E8B5}";
+                        primary: true;
+                        clicked => { App.act("rev-copy-to", App.sel.user); }
+                    }
+                }
+                SectionHeader {
+                    text: "Presets";
+                    hint: App.r-has-settings ? "What " + App.sel.user + "'s Revolution has now" : "";
+                }
+                if !App.r-has-settings: SettingCard {
+                    title: "No settings yet";
+                    description: "Revolution creates them the first time it runs here. Or import yours.";
+                }
+                for preset in App.r-presets: SettingCard {
+                    title: preset.name;
+                    strong: true;
+                    description: preset.details;
+                    if preset.is-default: Badge {
+                        text: "Default";
+                        tone: Tone.accent;
+                    }
+                }
+                if App.r-profiles != "": SettingCard {
+                    title: "Movement profiles";
+                    description: App.r-profiles;
+                }
+                SettingCard {
+                    title: "Saved exports";
+                    description: "In the Drop folder, so every bee can reach them too";
+                    Btn {
                         text: "Open";
-                        clicked => { App.act("open-rev-export", ""); }
+                        clicked => { App.act("open-rev-exports", ""); }
                     }
                 }
             }
@@ -735,11 +889,11 @@ component NatroPage {
                     }
                 }
             }
-            if App.n-changed > 0: Button {
+            if App.n-changed > 0: Btn {
                 text: "Undo";
                 clicked => { App.act("undo-natro", ""); }
             }
-            if App.n-changed > 0: Button {
+            if App.n-changed > 0: Btn {
                 text: "Apply";
                 primary: true;
                 clicked => { App.act("apply-natro", ""); }
@@ -843,7 +997,7 @@ component SystemPage {
                     }
                     SettingCard {
                         title: "Close Queenbee";
-                        Button {
+                        Btn {
                             text: "Close";
                             clicked => { App.act("quit", ""); }
                         }
@@ -862,7 +1016,7 @@ component SystemPage {
                             text: "Download";
                             clicked => { App.act("natro-download", ""); }
                         }
-                        Button {
+                        Btn {
                             text: "Browse…";
                             clicked => { App.act("browse-natro", ""); }
                         }
@@ -874,7 +1028,7 @@ component SystemPage {
                             short: App.rev-path;
                             full: App.rev-path-full;
                         }
-                        Button {
+                        Btn {
                             text: "Browse…";
                             clicked => { App.act("browse-revolution", ""); }
                         }
@@ -901,7 +1055,7 @@ component SystemPage {
                                 Tooltip { text: @markdown("\{App.rdp-details}"); }
                             }
                         }
-                        if !App.rdp-ready: Button {
+                        if !App.rdp-ready: Btn {
                             text: App.rdp-installed ? "Repair" : "Install";
                             primary: true;
                             clicked => { App.act("install-rdp", ""); }
@@ -941,7 +1095,7 @@ component SystemPage {
                     SettingCard {
                         title: "Shared with the bees";
                         description: "Agent, macro copies, plans and backups";
-                        Button {
+                        Btn {
                             text: "Open";
                             clicked => { App.act("open-shared", ""); }
                         }
@@ -949,7 +1103,7 @@ component SystemPage {
                     SettingCard {
                         title: "Drop folder";
                         description: "Files shared with every bee (shortcut on their desktop)";
-                        Button {
+                        Btn {
                             text: "Open";
                             clicked => { App.act("open-drop", ""); }
                         }
@@ -957,7 +1111,7 @@ component SystemPage {
                     if App.has-app-dir: SettingCard {
                         title: "Queenbee settings";
                         description: "Your bees and .rdp files";
-                        Button {
+                        Btn {
                             text: "Open";
                             clicked => { App.act("open-app-dir", ""); }
                         }
@@ -1058,6 +1212,142 @@ component NewBeeDialog inherits DialogFrame {
     }
     if App.nb-error != "": Text {
         text: App.nb-error;
+        color: Theme.error;
+        wrap: word-wrap;
+    }
+}
+
+/// Copy Revolution Macro settings: from one place to bees, your PC or a
+/// saved export, choosing what. Shows what the source holds.
+component CopyDialog inherits DialogFrame {
+    title: "Copy Revolution settings";
+    dialog-width: 640px;
+    ok-text: "Copy";
+    ok-enabled: App.rc-can-copy;
+    ok => { App.dialog-ok("copy"); }
+    cancel => { App.dialog-cancel("copy"); }
+
+    HorizontalLayout {
+        spacing: 20px;
+        // From, what it holds, what to copy.
+        VerticalLayout {
+            width: 300px;
+            spacing: 4px;
+            Text {
+                text: "From";
+                font-weight: 600;
+                color: Theme.text;
+            }
+            ComboBox {
+                model: App.rc-sources;
+                current-index <=> App.rc-source;
+                selected => { App.act("rc-source", App.rc-source); }
+            }
+            Rectangle {
+                height: 112px;
+                border-radius: 4px;
+                background: Theme.inset;
+                ScrollView {
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 5px;
+                        alignment: start;
+                        if App.rc-error != "": Text {
+                            text: App.rc-error;
+                            color: Theme.error;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        for preset in App.rc-presets: VerticalLayout {
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: preset.name;
+                                    font-weight: 600;
+                                    color: Theme.text;
+                                    overflow: elide;
+                                }
+                                if preset.is-default: Text {
+                                    text: "default";
+                                    font-size: 11px;
+                                    color: Theme.accent;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            Note { text: preset.details; }
+                        }
+                        if App.rc-extra != "": Note { text: App.rc-extra; }
+                    }
+                }
+            }
+            Text {
+                text: "What";
+                font-weight: 600;
+                color: Theme.text;
+            }
+            CheckLine {
+                text: "Presets";
+                note: "fields, AI, hive color, quests…";
+                checked: App.rc-p-presets;
+                toggled(on) => { App.rc-p-presets = on; }
+            }
+            CheckLine {
+                text: "Movement profiles";
+                note: "used by the AI";
+                checked: App.rc-p-profiles;
+                toggled(on) => { App.rc-p-profiles = on; }
+            }
+            CheckLine {
+                text: "App settings";
+                note: "hotkeys, Discord, graphics";
+                checked: App.rc-p-app;
+                toggled(on) => { App.rc-p-app = on; }
+            }
+            CheckLine {
+                text: "Hotbar and planters";
+                checked: App.rc-p-hotbar;
+                toggled(on) => { App.rc-p-hotbar = on; }
+            }
+            CheckLine {
+                text: "Accounts and private servers";
+                checked: App.rc-p-accounts;
+                toggled(on) => { App.rc-p-accounts = on; }
+            }
+        }
+        // To.
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 4px;
+            Text {
+                text: "To";
+                font-weight: 600;
+                color: Theme.text;
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                min-height: 120px;
+                VerticalLayout {
+                    alignment: start;
+                    for target[i] in App.rc-targets: CheckLine {
+                        text: target.label;
+                        note: target.note;
+                        checked: target.on;
+                        toggled => { App.act("rc-target", i); }
+                    }
+                }
+            }
+            if App.rc-export-on: LineEdit {
+                placeholder-text: "Name of the export";
+                text <=> App.rc-export-name;
+            }
+            Note {
+                text: "Bees apply them with Revolution closed: right away if they are on (the macro restarts), otherwise when they start. Presets with the same name are replaced, the others kept.";
+            }
+        }
+    }
+    if App.rc-message != "": Text {
+        text: App.rc-message;
         color: Theme.error;
         wrap: word-wrap;
     }
@@ -1268,25 +1558,19 @@ export component AppWindow inherits Window {
                     clicked => { App.act("show", "0"); }
                 }
                 NavTab {
-                    glyph: "\u{E77B}";
-                    text: "Bee";
+                    glyph: "\u{E945}";
+                    text: "Macro";
                     selected: App.page == 1;
                     clicked => { App.act("show", "1"); }
                 }
                 NavTab {
-                    glyph: "\u{E945}";
-                    text: "Macro";
+                    glyph: "\u{E713}";
+                    text: "System";
                     selected: App.page == 2;
                     clicked => { App.act("show", "2"); }
                 }
-                NavTab {
-                    glyph: "\u{E713}";
-                    text: "System";
-                    selected: App.page == 3;
-                    clicked => { App.act("show", "3"); }
-                }
                 Rectangle { horizontal-stretch: 1; }
-                Button {
+                Btn {
                     text: "New bee";
                     primary: true;
                     clicked => { App.act("new-bee", ""); }
@@ -1344,23 +1628,19 @@ export component AppWindow inherits Window {
                             height: 100%;
                             menu(row, x, y) => { root.show-bee-menu(row, x, y); }
                         }
-                        if (App.page == 1 || App.page == 2) && App.bees.length == 0: NoBee {
+                        if App.page == 1 && App.bees.length == 0: NoBee {
                             width: 100%;
                             height: 100%;
                         }
-                        if App.page == 1 && App.bees.length > 0: BeePage {
+                        if App.page == 1 && App.bees.length > 0 && App.sel.revolution: RevolutionPage {
                             width: 100%;
                             height: 100%;
                         }
-                        if App.page == 2 && App.bees.length > 0 && App.sel.revolution: RevolutionPage {
+                        if App.page == 1 && App.bees.length > 0 && !App.sel.revolution: NatroPage {
                             width: 100%;
                             height: 100%;
                         }
-                        if App.page == 2 && App.bees.length > 0 && !App.sel.revolution: NatroPage {
-                            width: 100%;
-                            height: 100%;
-                        }
-                        if App.page == 3: SystemPage {
+                        if App.page == 2: SystemPage {
                             width: 100%;
                             height: 100%;
                         }
@@ -1459,6 +1739,7 @@ export component AppWindow inherits Window {
         if App.dialog == "delete": DeleteDialog { width: 100%; height: 100%; }
         if App.dialog == "warn": WarnDialog { width: 100%; height: 100%; }
         if App.dialog == "quit": QuitDialog { width: 100%; height: 100%; }
+        if App.dialog == "copy": CopyDialog { width: 100%; height: 100%; }
         if App.install-open: InstallDialog { width: 100%; height: 100%; }
         if App.password-open: PasswordDialog { width: 100%; height: 100%; }
     }
@@ -1508,22 +1789,14 @@ export component AppWindow inherits Window {
             }
             MenuSeparator { }
             if root.menu-bee.revolution: MenuEntry {
-                text: "Export settings to Drop";
-                glyph: "\u{EDE1}";
-                enabled: root.menu-bee.agent;
-                clicked => { App.act("rev-export", root.menu-bee.user); }
-            }
-            if root.menu-bee.revolution: MenuEntry {
-                text: "Import settings from Drop";
+                text: "Import Revolution settings…";
                 glyph: "\u{E8B5}";
-                enabled: root.menu-bee.agent;
-                clicked => { App.act("rev-import", root.menu-bee.user); }
+                clicked => { App.act("rev-copy-to", root.menu-bee.user); }
             }
             if root.menu-bee.revolution: MenuEntry {
-                text: "Import settings from my PC";
-                glyph: "\u{E977}";
-                enabled: root.menu-bee.agent;
-                clicked => { App.act("rev-from-pc", root.menu-bee.user); }
+                text: "Export Revolution settings…";
+                glyph: "\u{EDE1}";
+                clicked => { App.act("rev-copy-from", root.menu-bee.user); }
             }
             if !root.menu-bee.revolution: MenuEntry {
                 text: "Update Natro copy";
@@ -1599,7 +1872,7 @@ export component AppWindow inherits Window {
             MenuEntry {
                 text: "Settings";
                 glyph: "\u{E713}";
-                clicked => { App.act("show", "3"); }
+                clicked => { App.act("show", "2"); }
             }
             MenuSeparator { }
             MenuEntry {

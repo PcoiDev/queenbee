@@ -9,6 +9,7 @@ getrandom = "0.4.3"
 rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+serde_yaml_ng = "0.10"
 sha2 = "0.11.3"
 # The interface (Fluent style, see build.rs).
 slint = "1.19.1"
