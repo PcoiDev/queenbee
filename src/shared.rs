@@ -66,9 +66,15 @@ pub fn revolution_export_dir() -> PathBuf {
     drop_dir().join("RevolutionMacro")
 }
 
-/// What is copied of `%APPDATA%\RevolutionMacro`: the settings and movement
-/// profiles only (never `.auth`, nor the DLLs, fonts and models it re-downloads).
-const REVOLUTION_PARTS: [&str; 2] = ["settings", "profiles"];
+/// What is copied of `%APPDATA%\RevolutionMacro`: settings, presets (movement
+/// profiles, patterns), last state and the window's own saved choices. Never
+/// `.auth`, nor the DLLs, fonts and models it downloads again.
+const REVOLUTION_PARTS: [&str; 4] = [
+    "settings",
+    "profiles",
+    ".state",
+    r"WebView2\EBWebView\Default\Local Storage",
+];
 
 /// Copies the Revolution Macro settings of the account whose `%APPDATA%` is
 /// `appdata` into the Drop folder, replacing the previous export.
@@ -79,11 +85,24 @@ pub fn revolution_export(appdata: &Path) -> anyhow::Result<()> {
     }
     let _ = std::fs::remove_dir_all(&to);
     for part in REVOLUTION_PARTS {
-        if from.join(part).exists() {
-            copy_dir(&from.join(part), &to.join(part))?;
-        }
+        copy_part(&from.join(part), &to.join(part))?;
     }
     Ok(())
+}
+
+/// Copies a file or a folder, if it exists.
+fn copy_part(from: &Path, to: &Path) -> anyhow::Result<()> {
+    if from.is_dir() {
+        copy_dir(from, to)
+    } else if from.is_file() {
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::copy(from, to).with_context(|| format!("cannot copy {}", from.display()))?;
+        Ok(())
+    } else {
+        Ok(())
+    }
 }
 
 /// Copies the exported settings over those of the account whose
@@ -94,9 +113,7 @@ pub fn revolution_import(appdata: &Path) -> anyhow::Result<()> {
         bail!("nothing exported yet: export settings from a bee or from this PC first");
     }
     for part in REVOLUTION_PARTS {
-        if from.join(part).exists() {
-            copy_dir(&from.join(part), &to.join(part))?;
-        }
+        copy_part(&from.join(part), &to.join(part))?;
     }
     Ok(())
 }

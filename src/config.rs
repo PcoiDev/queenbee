@@ -49,6 +49,32 @@ pub struct General {
     /// Roblox or Discord runs (the PC freezes for about a second then).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_session_warning: bool,
+    /// Light, dark, or follow Windows.
+    #[serde(default, skip_serializing_if = "ThemeChoice::is_default")]
+    pub theme: ThemeChoice,
+    /// Close Queenbee without asking first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_close_confirm: bool,
+    /// Stop every bee (macros and sessions) when Queenbee closes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_bees_on_close: bool,
+}
+
+/// Look of the window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    /// Same as Windows.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    fn is_default(&self) -> bool {
+        *self == Self::System
+    }
 }
 
 /// A bee: a Windows account dedicated to a bot and its RDP session.

@@ -37,7 +37,7 @@ use eframe::egui::{
 };
 use zeroize::Zeroizing;
 
-use crate::config::{self, Bee, Config, MacroKind, RESOLUTIONS};
+use crate::config::{self, Bee, Config, MacroKind, RESOLUTIONS, ThemeChoice};
 use crate::ini::Setting;
 use crate::natro::OwnerCheck;
 use crate::rdpwrapkit::{self, InstallEvent};
@@ -193,6 +193,8 @@ pub struct QueenbeeApp {
     /// Theme the title bar was last painted for.
     title_bar: Option<bool>,
     frames: u32,
+    /// The close was confirmed (or needs no confirmation): let it happen.
+    quitting: bool,
 }
 
 /// RDPWrapKit installation steps.
@@ -217,6 +219,8 @@ enum Dialog {
         apps: Vec<String>,
         dont_ask: bool,
     },
+    /// Closing Queenbee while bees are on.
+    Quit { stop: bool, dont_ask: bool },
 }
 
 struct NewBeeForm {
@@ -303,6 +307,8 @@ enum Action {
     BrowseRevolution,
     Select(String),
     Show(Page),
+    /// Select a bee and show one of its pages.
+    OpenPage(String, Page),
     /// Open the session and start the macro.
     Start(String),
     /// Stop the macro, keep the session.
@@ -330,6 +336,11 @@ enum Action {
     /// Fix the bee's Natro copy so it only closes its own Roblox.
     FixNatro(String),
     SetSessionWarning(bool),
+    SetTheme(ThemeChoice),
+    SetConfirmClose(bool),
+    SetStopOnClose(bool),
+    /// Close the window (asks first if bees are on).
+    Quit,
 }
 
 impl QueenbeeApp {
@@ -362,8 +373,10 @@ impl QueenbeeApp {
             status: None,
             title_bar: None,
             frames: 0,
+            quitting: false,
         };
         app.reload_config();
+        theme::set_theme(ctx, app.config.general.theme);
         app.selected = app.config.bees.first().map(|bee| key(&bee.windows_user));
         // Debug builds: `QUEENBEE_PAGE=macro` opens on that tab (`bee:2` on
         // its third section), `new` on the New bee dialog (for previews).
@@ -768,6 +781,10 @@ impl QueenbeeApp {
                     Err(e) => self.set_status(format!("Cannot read this PC's settings: {e:#}"), true),
                 }
             }
+            Action::OpenPage(user, page) => {
+                self.perform(Action::Select(user));
+                self.perform(Action::Show(page));
+            }
             Action::ApplyNatro => self.apply_natro(),
             Action::UndoNatro => {
                 if let Some(NatroEditor { rows: Ok(rows), .. }) = &mut self.natro {
@@ -804,6 +821,20 @@ impl QueenbeeApp {
                 self.config.general.skip_session_warning = !warn;
                 self.save_config();
             }
+            Action::SetTheme(choice) => {
+                self.config.general.theme = choice;
+                theme::set_theme(&self.ctx, choice);
+                self.save_config();
+            }
+            Action::SetConfirmClose(ask) => {
+                self.config.general.skip_close_confirm = !ask;
+                self.save_config();
+            }
+            Action::SetStopOnClose(stop) => {
+                self.config.general.stop_bees_on_close = stop;
+                self.save_config();
+            }
+            Action::Quit => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
     }
 
@@ -1267,6 +1298,90 @@ impl QueenbeeApp {
         }
     }
 
+    // ----- Closing Queenbee -----
+
+    fn any_bee_on(&self) -> bool {
+        self.config.bees.iter().any(|bee| self.state(bee).is_on())
+    }
+
+    /// Asks before closing while bees are on (unless told not to), and
+    /// stops them on the way out if that is what Settings says.
+    fn watch_close(&mut self, ctx: &egui::Context) {
+        if self.quitting || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.any_bee_on() && !self.config.general.skip_close_confirm {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.dialog.is_none() {
+                self.dialog = Some(Dialog::Quit {
+                    stop: self.config.general.stop_bees_on_close,
+                    dont_ask: false,
+                });
+            }
+        } else {
+            self.quitting = true;
+            self.stop_bees_if_asked();
+        }
+    }
+
+    fn stop_bees_if_asked(&self) {
+        if !self.config.general.stop_bees_on_close {
+            return;
+        }
+        for bee in self.config.bees.iter().filter(|bee| self.state(bee).is_on()) {
+            let _ = shared::send_command(&bee.windows_user, AgentCommand::SignOut);
+        }
+    }
+
+    fn quit_dialog(&mut self, ctx: &egui::Context, stop: &mut bool, dont_ask: &mut bool) -> bool {
+        let running = self
+            .config
+            .bees
+            .iter()
+            .filter(|bee| self.state(bee).is_on())
+            .count();
+        let (mut go, mut cancel) = (false, false);
+        let response = theme::dialog(
+            ctx,
+            "quit",
+            420.0,
+            |ui| {
+                let c = theme::colors(ui);
+                theme::dialog_title(ui, "Close Queenbee?");
+                ui.label(format!(
+                    "{running} bee(s) are on. They keep running without Queenbee, but \
+                     you can't control them until you open it again."
+                ));
+                ui.label(
+                    RichText::new("Closing a session freezes this PC for about a second.")
+                        .color(c.text_secondary),
+                );
+                ui.horizontal(|ui| {
+                    widgets::toggle(ui, stop);
+                    ui.label("Also stop the bees (close their sessions)");
+                });
+                ui.horizontal(|ui| {
+                    widgets::toggle(ui, dont_ask);
+                    ui.label("Don't ask again");
+                });
+            },
+            |ui| {
+                cancel = theme::button(ui, "Cancel").clicked();
+                go = theme::primary_button(ui, "Close").clicked();
+            },
+        );
+        if go {
+            self.config.general.stop_bees_on_close = *stop;
+            self.config.general.skip_close_confirm = *dont_ask;
+            self.save_config();
+            self.quitting = true;
+            self.stop_bees_if_asked();
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return false;
+        }
+        !(cancel || response.should_close())
+    }
+
     // ----- RDPWrapKit -----
 
     /// Starts the RDPWrapKit installation in a background thread.
@@ -1450,7 +1565,8 @@ impl QueenbeeApp {
             .show(ctx, |ui| {
                 ui.multiply_opacity(appear.min(fade));
                 egui::Frame::new()
-                    .fill(c.button)
+                    .fill(c.field)
+                    .stroke(egui::Stroke::new(1.0, c.border))
                     .corner_radius(theme::BOX_RADIUS)
                     .inner_margin(Margin::symmetric(12, 8))
                     .shadow(ui.visuals().popup_shadow)
@@ -1685,6 +1801,75 @@ impl QueenbeeApp {
             actions.push(Action::Select(bee.windows_user.clone()));
             actions.push(Action::Show(Page::Bee));
         }
+        response.context_menu(|ui| self.bee_menu(ui, bee, state, actions));
+    }
+
+    /// Right-click menu of a bee.
+    fn bee_menu(&self, ui: &mut egui::Ui, bee: &Bee, state: BeeState, actions: &mut Vec<Action>) {
+        let user = bee.windows_user.clone();
+        ui.set_min_width(210.0);
+        if state.is_on() {
+            menu_item(ui, actions, "Show session window", true, Action::OpenWindow(user.clone()));
+            menu_item(
+                ui,
+                actions,
+                "Pause the macro",
+                state == BeeState::Running,
+                Action::Pause(user.clone()),
+            );
+            menu_item(ui, actions, "Stop (close the session)", true, Action::Stop(user.clone()));
+        } else {
+            menu_item(ui, actions, "Start", true, Action::Start(user.clone()));
+        }
+        ui.separator();
+        menu_item(ui, actions, "Bee settings…", true, Action::OpenPage(user.clone(), Page::Bee));
+        menu_item(ui, actions, "Macro settings…", true, Action::OpenPage(user.clone(), Page::Macro));
+        ui.separator();
+        match bee.roblox.macro_kind {
+            MacroKind::Revolution => {
+                let on = self.agent_status(&user).is_some();
+                menu_item(ui, actions, "Export settings to Drop", on, Action::RevolutionExport(user.clone()));
+                menu_item(ui, actions, "Import settings from Drop", on, Action::RevolutionImport(user.clone()));
+                menu_item(ui, actions, "Import settings from my PC", on, Action::RevolutionFromPc(user.clone()));
+            }
+            MacroKind::Natro => {
+                menu_item(ui, actions, "Update Natro copy", true, Action::UpdateNatro(user.clone()));
+                menu_item(
+                    ui,
+                    actions,
+                    "Open Natro folder",
+                    true,
+                    Action::OpenFolder(shared::natro_dir(&user)),
+                );
+            }
+        }
+        menu_item(ui, actions, "Open Drop folder", true, Action::OpenFolder(shared::drop_dir()));
+        menu_item(ui, actions, "Change Windows password…", true, Action::Password(user.clone()));
+        ui.separator();
+        menu_item(ui, actions, "Delete bee…", true, Action::Delete(user));
+    }
+
+    /// Right-click menu of the empty part of a page.
+    fn page_menu(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let states: Vec<BeeState> = self.config.bees.iter().map(|bee| self.state(bee)).collect();
+        ui.set_min_width(210.0);
+        menu_item(ui, actions, "New bee…", true, Action::NewBee);
+        ui.separator();
+        menu_item(
+            ui,
+            actions,
+            "Start all",
+            states.iter().any(|s| *s != BeeState::Running),
+            Action::StartAll,
+        );
+        menu_item(ui, actions, "Pause all", states.contains(&BeeState::Running), Action::PauseAll);
+        menu_item(ui, actions, "Stop all", states.iter().any(|s| s.is_on()), Action::StopAll);
+        ui.separator();
+        menu_item(ui, actions, "Refresh", true, Action::Refresh);
+        menu_item(ui, actions, "Open Drop folder", true, Action::OpenFolder(shared::drop_dir()));
+        menu_item(ui, actions, "Settings", true, Action::Show(Page::System));
+        ui.separator();
+        menu_item(ui, actions, "Close Queenbee", true, Action::Quit);
     }
 
     /// Memory of all the bees together, against this PC's memory.
@@ -1971,15 +2156,6 @@ impl QueenbeeApp {
                     "Revolution Macro",
                     "Its settings are in its own window, inside the bee's session",
                     |ui| {
-                        if theme::light_button(ui, "Export", c.link).clicked() {
-                            actions.push(Action::RevolutionExport(user.clone()));
-                        }
-                        if theme::light_button(ui, "Import", c.link).clicked() {
-                            actions.push(Action::RevolutionImport(user.clone()));
-                        }
-                        if theme::light_button(ui, "From my PC", c.link).clicked() {
-                            actions.push(Action::RevolutionFromPc(user.clone()));
-                        }
                         if state.is_on() {
                             if theme::primary_button(ui, "Show window").clicked() {
                                 actions.push(Action::OpenWindow(user.clone()));
@@ -1994,6 +2170,33 @@ impl QueenbeeApp {
                         }
                     },
                 );
+                let session_on = self.agent_status(&user).is_some();
+                widgets::card_row(
+                    ui,
+                    "Settings and presets",
+                    "Export copies this bee's Revolution Macro settings and presets to the \
+                     Drop folder; Import applies them to this bee (the macro restarts). \
+                     From my PC uses the ones of your own Revolution Macro. The bee must \
+                     be on.",
+                    |ui| {
+                        ui.add_enabled_ui(session_on, |ui| {
+                            if theme::button(ui, "Export").clicked() {
+                                actions.push(Action::RevolutionExport(user.clone()));
+                            }
+                            if theme::button(ui, "Import").clicked() {
+                                actions.push(Action::RevolutionImport(user.clone()));
+                            }
+                            if theme::button(ui, "From my PC").clicked() {
+                                actions.push(Action::RevolutionFromPc(user.clone()));
+                            }
+                        });
+                    },
+                );
+                widgets::card_row(ui, "Drop folder", "Where exported settings are kept", |ui| {
+                    if theme::button(ui, "Open").clicked() {
+                        actions.push(Action::OpenFolder(shared::revolution_export_dir()));
+                    }
+                });
             });
             return;
         }
@@ -2116,7 +2319,7 @@ impl QueenbeeApp {
         header(
             ui,
             "system_sections",
-            &["Macros", "Remote Desktop", "Folders"],
+            &["General", "Macros", "Remote Desktop", "Folders"],
             &mut self.sub_page[index],
             |_| {},
         );
@@ -2155,6 +2358,52 @@ impl QueenbeeApp {
 
         rows(ui, |ui| match section {
             0 => {
+                widgets::card_row(ui, "Theme", "Light, dark, or the same as Windows", |ui| {
+                    let mut choice = match self.config.general.theme {
+                        ThemeChoice::System => 0,
+                        ThemeChoice::Light => 1,
+                        ThemeChoice::Dark => 2,
+                    };
+                    if widgets::segmented(
+                        ui,
+                        ui.scope_id().with("theme_choice"),
+                        &["System", "Light", "Dark"],
+                        &mut choice,
+                    ) {
+                        actions.push(Action::SetTheme(
+                            [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark][choice],
+                        ));
+                    }
+                });
+                widgets::card_row(
+                    ui,
+                    "Ask before closing",
+                    "Asks first when you close Queenbee while bees are on",
+                    |ui| {
+                        let mut ask = !self.config.general.skip_close_confirm;
+                        if widgets::toggle(ui, &mut ask).changed() {
+                            actions.push(Action::SetConfirmClose(ask));
+                        }
+                    },
+                );
+                widgets::card_row(
+                    ui,
+                    "Stop the bees when closing",
+                    "Closes the bees' sessions when Queenbee closes. Off: they keep running.",
+                    |ui| {
+                        let mut stop = self.config.general.stop_bees_on_close;
+                        if widgets::toggle(ui, &mut stop).changed() {
+                            actions.push(Action::SetStopOnClose(stop));
+                        }
+                    },
+                );
+                widgets::card_row(ui, "Close Queenbee", "", |ui| {
+                    if theme::button(ui, "Close").clicked() {
+                        actions.push(Action::Quit);
+                    }
+                });
+            }
+            1 => {
                 widgets::card_row(
                     ui,
                     "Natro Macro",
@@ -2189,7 +2438,7 @@ impl QueenbeeApp {
                     },
                 );
             }
-            1 => {
+            2 => {
                 widgets::card_row(
                     ui,
                     "RDPWrapKit",
@@ -2293,6 +2542,7 @@ impl QueenbeeApp {
                 apps,
                 dont_ask,
             } => self.session_warning_dialog(ctx, action, apps, dont_ask),
+            Dialog::Quit { stop, dont_ask } => self.quit_dialog(ctx, stop, dont_ask),
         };
         if keep_open && self.dialog.is_none() {
             self.dialog = Some(dialog);
@@ -2634,6 +2884,23 @@ impl QueenbeeApp {
 
 // ----- Small helpers -----
 
+/// One entry of a right-click menu: closes the menu and does `action`.
+fn menu_item(
+    ui: &mut egui::Ui,
+    actions: &mut Vec<Action>,
+    text: &str,
+    enabled: bool,
+    action: Action,
+) {
+    if ui
+        .add_enabled(enabled, egui::Button::new(text).frame(false))
+        .clicked()
+    {
+        actions.push(action);
+        ui.close();
+    }
+}
+
 /// Top of a page: section pills on the left (with ‹ › when there are many),
 /// `right` (the bee picker) on the right.
 fn header(
@@ -2894,6 +3161,7 @@ impl eframe::App for QueenbeeApp {
         self.poll_task();
         self.poll_states();
         self.autosave_bee_edit();
+        self.watch_close(ctx);
 
         // Title bar in the app's colors (again when the theme changes; the
         // first frames too, as the window may not be shown yet).
@@ -2923,7 +3191,14 @@ impl eframe::App for QueenbeeApp {
             }))
             .exact_size(36.0)
             .show_separator_line(false)
-            .show(ui, |ui| self.tab_bar(ui, &mut actions));
+            .show(ui, |ui| {
+                // The line the tabs sit on (the selected tab covers it).
+                let rect = ui.max_rect();
+                let x = ui.ctx().content_rect().x_range();
+                let line = egui::Stroke::new(1.0, c.border);
+                ui.painter().hline(x, rect.bottom() - 0.5, line);
+                self.tab_bar(ui, &mut actions);
+            });
         egui::Panel::bottom("bar")
             .frame(frame(Margin {
                 left: 8,
@@ -2932,7 +3207,13 @@ impl eframe::App for QueenbeeApp {
                 bottom: 7,
             }))
             .show_separator_line(false)
-            .show(ui, |ui| self.bottom_bar(ui, &mut actions));
+            .show(ui, |ui| {
+                let x = ui.ctx().content_rect().x_range();
+                let top = ui.max_rect().top() - 7.0;
+                ui.painter()
+                    .hline(x, top + 0.5, egui::Stroke::new(1.0, c.separator));
+                self.bottom_bar(ui, &mut actions);
+            });
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(Margin::same(10)))
             .show(ui, |ui| {
@@ -2940,6 +3221,10 @@ impl eframe::App for QueenbeeApp {
                 let page = ui.max_rect().expand(10.0);
                 theme::paint_page(ui.painter(), page);
                 ui.spacing_mut().item_spacing.y = 5.0;
+                // Right-click on the empty part of a page.
+                let background =
+                    ui.interact(ui.max_rect(), ui.scope_id().with("page_background"), Sense::click());
+                background.context_menu(|ui| self.page_menu(ui, &mut actions));
                 self.page(ui, &mut actions);
             });
 
