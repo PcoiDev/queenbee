@@ -61,6 +61,46 @@ pub fn drop_dir() -> PathBuf {
     root().join("Drop")
 }
 
+/// Revolution Macro settings, as exported (inside the Drop folder).
+pub fn revolution_export_dir() -> PathBuf {
+    drop_dir().join("RevolutionMacro")
+}
+
+/// What is copied of `%APPDATA%\RevolutionMacro`: the settings and movement
+/// profiles only (never `.auth`, nor the DLLs, fonts and models it re-downloads).
+const REVOLUTION_PARTS: [&str; 2] = ["settings", "profiles"];
+
+/// Copies the Revolution Macro settings of the account whose `%APPDATA%` is
+/// `appdata` into the Drop folder, replacing the previous export.
+pub fn revolution_export(appdata: &Path) -> anyhow::Result<()> {
+    let (from, to) = (appdata.join("RevolutionMacro"), revolution_export_dir());
+    if !REVOLUTION_PARTS.iter().any(|part| from.join(part).exists()) {
+        bail!("no Revolution Macro settings in {}: start it once", from.display());
+    }
+    let _ = std::fs::remove_dir_all(&to);
+    for part in REVOLUTION_PARTS {
+        if from.join(part).exists() {
+            copy_dir(&from.join(part), &to.join(part))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies the exported settings over those of the account whose
+/// `%APPDATA%` is `appdata`. Revolution Macro must be closed.
+pub fn revolution_import(appdata: &Path) -> anyhow::Result<()> {
+    let (from, to) = (revolution_export_dir(), appdata.join("RevolutionMacro"));
+    if !from.exists() {
+        bail!("nothing exported yet: export settings from a bee or from this PC first");
+    }
+    for part in REVOLUTION_PARTS {
+        if from.join(part).exists() {
+            copy_dir(&from.join(part), &to.join(part))?;
+        }
+    }
+    Ok(())
+}
+
 fn plan_path(user: &str) -> PathBuf {
     bee_dir(user).join("plan.toml")
 }
@@ -294,6 +334,10 @@ pub enum AgentCommand {
     StopMacro,
     /// Stop the macro and sign the bee's session out.
     SignOut,
+    /// Copy the Revolution Macro settings of this bee into the Drop folder.
+    ExportSettings,
+    /// Replace them with the ones in the Drop folder (restarts the macro).
+    ImportSettings,
 }
 
 impl AgentCommand {
@@ -303,6 +347,8 @@ impl AgentCommand {
             AgentCommand::RestartMacro => "restart-macro",
             AgentCommand::StopMacro => "stop-macro",
             AgentCommand::SignOut => "sign-out",
+            AgentCommand::ExportSettings => "export-settings",
+            AgentCommand::ImportSettings => "import-settings",
         }
     }
 
@@ -312,6 +358,8 @@ impl AgentCommand {
             "restart-macro" => Some(AgentCommand::RestartMacro),
             "stop-macro" => Some(AgentCommand::StopMacro),
             "sign-out" => Some(AgentCommand::SignOut),
+            "export-settings" => Some(AgentCommand::ExportSettings),
+            "import-settings" => Some(AgentCommand::ImportSettings),
             _ => None,
         }
     }
@@ -387,6 +435,8 @@ mod tests {
             AgentCommand::RestartMacro,
             AgentCommand::StopMacro,
             AgentCommand::SignOut,
+            AgentCommand::ExportSettings,
+            AgentCommand::ImportSettings,
         ] {
             assert_eq!(AgentCommand::parse(command.as_str()), Some(command));
         }
