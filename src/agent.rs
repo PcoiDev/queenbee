@@ -219,6 +219,23 @@ impl Agent {
                 self.stop_macro();
                 self.message = "Macro stopped.".into();
             }
+            AgentCommand::ExportSettings => {
+                self.message = match shared::revolution_export(&appdata()) {
+                    Ok(()) => "Revolution Macro settings exported to the Drop folder.".into(),
+                    Err(e) => format!("Cannot export the settings: {e:#}"),
+                };
+            }
+            AgentCommand::ImportSettings => {
+                let was_running = self.wanted;
+                self.stop_macro();
+                self.message = match shared::revolution_import(&appdata()) {
+                    Ok(()) => "Revolution Macro settings imported.".into(),
+                    Err(e) => format!("Cannot import the settings: {e:#}"),
+                };
+                if was_running {
+                    self.start_macro();
+                }
+            }
             AgentCommand::SignOut => {
                 self.stop_macro();
                 self.message = "Signing out…".into();
@@ -292,6 +309,11 @@ impl Agent {
             },
         );
     }
+}
+
+/// `%APPDATA%` of this account.
+fn appdata() -> std::path::PathBuf {
+    std::env::var_os("APPDATA").unwrap_or_default().into()
 }
 
 /// Roblox installs per account: download and run the official installer

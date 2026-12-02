@@ -317,6 +317,12 @@ enum Action {
     Delete(String),
     Password(String),
     OpenFolder(PathBuf),
+    /// Revolution Macro settings: bee -> Drop folder.
+    RevolutionExport(String),
+    /// Revolution Macro settings: Drop folder -> bee.
+    RevolutionImport(String),
+    /// Revolution Macro settings: this PC -> Drop folder -> bee.
+    RevolutionFromPc(String),
     ApplyNatro,
     UndoNatro,
     /// Copy your Natro folder again into the bee's own copy.
@@ -752,6 +758,15 @@ impl QueenbeeApp {
             Action::OpenFolder(dir) => {
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = Command::new("explorer.exe").arg(dir).spawn();
+            }
+            Action::RevolutionExport(user) => self.revolution_order(&user, AgentCommand::ExportSettings),
+            Action::RevolutionImport(user) => self.revolution_order(&user, AgentCommand::ImportSettings),
+            Action::RevolutionFromPc(user) => {
+                let appdata = std::env::var_os("APPDATA").unwrap_or_default();
+                match shared::revolution_export(std::path::Path::new(&appdata)) {
+                    Ok(()) => self.revolution_order(&user, AgentCommand::ImportSettings),
+                    Err(e) => self.set_status(format!("Cannot read this PC's settings: {e:#}"), true),
+                }
             }
             Action::ApplyNatro => self.apply_natro(),
             Action::UndoNatro => {
@@ -1237,6 +1252,18 @@ impl QueenbeeApp {
                 self.load_natro(&user);
             }
             Err(e) => self.set_status(format!("Cannot save the Natro settings: {e:#}"), true),
+        }
+    }
+
+    /// Asks a running bee to export or import its Revolution Macro settings.
+    fn revolution_order(&mut self, user: &str, command: AgentCommand) {
+        if self.agent_status(user).is_none() {
+            self.set_status(format!("Start {user} first: its session must be open."), true);
+            return;
+        }
+        match shared::send_command(user, command) {
+            Ok(()) => self.set_status("Done in a few seconds (see the Drop folder).", false),
+            Err(e) => self.set_status(format!("{e:#}"), true),
         }
     }
 
@@ -1944,6 +1971,15 @@ impl QueenbeeApp {
                     "Revolution Macro",
                     "Its settings are in its own window, inside the bee's session",
                     |ui| {
+                        if theme::light_button(ui, "Export", c.link).clicked() {
+                            actions.push(Action::RevolutionExport(user.clone()));
+                        }
+                        if theme::light_button(ui, "Import", c.link).clicked() {
+                            actions.push(Action::RevolutionImport(user.clone()));
+                        }
+                        if theme::light_button(ui, "From my PC", c.link).clicked() {
+                            actions.push(Action::RevolutionFromPc(user.clone()));
+                        }
                         if state.is_on() {
                             if theme::primary_button(ui, "Show window").clicked() {
                                 actions.push(Action::OpenWindow(user.clone()));
