@@ -1,8 +1,10 @@
-//! Queenbee user interface (egui, Windows 10 style).
+//! Queenbee user interface (egui, classic Windows look).
 //!
-//! Phase 1: list of the bees read from the TOML file, saving their Windows
-//! password in the Credential Manager, opening their session with mstsc,
-//! and checking / installing RDPWrapKit.
+//! Layout, like a classic Windows tool:
+//! - menu bar (Fichier / Outils / Aide);
+//! - yellow bar when RDPWrapKit is missing;
+//! - "Abeilles" group box: list of the bees + action buttons;
+//! - status bar at the bottom.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -11,18 +13,17 @@ use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
-use eframe::egui::{self, Align, FontFamily, FontId, Layout, Margin, RichText, Stroke, StrokeKind};
+use eframe::egui::{self, Align, Key, Layout, Margin, RichText, Stroke};
 use zeroize::Zeroizing;
 
 use crate::config::{self, Bee, Config};
+use crate::list_view::{self, Cell, Column};
 use crate::rdpwrapkit::{self, InstallEvent};
-use crate::theme::{Colors, Palette, STRONG_FAMILY, icon};
+use crate::theme::{self, color};
 use crate::{credentials, rdp, shell};
 
 /// Whole application state.
 pub struct QueenbeeApp {
-    /// Extra Fluent colors (cards, InfoBar…) for both themes.
-    palette: Palette,
     /// Path of the TOML file (`None` if APPDATA could not be found).
     config_path: Option<PathBuf>,
     /// Folder where `.rdp` files are generated.
@@ -30,7 +31,7 @@ pub struct QueenbeeApp {
     /// Last successfully loaded config. Kept even if a reload fails,
     /// so a typo in the file doesn't make every bee disappear.
     config: Config,
-    /// Error from the last load, shown in red.
+    /// Error from the last load.
     config_error: Option<String>,
     /// Is a password saved for each address? (`Err` = could not check)
     credential_state: HashMap<Ipv4Addr, Result<bool, String>>,
@@ -40,9 +41,11 @@ pub struct QueenbeeApp {
     install: Install,
     /// mstsc windows opened by Queenbee, by address.
     mstsc_windows: HashMap<Ipv4Addr, Child>,
+    /// Bee selected in the list (by address, so it survives a reload).
+    selected: Option<Ipv4Addr>,
     /// Password entry dialog, when open.
     password_dialog: Option<PasswordDialog>,
-    /// Message shown at the bottom of the window.
+    /// Message shown in the status bar.
     status: Option<StatusMessage>,
 }
 
@@ -59,7 +62,7 @@ enum Install {
     },
 }
 
-/// Content of the "save password" dialog.
+/// Content of the "password" dialog.
 struct PasswordDialog {
     host: Ipv4Addr,
     user: String,
@@ -74,18 +77,24 @@ struct StatusMessage {
     is_error: bool,
 }
 
-/// Severity of an InfoBar, as in WinUI.
-#[derive(Clone, Copy)]
-enum Severity {
-    Info,
-    Caution,
-    Critical,
+/// Everything the user can ask for. Clicks are turned into an `Action`
+/// while drawing and handled afterwards, which avoids modifying `self`
+/// while the interface is still borrowing it.
+enum Action {
+    EditConfig,
+    Refresh,
+    OpenAppFolder,
+    InstallRdpWrapKit,
+    OpenRdpWrapKitPage,
+    Connect(Ipv4Addr),
+    EditPassword(Ipv4Addr),
+    ForgetPassword(Ipv4Addr),
+    Quit,
 }
 
 impl QueenbeeApp {
-    pub fn new(palette: Palette) -> Self {
+    pub fn new() -> Self {
         let mut app = Self {
-            palette,
             config_path: config::config_path().ok(),
             rdp_dir: config::app_dir().ok().map(|dir| dir.join("rdp")),
             config: Config::default(),
@@ -94,6 +103,7 @@ impl QueenbeeApp {
             rdpwrapkit: rdpwrapkit::check(),
             install: Install::Idle,
             mstsc_windows: HashMap::new(),
+            selected: None,
             password_dialog: None,
             status: None,
         };
@@ -139,16 +149,84 @@ impl QueenbeeApp {
         });
     }
 
+    fn bee(&self, host: Ipv4Addr) -> Option<&Bee> {
+        self.config.bees.iter().find(|bee| bee.host == host)
+    }
+
+    /// Carries out what the user asked for.
+    fn handle(&mut self, action: Action, ctx: &egui::Context) {
+        match action {
+            Action::EditConfig => {
+                if let Some(path) = &self.config_path {
+                    // Opens the file in Notepad; press F5 after saving it.
+                    if let Err(e) = Command::new("notepad.exe").arg(path).spawn() {
+                        self.set_status(format!("Impossible d'ouvrir le Bloc-notes : {e}"), true);
+                    }
+                }
+            }
+            Action::Refresh => {
+                self.reload_config();
+                self.rdpwrapkit = rdpwrapkit::check();
+                if self.config_error.is_none() {
+                    self.set_status("Actualisé.", false);
+                }
+            }
+            Action::OpenAppFolder => {
+                if let Ok(dir) = config::app_dir() {
+                    let _ = Command::new("explorer.exe").arg(dir).spawn();
+                }
+            }
+            Action::InstallRdpWrapKit => {
+                if matches!(self.install, Install::Idle) {
+                    self.install = Install::Confirming;
+                }
+            }
+            Action::OpenRdpWrapKitPage => shell::open_url(rdpwrapkit::PROJECT_URL),
+            Action::Connect(host) => self.connect(host),
+            Action::EditPassword(host) => {
+                if let Some(bee) = self.bee(host) {
+                    self.password_dialog = Some(PasswordDialog {
+                        host,
+                        user: bee.windows_user.clone(),
+                        password: Zeroizing::new(String::new()),
+                    });
+                }
+            }
+            Action::ForgetPassword(host) => {
+                match credentials::delete(host) {
+                    Ok(()) => self.set_status(format!("Mot de passe de {host} supprimé."), false),
+                    Err(e) => {
+                        self.set_status(format!("Suppression impossible : {}", e.message()), true)
+                    }
+                }
+                self.refresh_credentials();
+            }
+            Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    }
+
     /// Opens the bee's session in an mstsc window.
-    fn connect(&mut self, bee: &Bee) {
-        let Some(rdp_dir) = &self.rdp_dir else { return };
-        match rdp::launch(bee, self.rdpwrapkit.rdp_port, &self.config.general, rdp_dir) {
+    fn connect(&mut self, host: Ipv4Addr) {
+        if !self.rdpwrapkit.is_installed() {
+            self.set_status("Installez d'abord RDPWrapKit (menu Outils).", true);
+            return;
+        }
+        if self.mstsc_windows.contains_key(&host) {
+            self.set_status("Cette session est déjà ouverte.", false);
+            return;
+        }
+        let (Some(bee), Some(rdp_dir)) = (self.bee(host).cloned(), self.rdp_dir.clone()) else {
+            return;
+        };
+        match rdp::launch(
+            &bee,
+            self.rdpwrapkit.rdp_port,
+            &self.config.general,
+            &rdp_dir,
+        ) {
             Ok(child) => {
-                self.mstsc_windows.insert(bee.host, child);
-                self.set_status(
-                    format!("Connexion à {} ({})…", bee.windows_user, bee.host),
-                    false,
-                );
+                self.mstsc_windows.insert(host, child);
+                self.set_status(format!("Connexion à {} ({host})…", bee.windows_user), false);
             }
             Err(e) => self.set_status(format!("{e:#}"), true),
         }
@@ -200,275 +278,272 @@ impl QueenbeeApp {
         }
     }
 
-    fn colors(&self, ui: &egui::Ui) -> Colors {
-        *self.palette.of(ui)
-    }
-
     // ----- Drawing -----
 
-    fn header(&mut self, ui: &mut egui::Ui) {
-        let colors = self.colors(ui);
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.heading("Queenbee");
-                ui.label(RichText::new("Sessions des abeilles").color(colors.text_secondary));
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(path) = self.config_path.clone()
-                    && ui
-                        .button(format!("{}  Modifier la config", icon::EDIT))
-                        .on_hover_text(path.display().to_string())
-                        .clicked()
-                {
-                    // Opens the file in Notepad; click "Actualiser" after saving it.
-                    if let Err(e) = Command::new("notepad.exe").arg(&path).spawn() {
-                        self.set_status(format!("impossible d'ouvrir le Bloc-notes : {e}"), true);
-                    }
+    fn menu_bar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("Fichier", |ui| {
+                if ui.button("Modifier la configuration…").clicked() {
+                    actions.push(Action::EditConfig);
                 }
                 if ui
-                    .button(format!("{}  Actualiser", icon::REFRESH))
+                    .add(egui::Button::new("Actualiser").shortcut_text("F5"))
                     .clicked()
                 {
-                    self.reload_config();
-                    self.rdpwrapkit = rdpwrapkit::check();
-                    if self.config_error.is_none() {
-                        self.set_status("Configuration et état système actualisés.", false);
-                    }
+                    actions.push(Action::Refresh);
                 }
-                // Small RDPWrapKit indicator when everything is fine.
-                if self.rdpwrapkit.is_ready() {
-                    ui.label(
-                        RichText::new(format!("{}  RDPWrapKit actif", icon::SUCCESS))
-                            .color(colors.success),
-                    )
-                    .on_hover_text(self.rdpwrapkit.details());
+                ui.separator();
+                if ui.button("Quitter").clicked() {
+                    actions.push(Action::Quit);
+                }
+            });
+            ui.menu_button("Outils", |ui| {
+                let installing = !matches!(self.install, Install::Idle);
+                if ui
+                    .add_enabled(!installing, egui::Button::new("Installer RDPWrapKit…"))
+                    .clicked()
+                {
+                    actions.push(Action::InstallRdpWrapKit);
+                }
+                if ui.button("Ouvrir le dossier de Queenbee").clicked() {
+                    actions.push(Action::OpenAppFolder);
+                }
+            });
+            ui.menu_button("Aide", |ui| {
+                if ui.button("Page de RDPWrapKit sur GitHub").clicked() {
+                    actions.push(Action::OpenRdpWrapKitPage);
                 }
             });
         });
     }
 
-    /// InfoBar explaining what is wrong with RDPWrapKit, with an action button.
-    fn rdpwrapkit_bar(&mut self, ui: &mut egui::Ui) {
-        let colors = self.colors(ui);
-
+    /// Yellow bar shown when RDPWrapKit is missing or being installed.
+    fn rdpwrapkit_bar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         if let Install::Running { step, .. } = &self.install {
-            let step = step.clone();
-            info_bar(
-                ui,
-                &colors,
-                Severity::Info,
-                "Installation de RDPWrapKit",
-                &step,
-                |ui| {
-                    ui.spinner();
-                },
-            );
-            ui.add_space(12.0);
+            theme::info_bar(ui, &format!("Installation de RDPWrapKit : {step}"), |ui| {
+                ui.spinner();
+            });
+            ui.add_space(6.0);
             return;
         }
         if self.rdpwrapkit.is_ready() {
             return;
         }
-
-        let (severity, title, message) = if !self.rdpwrapkit.is_installed() {
-            (
-                Severity::Caution,
-                "RDPWrapKit n'est pas installé",
-                "Sans lui, Windows Famille n'autorise pas plusieurs sessions en même temps : les abeilles ne peuvent pas se connecter.",
-            )
+        let message = if !self.rdpwrapkit.is_installed() {
+            "RDPWrapKit n'est pas installé. Sans lui, Windows Famille n'autorise pas plusieurs sessions en même temps."
         } else {
-            (
-                Severity::Critical,
-                "Le service Bureau à distance est arrêté",
-                "RDPWrapKit est installé mais TermService ne tourne pas. Redémarre le PC ou relance l'installeur pour le réparer.",
-            )
+            "Le service Bureau à distance (TermService) est arrêté. Redémarrez le PC ou réparez RDPWrapKit."
         };
-        let details = self.rdpwrapkit.details();
-        let button = if self.rdpwrapkit.is_installed() {
-            "Réparer"
-        } else {
-            "Installer RDPWrapKit"
-        };
-        let mut clicked = false;
-        info_bar(ui, &colors, severity, title, message, |ui| {
-            clicked =
-                accent_button(ui, &colors, &format!("{}  {button}", icon::DOWNLOAD)).clicked();
-            ui.label(RichText::new(icon::INFO).color(colors.text_secondary))
-                .on_hover_text(details);
+        theme::info_bar(ui, message, |ui| {
+            let label = if self.rdpwrapkit.is_installed() {
+                "Réparer…"
+            } else {
+                "Installer…"
+            };
+            if theme::button(ui, label).clicked() {
+                actions.push(Action::InstallRdpWrapKit);
+            }
         });
-        if clicked {
-            self.install = Install::Confirming;
-        }
-        ui.add_space(12.0);
+        ui.add_space(6.0);
     }
 
-    fn bees_list(&mut self, ui: &mut egui::Ui) {
-        let colors = self.colors(ui);
-
-        if let Some(error) = self.config_error.clone() {
-            info_bar(
-                ui,
-                &colors,
-                Severity::Critical,
-                "Configuration invalide",
-                &error,
-                |_| {},
+    fn bees_group(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        if let Some(error) = &self.config_error {
+            ui.label(
+                RichText::new(format!("Configuration invalide : {error}")).color(color::ERROR_TEXT),
             );
-            ui.add_space(12.0);
-        }
-        if self.config.bees.is_empty() {
-            card(ui, &colors, |ui| {
-                ui.label(title_text("Aucune abeille", 16.0));
-                ui.label(
-                    RichText::new("Clique sur « Modifier la config », ajoute un bloc [[bees]] puis « Actualiser ».")
-                        .color(colors.text_secondary),
-                );
-            });
-            return;
         }
 
-        // Clicks are collected during drawing and handled afterwards: we
-        // can't modify `self` while iterating over `self.config.bees`.
-        let mut to_connect = None;
-        let mut to_forget = None;
-        let mut to_edit_password = None;
-        let can_connect = self.rdpwrapkit.is_installed();
+        let columns = [
+            Column {
+                title: "Compte Windows",
+                weight: 1.3,
+            },
+            Column {
+                title: "Adresse",
+                weight: 1.0,
+            },
+            Column {
+                title: "Compte Roblox",
+                weight: 1.4,
+            },
+            Column {
+                title: "Macro",
+                weight: 1.3,
+            },
+            Column {
+                title: "Résolution",
+                weight: 0.9,
+            },
+            Column {
+                title: "Mot de passe",
+                weight: 1.0,
+            },
+            Column {
+                title: "Session",
+                weight: 1.0,
+            },
+            Column {
+                title: "Notes",
+                weight: 1.6,
+            },
+        ];
+        let rows: Vec<Vec<Cell>> = self
+            .config
+            .bees
+            .iter()
+            .map(|bee| {
+                let password = match self.credential_state.get(&bee.host) {
+                    Some(Ok(true)) => Cell::new("Enregistré"),
+                    Some(Ok(false)) => Cell::colored("Manquant", color::ERROR_TEXT),
+                    Some(Err(_)) => Cell::colored("Erreur", color::ERROR_TEXT),
+                    None => Cell::new(""),
+                };
+                let session = if self.mstsc_windows.contains_key(&bee.host) {
+                    "Fenêtre ouverte"
+                } else {
+                    ""
+                };
+                vec![
+                    Cell::new(&bee.windows_user),
+                    Cell::new(bee.host.to_string()),
+                    Cell::new(&bee.roblox.username),
+                    Cell::new(bee.roblox.macro_kind.label()),
+                    Cell::new(format!("{}x{}", bee.width, bee.height)),
+                    password,
+                    Cell::new(session),
+                    Cell::colored(&bee.roblox.notes, color::GRAY_TEXT),
+                ]
+            })
+            .collect();
 
-        for bee in &self.config.bees {
-            let password = self.credential_state.get(&bee.host);
-            let window_open = self.mstsc_windows.contains_key(&bee.host);
+        let hosts: Vec<Ipv4Addr> = self.config.bees.iter().map(|bee| bee.host).collect();
+        let selected_index = self
+            .selected
+            .and_then(|host| hosts.iter().position(|&h| h == host));
 
-            card(ui, &colors, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(icon::DESKTOP).size(22.0).color(colors.accent_fill));
-                    ui.add_space(4.0);
+        theme::group_box(ui, "Abeilles", |ui| {
+            let list = list_view::show(
+                ui,
+                "bees",
+                &columns,
+                &rows,
+                selected_index,
+                6,
+                "Aucune abeille. Utilisez Fichier > Modifier la configuration pour en ajouter.",
+            );
+            if let Some(index) = list.clicked {
+                self.selected = Some(hosts[index]);
+            }
+            if let Some(index) = list.double_clicked {
+                actions.push(Action::Connect(hosts[index]));
+            }
 
-                    // Right: actions (drawn right to left), then the details
-                    // take whatever width is left, so they wrap instead of
-                    // running under the buttons.
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let connect = if window_open {
-                            ui.add_enabled(false, egui::Button::new("Fenêtre ouverte"))
-                        } else {
-                            ui.add_enabled_ui(can_connect, |ui| {
-                                accent_button(ui, &colors, &format!("{}  Connecter", icon::PLAY))
-                            })
-                            .inner
-                        };
-                        let hint = if can_connect {
-                            "Ouvre la session dans mstsc. Fermer la fenêtre déconnecte la session sans la fermer : les macros continuent."
-                        } else {
-                            "Installe d'abord RDPWrapKit."
-                        };
-                        if connect.on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
-                            to_connect = Some(bee.clone());
-                        }
-                        if ui.button(format!("{}  Mot de passe", icon::KEY)).clicked() {
-                            to_edit_password = Some((bee.host, bee.windows_user.clone()));
-                        }
-                        if password == Some(&Ok(true))
-                            && ui
-                                .button(icon::DELETE)
-                                .on_hover_text("Oublier le mot de passe")
-                                .clicked()
-                        {
-                            to_forget = Some(bee.host);
-                        }
-
-                    // Left: account name and details.
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        ui.label(title_text(&bee.windows_user, 15.0));
-                        let roblox = if bee.roblox.username.is_empty() { "—" } else { &bee.roblox.username };
-                        let details = ui.label(
-                            RichText::new(format!(
-                                "{}  ·  Roblox : {}  ·  {}  ·  {}x{}",
-                                bee.host,
-                                roblox,
-                                bee.roblox.macro_kind.label(),
-                                bee.width,
-                                bee.height
-                            ))
-                            .color(colors.text_secondary),
-                        );
-                        if !bee.roblox.notes.is_empty() {
-                            details.on_hover_text(&bee.roblox.notes);
-                        }
-                        let (text, color) = match password {
-                            Some(Ok(true)) => (format!("{}  Mot de passe enregistré", icon::SUCCESS), colors.success),
-                            Some(Ok(false)) => (format!("{}  Mot de passe manquant", icon::WARNING), colors.caution),
-                            Some(Err(e)) => (format!("{}  Gestionnaire d'identifiants : {e}", icon::ERROR), colors.critical),
-                            None => (String::new(), colors.text_secondary),
-                        };
-                        ui.label(RichText::new(text).color(color).size(12.0));
-                    });
-                    });
+            ui.add_space(4.0);
+            // Buttons acting on the selected bee.
+            let selected = self.selected.filter(|host| hosts.contains(host));
+            let has_password =
+                selected.is_some_and(|host| self.credential_state.get(&host) == Some(&Ok(true)));
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(selected.is_some(), |ui| {
+                    if theme::button(ui, "Connecter").clicked() {
+                        actions.extend(selected.map(Action::Connect));
+                    }
+                    if theme::button(ui, "Mot de passe…").clicked() {
+                        actions.extend(selected.map(Action::EditPassword));
+                    }
+                });
+                ui.add_enabled_ui(has_password, |ui| {
+                    if theme::button(ui, "Oublier le mot de passe").clicked() {
+                        actions.extend(selected.map(Action::ForgetPassword));
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::button(ui, "Actualiser").clicked() {
+                        actions.push(Action::Refresh);
+                    }
                 });
             });
-            ui.add_space(2.0);
-        }
-
-        if let Some(bee) = to_connect {
-            self.connect(&bee);
-        }
-        if let Some((host, user)) = to_edit_password {
-            self.password_dialog = Some(PasswordDialog {
-                host,
-                user,
-                password: Zeroizing::new(String::new()),
-            });
-        }
-        if let Some(host) = to_forget {
-            match credentials::delete(host) {
-                Ok(()) => self.set_status(format!("Mot de passe de {host} supprimé."), false),
-                Err(e) => {
-                    self.set_status(format!("suppression impossible : {}", e.message()), true)
-                }
-            }
-            self.refresh_credentials();
-        }
+        });
+        ui.label(
+            RichText::new(
+                "Double-cliquez sur une abeille pour ouvrir sa session. Fermer la fenêtre \
+                 déconnecte la session sans la fermer : les macros continuent.",
+            )
+            .color(color::GRAY_TEXT),
+        );
     }
 
-    fn password_modal(&mut self, ctx: &egui::Context) {
+    fn status_bar(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            match &self.status {
+                Some(StatusMessage { text, is_error }) => {
+                    let text_color = if *is_error {
+                        color::ERROR_TEXT
+                    } else {
+                        color::TEXT
+                    };
+                    ui.label(RichText::new(text).color(text_color));
+                }
+                None => {
+                    ui.label("Prêt");
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let state = if self.rdpwrapkit.is_ready() {
+                    "actif"
+                } else if self.rdpwrapkit.is_installed() {
+                    "service arrêté"
+                } else {
+                    "non installé"
+                };
+                ui.label(format!("Port RDP : {}", self.rdpwrapkit.rdp_port));
+                ui.separator();
+                ui.label(format!("RDPWrapKit : {state}"))
+                    .on_hover_text(self.rdpwrapkit.details());
+                ui.separator();
+            });
+        });
+    }
+
+    fn password_dialog(&mut self, ctx: &egui::Context) {
         let Some(dialog) = &mut self.password_dialog else {
             return;
         };
-        let colors = *self.palette.for_ctx(ctx);
 
-        let mut save = false;
+        let mut ok = false;
+        let mut enter = false;
         let mut cancel = false;
-        let modal = egui::Modal::new(egui::Id::unique("password_dialog")).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.label(title_text(
-                &format!("Mot de passe de {}", dialog.user),
-                20.0,
-            ));
-            ui.label(
-                RichText::new(format!(
-                    "Stocké chiffré dans le Gestionnaire d'identifiants Windows ({}).",
+        let response = theme::dialog(
+            ctx,
+            "password_dialog",
+            380.0,
+            |ui| {
+                theme::main_instruction(ui, &format!("Mot de passe Windows de {}", dialog.user));
+                ui.label(format!(
+                    "Il sera stocké chiffré dans le Gestionnaire d'identifiants Windows ({}).",
                     credentials::target_name(dialog.host)
-                ))
-                .color(colors.text_secondary),
-            );
-            ui.add_space(8.0);
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut *dialog.password)
-                    .password(true)
-                    .hint_text("Mot de passe Windows")
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(10, 6)),
-            );
-            field.request_focus();
-            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.add_space(12.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                cancel = ui.button("Annuler").clicked();
-                save = accent_button(ui, &colors, "Enregistrer").clicked() || enter;
-            });
-        });
+                ));
+                ui.add_space(4.0);
+                ui.label("Mot de passe :");
+                let field = theme::text_box(
+                    ui,
+                    egui::TextEdit::singleline(&mut *dialog.password)
+                        .password(true)
+                        .desired_width(f32::INFINITY),
+                );
+                field.request_focus();
+                enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            },
+            |ui| {
+                cancel = theme::button(ui, "Annuler").clicked();
+                ok |= theme::default_button(ui, "OK").clicked();
+            },
+        );
         // Escape or click outside the dialog = cancel.
-        cancel |= modal.should_close();
+        cancel |= response.should_close();
 
-        if save && !dialog.password.is_empty() {
+        if (ok || enter) && !dialog.password.is_empty() {
             let result = credentials::save(dialog.host, &dialog.user, &dialog.password);
             let user = dialog.user.clone();
             // Dropping the dialog wipes the password (thanks to `Zeroizing`).
@@ -476,7 +551,7 @@ impl QueenbeeApp {
             match result {
                 Ok(()) => self.set_status(format!("Mot de passe de {user} enregistré."), false),
                 Err(e) => {
-                    self.set_status(format!("enregistrement impossible : {}", e.message()), true)
+                    self.set_status(format!("Enregistrement impossible : {}", e.message()), true)
                 }
             }
             self.refresh_credentials();
@@ -485,46 +560,44 @@ impl QueenbeeApp {
         }
     }
 
-    fn install_confirm_modal(&mut self, ctx: &egui::Context) {
+    fn install_dialog(&mut self, ctx: &egui::Context) {
         if !matches!(self.install, Install::Confirming) {
             return;
         }
-        let colors = *self.palette.for_ctx(ctx);
-
-        let mut confirm = false;
+        let mut install = false;
         let mut cancel = false;
-        let modal = egui::Modal::new(egui::Id::unique("install_dialog")).show(ctx, |ui| {
-            ui.set_width(460.0);
-            ui.label(title_text("Installer RDPWrapKit", 20.0));
-            ui.add_space(4.0);
-            let secondary = |text: &str| RichText::new(text.to_owned()).color(colors.text_secondary);
-            ui.label("Queenbee va :");
-            ui.label(secondary("1. télécharger la dernière version depuis GitHub (projet cpdx4/RDPWrapKit) ;"));
-            ui.label(secondary("2. vérifier son empreinte SHA-256 publiée par GitHub ;"));
-            ui.label(secondary("3. lancer l'installeur en administrateur (Windows va te le demander)."));
-            ui.add_space(6.0);
-            ui.label("Dans l'installeur, choisis « Typical Setup ». Tu n'as pas besoin d'y créer d'utilisateurs.");
-            ui.label(
-                RichText::new(format!(
-                    "{}  L'installation redémarre le service Bureau à distance : les sessions RDP ouvertes seront déconnectées.",
-                    icon::WARNING
-                ))
-                .color(colors.caution),
-            );
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if ui.button(format!("{}  Voir le projet", icon::LINK)).clicked() {
+        let response = theme::dialog(
+            ctx,
+            "install_dialog",
+            460.0,
+            |ui| {
+                theme::main_instruction(ui, "Installer RDPWrapKit ?");
+                ui.label("Queenbee va :");
+                ui.label("  1. télécharger la dernière version depuis GitHub (projet cpdx4/RDPWrapKit) ;");
+                ui.label("  2. vérifier son empreinte SHA-256 publiée par GitHub ;");
+                ui.label(
+                    "  3. lancer l'installeur en administrateur (Windows va vous le demander).",
+                );
+                ui.label("Dans l'installeur, choisissez « Typical Setup ».");
+                ui.label(
+                    RichText::new(
+                        "L'installation redémarre le service Bureau à distance : \
+                         les sessions RDP ouvertes seront déconnectées.",
+                    )
+                    .color(color::ERROR_TEXT),
+                );
+                if ui.link("Voir le projet sur GitHub").clicked() {
                     shell::open_url(rdpwrapkit::PROJECT_URL);
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    cancel = ui.button("Annuler").clicked();
-                    confirm = accent_button(ui, &colors, "Télécharger et installer").clicked();
-                });
-            });
-        });
-        cancel |= modal.should_close();
+            },
+            |ui| {
+                cancel = theme::button(ui, "Annuler").clicked();
+                install = theme::default_button(ui, "Installer").clicked();
+            },
+        );
+        cancel |= response.should_close();
 
-        if confirm {
+        if install {
             self.start_install(ctx);
         } else if cancel {
             self.install = Install::Idle;
@@ -546,128 +619,58 @@ impl eframe::App for QueenbeeApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let background = ui.visuals().panel_fill;
-        let page = |top: i8, bottom: i8| {
-            egui::Frame::new().fill(background).inner_margin(Margin {
-                left: 24,
-                right: 24,
-                top,
-                bottom,
-            })
-        };
+        let mut actions = Vec::new();
+        if ui.input(|i| i.key_pressed(Key::F5)) {
+            actions.push(Action::Refresh);
+        }
 
-        egui::Panel::top("header")
-            .frame(page(20, 12))
+        // Menu bar: white, like Notepad's.
+        egui::Panel::top("menu")
+            .frame(
+                egui::Frame::new()
+                    .fill(color::WINDOW)
+                    .inner_margin(Margin::symmetric(2, 1)),
+            )
+            .show_separator_line(false)
+            .show(ui, |ui| self.menu_bar(ui, &mut actions));
+
+        // Status bar with a thin line on top.
+        egui::Panel::bottom("status")
+            .frame(
+                egui::Frame::new()
+                    .fill(color::FACE)
+                    .inner_margin(Margin::symmetric(6, 2)),
+            )
             .show_separator_line(false)
             .show(ui, |ui| {
-                self.header(ui);
+                let top = ui.max_rect().top() - 2.0;
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    top,
+                    Stroke::new(1.0, color::STATUS_DIVIDER),
+                );
+                self.status_bar(ui);
             });
-        egui::Panel::bottom("status_bar")
-            .frame(page(6, 8))
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                let colors = self.colors(ui);
-                match &self.status {
-                    Some(StatusMessage {
-                        text,
-                        is_error: true,
-                    }) => ui.label(RichText::new(text).color(colors.critical)),
-                    Some(StatusMessage {
-                        text,
-                        is_error: false,
-                    }) => ui.label(RichText::new(text).color(colors.text_secondary)),
-                    None => ui.label(""),
-                };
-            });
+
         egui::CentralPanel::default()
-            .frame(page(0, 0))
+            .frame(
+                egui::Frame::new()
+                    .fill(color::FACE)
+                    .inner_margin(Margin::same(10)),
+            )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.rdpwrapkit_bar(ui);
-                    self.bees_list(ui);
+                    self.rdpwrapkit_bar(ui, &mut actions);
+                    self.bees_group(ui, &mut actions);
                 });
             });
 
         let ctx = ui.ctx().clone();
-        self.password_modal(&ctx);
-        self.install_confirm_modal(&ctx);
+        self.password_dialog(&ctx);
+        self.install_dialog(&ctx);
+
+        for action in actions {
+            self.handle(action, &ctx);
+        }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Windows 10 style building blocks
-// ---------------------------------------------------------------------------
-
-/// Text in the "strong" font (Segoe UI Bold), for small titles.
-fn title_text(text: &str, size: f32) -> RichText {
-    RichText::new(text).font(FontId::new(size, FontFamily::Name(STRONG_FAMILY.into())))
-}
-
-/// A list item as in Windows 10 Settings: flat gray block, square corners.
-fn card<R>(ui: &mut egui::Ui, colors: &Colors, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    egui::Frame::new()
-        .fill(colors.surface_fill)
-        .inner_margin(Margin::symmetric(16, 12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            content(ui)
-        })
-        .inner
-}
-
-/// Main button filled with the Windows accent color. Like every Windows 10
-/// button, it shows a 2 px border when the mouse is over it.
-fn accent_button(ui: &mut egui::Ui, colors: &Colors, text: &str) -> egui::Response {
-    let mut fill = colors.accent_fill;
-    if !ui.is_enabled() {
-        fill = fill.gamma_multiply(0.4);
-    }
-    let response = ui.add(
-        egui::Button::new(RichText::new(text).color(colors.on_accent))
-            .fill(fill)
-            .stroke(Stroke::NONE),
-    );
-    if response.hovered() && ui.is_enabled() {
-        ui.painter().rect_stroke(
-            response.rect,
-            0.0,
-            Stroke::new(2.0, colors.hover_border),
-            StrokeKind::Inside,
-        );
-    }
-    response
-}
-
-/// Message strip with icon, title, text and actions on the right.
-fn info_bar(
-    ui: &mut egui::Ui,
-    colors: &Colors,
-    severity: Severity,
-    title: &str,
-    message: &str,
-    actions: impl FnOnce(&mut egui::Ui),
-) {
-    let (glyph, icon_color, background) = match severity {
-        Severity::Info => (icon::INFO, colors.accent_fill, colors.surface_fill),
-        Severity::Caution => (icon::WARNING, colors.caution, colors.caution_bg),
-        Severity::Critical => (icon::ERROR, colors.critical, colors.critical_bg),
-    };
-    egui::Frame::new()
-        .fill(background)
-        .inner_margin(Margin::symmetric(16, 12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(glyph).size(16.0).color(icon_color));
-                // Actions first (right to left), then the text fills the
-                // remaining width and wraps instead of going under the buttons.
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    actions(ui);
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        ui.label(title_text(title, 15.0));
-                        ui.label(message);
-                    });
-                });
-            });
-        });
 }
