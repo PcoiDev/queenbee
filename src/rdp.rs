@@ -5,10 +5,12 @@
 //! In phase 2 this external window will be replaced by an RDP control
 //! embedded in Queenbee, but the settings below will stay the same.
 
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use anyhow::Context;
+use windows::Win32::Foundation::HWND;
 
 use crate::config::{Bee, General};
 use crate::rdpwrapkit::DEFAULT_RDP_PORT;
@@ -51,7 +53,25 @@ pub fn rdp_file_contents(bee: &Bee, port: u16) -> String {
         // Local connection: no need to save bandwidth.
         "connection type:i:6".into(),
         "networkautodetect:i:0".into(),
+        // Copy / paste works (to paste a private server link into Natro)…
         "redirectclipboard:i:1".into(),
+        // …but nothing else of your PC is brought into the session: each of
+        // these makes the logon slower and the session heavier.
+        "audiocapturemode:i:0".into(),
+        "redirectprinters:i:0".into(),
+        "redirectsmartcards:i:0".into(),
+        "redirectwebauthn:i:0".into(),
+        "redirectcomports:i:0".into(),
+        "redirectposdevices:i:0".into(),
+        "redirectlocation:i:0".into(),
+        "drivestoredirect:s:".into(),
+        "devicestoredirect:s:".into(),
+        "camerastoredirect:s:".into(),
+        "usbdevicestoredirect:s:".into(),
+        // The window opens minimized ("0,7,…" = minimized, not activated), so
+        // it never takes the focus from your game. It keeps drawing anyway
+        // (see `prepare_this_pc` in main.rs).
+        format!("winposstr:s:0,7,0,0,{},{}", bee.width + 16, bee.height + 39),
         // Less work per frame = less lag with many sessions at once:
         // no wallpaper, no font smoothing, no window animations.
         "disable wallpaper:i:1".into(),
@@ -106,6 +126,104 @@ pub fn launch(bee: &Bee, port: u16, general: &General, rdp_dir: &Path) -> anyhow
         .with_context(|| format!("cannot start {}", exe.display()))
 }
 
+/// Visible top-level windows showing the bee at `host`: those of the mstsc
+/// process `pid` if we started it, otherwise any window whose title starts
+/// with the address ("127.0.0.2 - Remote Desktop Connection", in any
+/// language), e.g. opened before Queenbee restarted.
+fn session_windows(pid: Option<u32>, host: Ipv4Addr) -> Vec<HWND> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    };
+    use windows::core::BOOL;
+
+    struct Search {
+        pid: Option<u32>,
+        title: String,
+        found: Vec<HWND>,
+    }
+    unsafe extern "system" fn each(window: HWND, search: LPARAM) -> BOOL {
+        // SAFETY: `search` points to the `Search` below, alive during
+        // EnumWindows; the title buffer is big enough for GetWindowTextW.
+        unsafe {
+            let search = &mut *(search.0 as *mut Search);
+            if !IsWindowVisible(window).as_bool() {
+                return BOOL(1);
+            }
+            let matches = match search.pid {
+                Some(pid) => {
+                    let mut owner = 0;
+                    GetWindowThreadProcessId(window, Some(&mut owner));
+                    owner == pid
+                }
+                None => {
+                    let mut buffer = [0u16; 256];
+                    let len = GetWindowTextW(window, &mut buffer) as usize;
+                    String::from_utf16_lossy(&buffer[..len]).starts_with(&search.title)
+                }
+            };
+            if matches {
+                search.found.push(window);
+            }
+        }
+        BOOL(1)
+    }
+    let mut search = Search {
+        pid,
+        title: format!("{host} - "),
+        found: Vec::new(),
+    };
+    // SAFETY: the callback only uses `search` during the call.
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut search as *mut Search as isize));
+    }
+    search.found
+}
+
+/// Is there a window showing the bee at `host`?
+pub fn has_window(pid: Option<u32>, host: Ipv4Addr) -> bool {
+    !session_windows(pid, host).is_empty()
+}
+
+/// Keeps the new mstsc window `pid` minimized without taking the focus,
+/// for its first 30 seconds (in case mstsc ignores `winposstr`). Runs in
+/// the background.
+pub fn keep_minimized(pid: u32, host: Ipv4Addr) {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_SHOWMINNOACTIVE, ShowWindow};
+    std::thread::spawn(move || {
+        for _ in 0..150 {
+            for window in session_windows(Some(pid), host) {
+                // SAFETY: plain calls on a window handle; a closed window
+                // just makes them fail.
+                unsafe {
+                    if !IsIconic(window).as_bool() {
+                        let _ = ShowWindow(window, SW_SHOWMINNOACTIVE);
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    });
+}
+
+/// Brings the window showing the bee at `host` back on screen, in front.
+/// Returns `false` if there is none.
+pub fn show(pid: Option<u32>, host: Ipv4Addr) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindow};
+    let mut windows = session_windows(pid, host);
+    if windows.is_empty() && pid.is_some() {
+        windows = session_windows(None, host);
+    }
+    for window in &windows {
+        // SAFETY: plain calls on a window handle.
+        unsafe {
+            let _ = ShowWindow(*window, SW_RESTORE);
+            let _ = SetForegroundWindow(*window);
+        }
+    }
+    !windows.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,6 +246,9 @@ mod tests {
         assert!(text.contains("username:s:bot3\r\n"));
         assert!(text.contains("desktopwidth:i:1920\r\n"));
         assert!(text.contains("dynamic resolution:i:0\r\n"));
+        // Light session, window minimized.
+        assert!(text.contains("redirectprinters:i:0\r\n"));
+        assert!(text.contains("winposstr:s:0,7,"));
         // Never any password in the file.
         assert!(!text.to_lowercase().contains("password"));
 

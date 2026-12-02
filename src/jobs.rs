@@ -377,6 +377,46 @@ fn current_session() -> Option<u32> {
     session_of(unsafe { GetCurrentProcessId() })
 }
 
+/// Which of the programs in `names` run in this session (yours when called
+/// by Queenbee, the bee's when called by its agent). Each name is listed once.
+pub fn running_here(names: &[&str]) -> Vec<String> {
+    let session = current_session();
+    let mut found: Vec<String> = Vec::new();
+    for process in processes() {
+        let Some(name) = names.iter().find(|n| process.name.eq_ignore_ascii_case(n)) else {
+            continue;
+        };
+        if session_of(process.pid) == session && !found.iter().any(|f| f == name) {
+            found.push((*name).to_owned());
+        }
+    }
+    found
+}
+
+/// Closes the programs in `names` running in this session (never another
+/// session's ones). Returns how many were closed.
+pub fn close_here(names: &[&str]) -> usize {
+    let session = current_session();
+    let mut closed = 0;
+    for process in processes() {
+        if !names.iter().any(|n| process.name.eq_ignore_ascii_case(n))
+            || session_of(process.pid) != session
+        {
+            continue;
+        }
+        // SAFETY: the handle is checked and closed right after use.
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, process.pid) {
+                if TerminateProcess(handle, 0).is_ok() {
+                    closed += 1;
+                }
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+    closed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

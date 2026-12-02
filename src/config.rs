@@ -45,6 +45,10 @@ pub struct General {
     /// Path to RevolutionMacro.exe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revolution_exe: Option<PathBuf>,
+    /// Don't warn before opening or closing a bee session while your own
+    /// Roblox or Discord runs (the PC freezes for about a second then).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_session_warning: bool,
 }
 
 /// A bee: a Windows account dedicated to a bot and its RDP session.

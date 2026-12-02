@@ -45,10 +45,6 @@ pub struct Colors {
     /// Setting rows inside a page.
     pub card: Color32,
     pub card_hover: Color32,
-    pub border: Color32,
-    /// Border of the pills.
-    pub outline: Color32,
-    pub divider: Color32,
     pub text: Color32,
     /// Selected and important text.
     pub text_strong: Color32,
@@ -62,13 +58,10 @@ pub struct Colors {
     /// Empty part of bars and switches.
     pub track: Color32,
 
-    // Gray controls (buttons, text boxes, chips, round buttons).
+    // Gray controls (buttons, text boxes, pills, round buttons).
     pub button: Color32,
-    pub button_border: Color32,
     pub button_hover: Color32,
     pub button_pressed: Color32,
-    /// Focused text box border.
-    pub focus: Color32,
 
     // The blue of everything active.
     pub primary: Color32,
@@ -78,7 +71,6 @@ pub struct Colors {
 
     // Yellow notification bar.
     pub info_bg: Color32,
-    pub info_border: Color32,
     pub info_icon: Color32,
 
     /// Bottom band of dialogs, behind the buttons.
@@ -98,9 +90,6 @@ pub const DARK: Colors = Colors {
     surface: rgb(0x1F, 0x1F, 0x1F),
     card: rgb(0x24, 0x24, 0x24),
     card_hover: rgb(0x29, 0x29, 0x29),
-    border: rgb(0x42, 0x42, 0x42),
-    outline: rgb(0x49, 0x50, 0x57),
-    divider: rgb(0x37, 0x37, 0x37),
     text: rgb(0xC9, 0xC9, 0xC9),
     text_strong: rgb(0xF1, 0xF3, 0xF5),
     text_secondary: rgb(0x82, 0x82, 0x82),
@@ -110,16 +99,13 @@ pub const DARK: Colors = Colors {
     warning: rgb(0xFF, 0xD4, 0x3B),
     track: rgb(0x3B, 0x3B, 0x3B),
     button: rgb(0x2E, 0x2E, 0x2E),
-    button_border: rgb(0x42, 0x42, 0x42),
     button_hover: rgb(0x36, 0x36, 0x36),
     button_pressed: rgb(0x2A, 0x2A, 0x2A),
-    focus: rgb(0x19, 0x71, 0xC2),
     primary: rgb(0x19, 0x71, 0xC2),
     primary_hover: rgb(0x1C, 0x7E, 0xD6),
     primary_pressed: rgb(0x18, 0x64, 0xAB),
     on_primary: Color32::WHITE,
     info_bg: rgb(0x36, 0x32, 0x22),
-    info_border: rgb(0x36, 0x32, 0x22),
     info_icon: rgb(0xFF, 0xD4, 0x3B),
     dialog_footer: rgb(0x1F, 0x1F, 0x1F),
 };
@@ -133,9 +119,6 @@ pub const LIGHT: Colors = Colors {
     surface: rgb(0xF8, 0xF9, 0xFA),
     card: rgb(0xFF, 0xFF, 0xFF),
     card_hover: rgb(0xF8, 0xF9, 0xFA),
-    border: rgb(0xDE, 0xE2, 0xE6),
-    outline: rgb(0xCE, 0xD4, 0xDA),
-    divider: rgb(0xDE, 0xE2, 0xE6),
     text: rgb(0x21, 0x25, 0x29),
     text_strong: rgb(0x00, 0x00, 0x00),
     text_secondary: rgb(0x86, 0x8E, 0x96),
@@ -144,17 +127,14 @@ pub const LIGHT: Colors = Colors {
     success: rgb(0x2F, 0x9E, 0x44),
     warning: rgb(0xE6, 0x77, 0x00),
     track: rgb(0xDE, 0xE2, 0xE6),
-    button: rgb(0xFF, 0xFF, 0xFF),
-    button_border: rgb(0xCE, 0xD4, 0xDA),
-    button_hover: rgb(0xF1, 0xF3, 0xF5),
-    button_pressed: rgb(0xE9, 0xEC, 0xEF),
-    focus: rgb(0x19, 0x71, 0xC2),
+    button: rgb(0xF1, 0xF3, 0xF5),
+    button_hover: rgb(0xE9, 0xEC, 0xEF),
+    button_pressed: rgb(0xDE, 0xE2, 0xE6),
     primary: rgb(0x19, 0x71, 0xC2),
     primary_hover: rgb(0x1C, 0x7E, 0xD6),
     primary_pressed: rgb(0x18, 0x64, 0xAB),
     on_primary: Color32::WHITE,
     info_bg: rgb(0xFF, 0xF3, 0xBF),
-    info_border: rgb(0xFF, 0xE0, 0x66),
     info_icon: rgb(0xE6, 0x77, 0x00),
     dialog_footer: rgb(0xF8, 0xF9, 0xFA),
 };
@@ -217,7 +197,8 @@ fn visuals(c: &Colors, dark: bool) -> Visuals {
     v.panel_fill = c.background;
     // Tooltips and popups.
     v.window_fill = c.card;
-    v.window_stroke = Stroke::new(1.0, c.border);
+    // No outlines anywhere: shapes are told apart by their fill only.
+    v.window_stroke = Stroke::NONE;
     v.window_corner_radius = CornerRadius::same(DIALOG_RADIUS);
     v.menu_corner_radius = CornerRadius::same(BOX_RADIUS);
     let soft_shadow = Shadow {
@@ -233,7 +214,9 @@ fn visuals(c: &Colors, dark: bool) -> Visuals {
     v.text_edit_bg_color = Some(c.button);
     v.hyperlink_color = c.link;
     v.selection.bg_fill = light(c, c.primary);
-    v.selection.stroke = Stroke::new(1.0, c.focus); // focused text box border
+    // Width 0: no border around a focused text box (the color is still the
+    // text color of selected list items).
+    v.selection.stroke = Stroke::new(0.0, c.text_strong);
     v.warn_fg_color = c.warning;
     v.error_fg_color = c.error;
 
@@ -241,20 +224,20 @@ fn visuals(c: &Colors, dark: bool) -> Visuals {
     // Static things (labels, separators).
     w.noninteractive.bg_fill = c.card;
     w.noninteractive.weak_bg_fill = c.card;
-    w.noninteractive.bg_stroke = Stroke::new(1.0, c.divider);
+    w.noninteractive.bg_stroke = Stroke::NONE;
     w.noninteractive.fg_stroke = Stroke::new(1.0, c.text);
     // Controls at rest: buttons use `weak_bg_fill`, check boxes `bg_fill`.
     w.inactive.weak_bg_fill = c.button;
     w.inactive.bg_fill = c.track;
-    w.inactive.bg_stroke = Stroke::new(1.0, c.button_border);
+    w.inactive.bg_stroke = Stroke::NONE;
     w.inactive.fg_stroke = Stroke::new(1.0, c.text);
     w.hovered.weak_bg_fill = c.button_hover;
     w.hovered.bg_fill = c.button_hover;
-    w.hovered.bg_stroke = Stroke::new(1.0, c.button_border);
+    w.hovered.bg_stroke = Stroke::NONE;
     w.hovered.fg_stroke = Stroke::new(1.0, c.text);
     w.active.weak_bg_fill = c.button_pressed;
     w.active.bg_fill = c.button_pressed;
-    w.active.bg_stroke = Stroke::new(1.0, c.focus);
+    w.active.bg_stroke = Stroke::NONE;
     w.active.fg_stroke = Stroke::new(1.0, c.text);
     w.open = w.hovered;
 
@@ -394,17 +377,9 @@ pub fn subtle_button(ui: &mut Ui, text: &str) -> Response {
     .inner
 }
 
-/// Text box with a thin border that turns blue when focused.
+/// Text box: a filled field, no border.
 pub fn text_box(ui: &mut Ui, edit: egui::TextEdit<'_>) -> Response {
-    let c = colors(ui);
-    ui.scope(|ui| {
-        let w = &mut ui.visuals_mut().widgets;
-        w.inactive.bg_stroke = Stroke::new(1.0, c.border);
-        w.hovered.bg_stroke = Stroke::new(1.0, c.button_border);
-        w.hovered.weak_bg_fill = c.button;
-        ui.add(edit.margin(Margin::symmetric(10, 6)))
-    })
-    .inner
+    ui.add(edit.margin(Margin::symmetric(10, 5)))
 }
 
 /// Rounded yellow bar with a message and buttons on the right.
@@ -412,7 +387,6 @@ pub fn info_bar(ui: &mut Ui, message: &str, actions: impl FnOnce(&mut Ui)) {
     let c = colors(ui);
     Frame::new()
         .fill(c.info_bg)
-        .stroke(Stroke::new(1.0, c.info_border))
         .corner_radius(CONTROL_RADIUS)
         .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
@@ -452,7 +426,6 @@ pub fn dialog(
         .frame(
             Frame::new()
                 .fill(c.background)
-                .stroke(Stroke::new(1.0, c.border))
                 .corner_radius(DIALOG_RADIUS)
                 .shadow(Shadow {
                     offset: [0, 10],
@@ -464,9 +437,9 @@ pub fn dialog(
         .show(ctx, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 0.0;
-            Frame::new().inner_margin(Margin::same(20)).show(ui, |ui| {
+            Frame::new().inner_margin(Margin::same(16)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 9.0;
+                ui.spacing_mut().item_spacing.y = 8.0;
                 body(ui);
             });
             let radius = DIALOG_RADIUS;
@@ -478,7 +451,7 @@ pub fn dialog(
                     sw: radius,
                     se: radius,
                 })
-                .inner_margin(Margin::symmetric(20, 12))
+                .inner_margin(Margin::symmetric(16, 10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.with_layout(Layout::right_to_left(Align::Center), buttons);
@@ -504,10 +477,8 @@ pub fn paint_bar(
     for &(fraction, color) in segments {
         let width = rect.width() * fraction.clamp(0.0, 1.0);
         if width > 0.5 {
-            let filled = egui::Rect::from_min_size(
-                rect.min,
-                vec2(width.max(rect.height()), rect.height()),
-            );
+            let filled =
+                egui::Rect::from_min_size(rect.min, vec2(width.max(rect.height()), rect.height()));
             painter.rect_filled(filled, radius, color);
         }
     }

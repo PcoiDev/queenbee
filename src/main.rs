@@ -15,7 +15,9 @@
 //! - `agent`       : the in-session macro starter
 //! - `jobs`        : process groups with a memory limit (macro + Roblox)
 //! - `sessions`    : which bee sessions are open
-//! - `natro`, `ini`: live editing of Natro Macro settings
+//! - `light`       : keeps a bee session down to Roblox and its macro
+//! - `natro`, `ini`: each bee's Natro copy (fixed for several sessions) and
+//!   live editing of its settings
 //! - `credentials` : Windows passwords in the Credential Manager
 //! - `rdp`         : `.rdp` file generation and mstsc launch
 //! - `rdpwrapkit`  : RDPWrapKit detection and installation
@@ -34,6 +36,7 @@ mod config;
 mod credentials;
 mod ini;
 mod jobs;
+mod light;
 mod natro;
 mod rdp;
 mod rdpwrapkit;
@@ -62,11 +65,24 @@ fn main() -> eframe::Result {
 
     prepare_this_pc();
 
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Queenbee")
+        // Fixed size, like Revolution Macro: everything is laid out for it.
+        .with_inner_size([640.0, 440.0])
+        .with_resizable(false)
+        .with_maximize_button(false);
+    // Debug builds, previews (`QUEENBEE_PAGE` set): open off-screen without
+    // taking the focus, so a screenshot never covers what you're doing.
+    #[cfg(debug_assertions)]
+    let viewport = if std::env::var_os("QUEENBEE_PAGE").is_some() {
+        viewport
+            .with_position([-4000.0, -4000.0])
+            .with_active(false)
+    } else {
+        viewport
+    };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Queenbee")
-            .with_inner_size([1060.0, 680.0])
-            .with_min_inner_size([860.0, 520.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

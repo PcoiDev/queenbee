@@ -1,6 +1,7 @@
-//! Controls in the style of the interface: flat top tabs, round buttons in
-//! the side bar, outlined pills, 40 px setting rows with a "?" help mark,
-//! tinted badges, switches, and the bottom bar's chips and big buttons.
+//! Controls in the style of the interface: flat top tabs, pills, 36 px
+//! setting rows with a "?" help mark, tinted badges, switches, steppers and
+//! the bottom bar's big buttons. Nothing has an outline: shapes are told
+//! apart by their fill only.
 //!
 //! Every animation is a value going smoothly from 0 to 1 (`animate_bool…`)
 //! or to a new position (`animate_value…`): egui remembers it between
@@ -8,7 +9,7 @@
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Layout, Pos2, Rect,
-    Response, Sense, Stroke, StrokeKind, Ui, UiBuilder, emath::easing, pos2, vec2,
+    Response, Sense, Ui, UiBuilder, emath::easing, pos2, vec2,
 };
 
 use crate::theme::{self, CONTROL_RADIUS, mix};
@@ -18,11 +19,9 @@ const FADE: f32 = 0.12;
 /// Length of moving highlights and switches, in seconds.
 const SLIDE: f32 = 0.22;
 /// Height of a setting row.
-pub const ROW_HEIGHT: f32 = 40.0;
+pub const ROW_HEIGHT: f32 = 36.0;
 /// Size of the small round buttons and of the bottom bar's controls.
 pub const SMALL: f32 = 26.0;
-/// Size of the side bar's round buttons.
-const SIDE: f32 = 40.0;
 
 /// Icons of the Windows icon font (Segoe Fluent Icons / MDL2 Assets).
 pub mod icon {
@@ -36,15 +35,19 @@ pub mod icon {
     pub const STOP: &str = "\u{E71A}";
     pub const LEFT: &str = "\u{E76B}";
     pub const RIGHT: &str = "\u{E76C}";
-    pub const WINDOW: &str = "\u{E8A7}"; // OpenInNewWindow
-    pub const REFRESH: &str = "\u{E72C}";
     pub const UP: &str = "\u{E70E}";
     pub const DOWN: &str = "\u{E70D}";
 }
 
 /// Draws `icon` centered at `center`.
 pub fn paint_icon(painter: &egui::Painter, center: Pos2, icon: &str, size: f32, color: Color32) {
-    painter.text(center, Align2::CENTER_CENTER, icon, theme::icon_font(size), color);
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        icon,
+        theme::icon_font(size),
+        color,
+    );
 }
 
 fn hover_fade(ui: &Ui, response: &Response) -> f32 {
@@ -62,16 +65,16 @@ fn hand(response: Response, enabled: bool) -> Response {
 }
 
 // ---------------------------------------------------------------------------
-// Top tabs and side bar
+// Top tabs
 // ---------------------------------------------------------------------------
 
 /// Top tab: icon + label, as tall as the tab bar. The selected one is a
 /// lighter block that looks attached to the page below.
 pub fn tab(ui: &mut Ui, icon: &str, label: &str, selected: bool) -> Response {
     let c = theme::colors(ui);
-    let font = FontId::proportional(15.0);
+    let font = FontId::proportional(14.0);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, c.text);
-    let size = vec2(galley.size().x + 50.0, ui.available_height());
+    let size = vec2(galley.size().x + 44.0, ui.available_height());
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
 
     let on = ui
@@ -92,142 +95,32 @@ pub fn tab(ui: &mut Ui, icon: &str, label: &str, selected: bool) -> Response {
     };
     painter.rect_filled(rect, top_corners, fill);
     let color = mix(c.text, c.text_strong, on.max(hover));
-    paint_icon(painter, pos2(rect.left() + 19.0, rect.center().y), icon, 15.0, color);
+    paint_icon(
+        painter,
+        pos2(rect.left() + 17.0, rect.center().y),
+        icon,
+        14.0,
+        color,
+    );
     painter.galley(
-        pos2(rect.left() + 35.0, rect.center().y - galley.size().y / 2.0),
+        pos2(rect.left() + 31.0, rect.center().y - galley.size().y / 2.0),
         galley,
         color,
     );
     hand(response, true)
 }
 
-/// Round button of the side bar, showing an icon or a short text.
-/// `selected` lightens it, `accent` makes it blue, `dot` adds a small
-/// colored dot in its corner (the bee's state).
-pub fn side_button(
-    ui: &mut Ui,
-    content: &str,
-    is_icon: bool,
-    selected: bool,
-    accent: bool,
-    dot: Option<Color32>,
-) -> Response {
-    let c = theme::colors(ui);
-    let (rect, response) = ui.allocate_exact_size(vec2(SIDE, SIDE), Sense::click());
-    let hover = hover_fade(ui, &response);
-    let on = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("on"), selected, FADE);
-    let painter = ui.painter();
-    let center = rect.center();
-    let (fill, stroke, color) = if accent {
-        (
-            mix(c.primary, c.primary_hover, hover),
-            Stroke::NONE,
-            c.on_primary,
-        )
-    } else {
-        (
-            mix(mix(c.button, c.button_hover, hover), c.track, on),
-            Stroke::new(1.0, mix(c.divider, c.primary, on * 0.8)),
-            mix(c.text, c.text_strong, on),
-        )
-    };
-    painter.circle(center, SIDE / 2.0 - 0.5, fill, stroke);
-    if is_icon {
-        paint_icon(painter, center, content, 16.0, color);
-    } else {
-        painter.text(
-            center,
-            Align2::CENTER_CENTER,
-            content,
-            FontId::new(14.0, theme::strong_family()),
-            color,
-        );
-    }
-    if let Some(dot) = dot {
-        painter.circle(
-            center + vec2(13.5, 13.5),
-            4.5,
-            dot,
-            Stroke::new(2.0, c.background),
-        );
-    }
-    hand(response, true)
-}
-
-/// An item of the side list.
-pub struct SideItem {
-    pub label: String,
-    /// Small colored dot on the right (state of the bee).
-    pub dot: Option<Color32>,
-}
-
-/// List of names; the selected one sits on a blue pill that glides to the
-/// item you click. Returns the clicked item.
-pub fn side_list(ui: &mut Ui, id: Id, items: &[SideItem], selected: Option<usize>) -> Option<usize> {
-    let c = theme::colors(ui);
-    let height = 28.0;
-    let width = ui.available_width();
-    let origin = ui.cursor().min;
-    let mut clicked = None;
-
-    if let Some(index) = selected {
-        let y = ui
-            .ctx()
-            .animate_value_with_time(id.with("pill"), index as f32 * height, SLIDE);
-        let pill = Rect::from_min_size(origin + vec2(0.0, y), vec2(width, height));
-        ui.painter().rect_filled(pill, CONTROL_RADIUS, c.primary);
-    }
-    for (index, item) in items.iter().enumerate() {
-        let rect = Rect::from_min_size(
-            origin + vec2(0.0, index as f32 * height),
-            vec2(width, height),
-        );
-        let response = hand(ui.interact(rect, id.with(index), Sense::click()), true);
-        let is_selected = selected == Some(index);
-        let on = ui
-            .ctx()
-            .animate_bool_with_time(id.with(("on", index)), is_selected, SLIDE);
-        let hover = hover_fade(ui, &response);
-        let painter = ui.painter();
-        if !is_selected && hover > 0.0 {
-            painter.rect_filled(rect, CONTROL_RADIUS, c.button.gamma_multiply(hover));
-        }
-        let color = mix(mix(c.text_secondary, c.text, hover), c.on_primary, on);
-        let font = if is_selected {
-            FontId::new(15.0, theme::strong_family())
-        } else {
-            FontId::proportional(15.0)
-        };
-        painter.text(rect.center(), Align2::CENTER_CENTER, &item.label, font, color);
-        if let Some(dot) = item.dot {
-            painter.circle(
-                pos2(rect.right() - 12.0, rect.center().y),
-                3.5,
-                dot,
-                Stroke::new(1.5, mix(c.background, c.primary, on)),
-            );
-        }
-        if response.clicked() {
-            clicked = Some(index);
-        }
-    }
-    ui.allocate_exact_size(vec2(width, height * items.len() as f32), Sense::hover());
-    clicked
-}
-
 // ---------------------------------------------------------------------------
 // Pills
 // ---------------------------------------------------------------------------
 
-/// Row of outlined pills; the selected one is filled blue, and the fill
-/// slides from one pill to the next. Returns `true` when it changed.
+/// Row of gray pills; the selected one is blue, and the blue slides from
+/// one pill to the next. Returns `true` when it changed.
 pub fn segmented(ui: &mut Ui, id: Id, options: &[&str], selected: &mut usize) -> bool {
     let c = theme::colors(ui);
-    let font = FontId::proportional(14.0);
-    let height = 30.0;
-    let gap = 6.0;
+    let font = FontId::proportional(13.5);
+    let height = 28.0;
+    let gap = 5.0;
     let widths: Vec<f32> = options
         .iter()
         .map(|text| {
@@ -235,7 +128,7 @@ pub fn segmented(ui: &mut Ui, id: Id, options: &[&str], selected: &mut usize) ->
                 .layout_no_wrap((*text).to_owned(), font.clone(), c.text)
                 .size()
                 .x
-                + 26.0
+                + 24.0
         })
         .collect();
     let total = widths.iter().sum::<f32>() + gap * (options.len().saturating_sub(1)) as f32;
@@ -245,7 +138,10 @@ pub fn segmented(ui: &mut Ui, id: Id, options: &[&str], selected: &mut usize) ->
     let mut pills = Vec::with_capacity(options.len());
     let mut x = rect.left();
     for width in &widths {
-        pills.push(Rect::from_min_size(pos2(x, rect.top()), vec2(*width, height)));
+        pills.push(Rect::from_min_size(
+            pos2(x, rect.top()),
+            vec2(*width, height),
+        ));
         x += width + gap;
     }
 
@@ -253,13 +149,8 @@ pub fn segmented(ui: &mut Ui, id: Id, options: &[&str], selected: &mut usize) ->
     for (index, pill) in pills.iter().enumerate() {
         let response = hand(ui.interact(*pill, id.with(index), Sense::click()), true);
         let hover = hover_fade(ui, &response);
-        ui.painter().rect(
-            *pill,
-            height / 2.0,
-            c.button.gamma_multiply(hover),
-            Stroke::new(1.0, c.outline),
-            StrokeKind::Inside,
-        );
+        ui.painter()
+            .rect_filled(*pill, height / 2.0, mix(c.button, c.button_hover, hover));
         if response.clicked() && *selected != index {
             *selected = index;
             changed = true;
@@ -313,7 +204,7 @@ pub fn segmented(ui: &mut Ui, id: Id, options: &[&str], selected: &mut usize) ->
 /// On / off switch: the knob slides and the track turns blue.
 pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let c = theme::colors(ui);
-    let (rect, mut response) = ui.allocate_exact_size(vec2(44.0, 24.0), Sense::click());
+    let (rect, mut response) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
@@ -328,22 +219,16 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let painter = ui.painter();
     let track = mix(c.track, c.primary, t);
     let track = mix(track, Color32::WHITE, hover * 0.06);
-    painter.rect(
-        rect,
-        rect.height() / 2.0,
-        track,
-        Stroke::new(1.0, mix(c.border, c.primary, t)),
-        StrokeKind::Inside,
-    );
-    let radius = 8.0;
+    painter.rect_filled(rect, rect.height() / 2.0, track);
+    let radius = 7.5;
     let x = egui::lerp(
-        (rect.left() + radius + 4.0)..=(rect.right() - radius - 4.0),
+        (rect.left() + radius + 3.5)..=(rect.right() - radius - 3.5),
         t,
     );
     let knob = pos2(x, rect.center().y);
     painter.circle_filled(knob, radius, Color32::WHITE);
     // A dot in the middle of the knob, in the track's color.
-    painter.circle_filled(knob, 3.5, track);
+    painter.circle_filled(knob, 3.0, track);
     hand(response, true)
 }
 
@@ -354,31 +239,32 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
 /// Small round button with an icon (arrows, refresh…). `accent` = blue.
 pub fn round_button(ui: &mut Ui, icon: &str, accent: bool, enabled: bool) -> Response {
     let c = theme::colors(ui);
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, response) = ui.allocate_exact_size(vec2(SMALL, SMALL), sense);
-    let hover = if enabled { hover_fade(ui, &response) } else { 0.0 };
-    let painter = ui.painter();
-    let (fill, stroke, color) = if accent {
-        (
-            mix(c.primary, c.primary_hover, hover),
-            Stroke::NONE,
-            c.on_primary,
-        )
+    let sense = if enabled {
+        Sense::click()
     } else {
-        (
-            mix(c.button, c.button_hover, hover),
-            Stroke::new(1.0, c.button_border),
-            c.text,
-        )
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(SMALL, SMALL), sense);
+    let hover = if enabled {
+        hover_fade(ui, &response)
+    } else {
+        0.0
+    };
+    let painter = ui.painter();
+    let (fill, color) = if accent {
+        (mix(c.primary, c.primary_hover, hover), c.on_primary)
+    } else {
+        (mix(c.button, c.button_hover, hover), c.text)
     };
     let alpha = if enabled { 1.0 } else { 0.45 };
-    painter.circle(
+    painter.circle_filled(rect.center(), SMALL / 2.0, fill.gamma_multiply(alpha));
+    paint_icon(
+        painter,
         rect.center(),
-        SMALL / 2.0 - 0.5,
-        fill.gamma_multiply(alpha),
-        Stroke::new(stroke.width, stroke.color.gamma_multiply(alpha)),
+        icon,
+        11.0,
+        color.gamma_multiply(alpha),
     );
-    paint_icon(painter, rect.center(), icon, 11.0, color.gamma_multiply(alpha));
     hand(response, enabled)
 }
 
@@ -393,9 +279,17 @@ pub fn action_button(
     enabled: bool,
 ) -> Response {
     let c = theme::colors(ui);
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let (rect, response) = ui.allocate_exact_size(vec2(width, SMALL), sense);
-    let hover = if enabled { hover_fade(ui, &response) } else { 0.0 };
+    let hover = if enabled {
+        hover_fade(ui, &response)
+    } else {
+        0.0
+    };
     let pressed = response.is_pointer_button_down_on();
     let on = ui
         .ctx()
@@ -409,59 +303,36 @@ pub fn action_button(
     let text = mix(c.text_secondary, c.on_primary, on);
     let painter = ui.painter();
     painter.rect_filled(rect, CONTROL_RADIUS, fill);
-    paint_icon(painter, pos2(rect.left() + 15.0, rect.center().y), icon, 11.0, text);
+    paint_icon(
+        painter,
+        pos2(rect.left() + 15.0, rect.center().y),
+        icon,
+        11.0,
+        text,
+    );
     painter.text(
         pos2(rect.left() + 28.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::new(15.0, theme::strong_family()),
+        FontId::new(14.0, theme::strong_family()),
         text,
     );
     painter.text(
         pos2(rect.right() - 10.0, rect.center().y),
         Align2::RIGHT_CENTER,
         key,
-        FontId::proportional(14.5),
-        text,
+        FontId::proportional(13.0),
+        text.gamma_multiply(0.8),
     );
     hand(response, enabled)
-}
-
-// ---------------------------------------------------------------------------
-// Bottom bar
-// ---------------------------------------------------------------------------
-
-/// Bottom-bar field: bold label on the left, value on the right.
-pub fn chip(ui: &mut Ui, width: f32, label: &str, value: &str, value_color: Color32) -> Response {
-    let c = theme::colors(ui);
-    let (rect, response) = ui.allocate_exact_size(vec2(width, SMALL), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, CONTROL_RADIUS, c.button);
-    let label_rect = painter.text(
-        pos2(rect.left() + 10.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::new(14.0, theme::strong_family()),
-        c.text,
-    );
-    // The value never runs over the label.
-    let clip = Rect::from_x_y_ranges(label_rect.right() + 8.0..=rect.right() - 6.0, rect.y_range());
-    painter.with_clip_rect(clip).text(
-        pos2(rect.right() - 10.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        value,
-        FontId::proportional(14.0),
-        value_color,
-    );
-    response
 }
 
 // ---------------------------------------------------------------------------
 // Rows
 // ---------------------------------------------------------------------------
 
-/// Empty 40 px row card (lighter under the mouse, blue edge when
-/// `selected`). Returns its rectangle; the caller draws its content.
+/// Empty row card (lighter under the mouse, tinted blue when `selected`).
+/// Returns its rectangle; the caller draws its content.
 pub fn row(ui: &mut Ui, sense: Sense, selected: bool) -> (Rect, Response) {
     let c = theme::colors(ui);
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), sense);
@@ -469,14 +340,12 @@ pub fn row(ui: &mut Ui, sense: Sense, selected: bool) -> (Rect, Response) {
     let on = ui
         .ctx()
         .animate_bool_with_time(response.id.with("selected"), selected, FADE);
-    let fill = mix(mix(c.card, c.card_hover, hover), theme::light(c, c.primary), on * 0.6);
-    ui.painter().rect(
-        rect,
-        CONTROL_RADIUS,
-        fill,
-        Stroke::new(1.0, mix(Color32::TRANSPARENT, c.primary, on)),
-        StrokeKind::Inside,
+    let fill = mix(
+        mix(c.card, c.card_hover, hover),
+        theme::light(c, c.primary),
+        on,
     );
+    ui.painter().rect_filled(rect, CONTROL_RADIUS, fill);
     (rect, response)
 }
 
@@ -534,7 +403,9 @@ fn help_mark(ui: &mut Ui, center: Pos2, text: &str) {
 pub fn badge(ui: &mut Ui, text: &str, color: Color32) -> Response {
     let c = theme::colors(ui);
     let font = FontId::new(11.5, theme::strong_family());
-    let galley = ui.painter().layout_no_wrap(text.to_uppercase(), font, color);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_uppercase(), font, color);
     let (rect, response) =
         ui.allocate_exact_size(vec2(galley.size().x + 18.0, 20.0), Sense::hover());
     ui.painter()
@@ -555,32 +426,29 @@ pub fn gauge(ui: &mut Ui, width: f32, segments: &[(f32, Color32)]) {
 /// Returns +1 or -1 when an arrow is clicked, 0 otherwise.
 pub fn stepper(ui: &mut Ui, width: f32, text: &str, can_down: bool, can_up: bool) -> i32 {
     let c = theme::colors(ui);
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
-    ui.painter().rect(
-        rect,
-        CONTROL_RADIUS,
-        c.button,
-        Stroke::new(1.0, c.button_border),
-        StrokeKind::Inside,
-    );
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+    ui.painter().rect_filled(rect, CONTROL_RADIUS, c.button);
     ui.painter().text(
         pos2(rect.left() + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
         text,
         FontId::proportional(14.0),
-        if can_down || can_up { c.text } else { c.text_secondary },
+        if can_down || can_up {
+            c.text
+        } else {
+            c.text_secondary
+        },
     );
     let arrows_x = rect.right() - 11.0;
-    ui.painter().vline(
-        arrows_x - 11.0,
-        (rect.top() + 6.0)..=(rect.bottom() - 6.0),
-        Stroke::new(1.0, c.button_border),
-    );
     let mut step = 0;
     for (up, enabled) in [(true, can_up), (false, can_down)] {
-        let center = pos2(arrows_x, rect.center().y + if up { -7.0 } else { 7.0 });
-        let area = Rect::from_center_size(center, vec2(22.0, 15.0));
-        let sense = if enabled { Sense::click() } else { Sense::hover() };
+        let center = pos2(arrows_x, rect.center().y + if up { -6.5 } else { 6.5 });
+        let area = Rect::from_center_size(center, vec2(22.0, 14.0));
+        let sense = if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
         let arrow = hand(ui.interact(area, response.id.with(up), sense), enabled);
         let hover = if enabled { hover_fade(ui, &arrow) } else { 0.0 };
         let color = if enabled {
@@ -588,66 +456,16 @@ pub fn stepper(ui: &mut Ui, width: f32, text: &str, can_down: bool, can_up: bool
         } else {
             c.text_secondary.gamma_multiply(0.35)
         };
-        paint_icon(ui.painter(), center, if up { icon::UP } else { icon::DOWN }, 8.0, color);
+        paint_icon(
+            ui.painter(),
+            center,
+            if up { icon::UP } else { icon::DOWN },
+            8.0,
+            color,
+        );
         if arrow.clicked() {
             step = if up { 1 } else { -1 };
         }
     }
     step
-}
-
-/// Bordered table: a header row, then rows whose first cell names the row.
-/// `weights` gives the relative width of each column.
-pub fn table(ui: &mut Ui, weights: &[f32], header: &[&str], rows: &[Vec<(String, Color32)>]) {
-    let c = theme::colors(ui);
-    let header_height = 32.0;
-    let row_height = 34.0;
-    let height = header_height + row_height * rows.len() as f32;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    let painter = ui.painter();
-    let line = Stroke::new(1.0, c.divider);
-    painter.rect(rect, CONTROL_RADIUS, c.card, line, StrokeKind::Inside);
-
-    // Left edge of each column, and the right edge of the last one.
-    let total: f32 = weights.iter().sum();
-    let mut edges = vec![rect.left()];
-    for weight in weights {
-        let last = edges[edges.len() - 1];
-        edges.push(last + rect.width() * weight / total);
-    }
-    for x in &edges[1..edges.len() - 1] {
-        painter.vline(*x, rect.y_range(), line);
-    }
-    for i in 0..rows.len() {
-        painter.hline(rect.x_range(), rect.top() + header_height + row_height * i as f32, line);
-    }
-    let cell = |column: usize, top: f32, height: f32, text: &str, font: FontId, color: Color32| {
-        let clip = Rect::from_min_max(
-            pos2(edges[column], top),
-            pos2(edges[column + 1] - 6.0, top + height),
-        );
-        painter.with_clip_rect(clip).text(
-            pos2(edges[column] + 12.0, top + height / 2.0),
-            Align2::LEFT_CENTER,
-            text,
-            font,
-            color,
-        );
-    };
-    for (column, title) in header.iter().enumerate().take(weights.len()) {
-        cell(
-            column,
-            rect.top(),
-            header_height,
-            title,
-            FontId::new(12.5, theme::strong_family()),
-            c.text_strong,
-        );
-    }
-    for (i, row) in rows.iter().enumerate() {
-        let top = rect.top() + header_height + row_height * i as f32;
-        for (column, (text, color)) in row.iter().enumerate().take(weights.len()) {
-            cell(column, top, row_height, text, FontId::proportional(13.5), *color);
-        }
-    }
 }

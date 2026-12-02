@@ -82,6 +82,10 @@ pub struct Plan {
     /// Memory limit for the macro + Roblox, in MB (0 = no limit).
     #[serde(default)]
     pub memory_limit_mb: u32,
+    /// Strip the session down to Roblox and the macro (see `light.rs`).
+    /// Only for accounts Queenbee created.
+    #[serde(default)]
+    pub light_session: bool,
 }
 
 impl Plan {
@@ -130,6 +134,9 @@ pub fn prepare_bee(bee: &Bee, general: &General) -> anyhow::Result<()> {
                 // Copied files inherit the folder's rights (bot + you).
                 copy_dir(source, &target)?;
             }
+            // Each bee runs its own Natro: make it close only this bee's
+            // Roblox, never the other sessions' ones (or yours).
+            crate::natro::patch_owner_check(&target)?;
         }
         MacroKind::Revolution => {
             let Some(source) = &general.revolution_exe else {
@@ -144,6 +151,7 @@ pub fn prepare_bee(bee: &Bee, general: &General) -> anyhow::Result<()> {
         start_macro: bee.start_macro,
         open_roblox: bee.open_roblox,
         memory_limit_mb: bee.memory_limit_mb,
+        light_session: bee.managed,
     };
     std::fs::write(plan_path(user), toml::to_string_pretty(&plan)?)
         .context("cannot write the bee's plan")?;
@@ -202,6 +210,39 @@ fn copy_if_changed(source: &Path, target: &Path) -> anyhow::Result<()> {
         Err(e) if e.raw_os_error() == Some(32) && target.exists() => Ok(()),
         Err(e) => Err(e).with_context(|| format!("cannot copy to {}", target.display())),
     }
+}
+
+/// Copies your Natro folder again over the bee's copy (to update Natro),
+/// keeping the bee's own `settings` folder, then patches it again.
+pub fn recopy_natro(user: &str, general: &General) -> anyhow::Result<()> {
+    let Some(source) = &general.natro_folder else {
+        bail!("choose your Natro Macro folder first");
+    };
+    if !source.join("START.bat").exists() {
+        bail!("{} has no START.bat", source.display());
+    }
+    let target = natro_dir(user);
+    if !bee_dir(user).exists() {
+        bail!("this bee has no folder yet: start it once");
+    }
+    for entry in
+        std::fs::read_dir(source).with_context(|| format!("cannot read {}", source.display()))?
+    {
+        let entry = entry?;
+        if entry.file_name().eq_ignore_ascii_case("settings") {
+            continue; // the bee's fields, hive, planters… stay as they are
+        }
+        let to = target.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &to)?;
+        } else {
+            std::fs::create_dir_all(&target)?;
+            std::fs::copy(entry.path(), &to)
+                .with_context(|| format!("cannot copy {}", entry.path().display()))?;
+        }
+    }
+    crate::natro::patch_owner_check(&target)?;
+    Ok(())
 }
 
 /// Recursive folder copy.

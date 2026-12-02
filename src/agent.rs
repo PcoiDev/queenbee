@@ -7,7 +7,8 @@
 //! 3. keeps the macro and Roblox under the bee's memory limit (`jobs.rs`);
 //! 4. restarts the macro if it crashes;
 //! 5. obeys Queenbee's orders (restart / stop the macro, sign out);
-//! 6. writes its status every 2 seconds so Queenbee can show it.
+//! 6. writes its status every 2 seconds so Queenbee can show it;
+//! 7. keeps the session light: only Roblox and the macro (`light.rs`).
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -22,10 +23,14 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::w;
 
 use crate::jobs::{self, BeeJob, MacroJob};
+use crate::light;
 use crate::shared::{self, AgentCommand, AgentStatus, Plan};
 
 /// Bee Swarm Simulator, opened through the Roblox protocol.
 const BEE_SWARM_LINK: &str = "roblox://experiences/start?placeId=1537690962";
+/// Programs like OneDrive start a little after logon: lighten the session
+/// again this long after it opened.
+const LIGHTEN_AGAIN_AFTER: Duration = Duration::from_secs(60);
 /// Official Roblox installer (installs for the current account only).
 const ROBLOX_INSTALLER_URL: &str = "https://www.roblox.com/download/client?os=win";
 
@@ -53,8 +58,14 @@ pub fn run() -> anyhow::Result<()> {
     };
     agent.apply_plan_limit();
     agent.on_session_start();
+    let started = Instant::now();
+    let mut lightened_again = false;
 
     loop {
+        if !lightened_again && started.elapsed() >= LIGHTEN_AGAIN_AFTER {
+            lightened_again = true;
+            agent.lighten();
+        }
         agent.apply_plan_limit();
         if let Some(command) = shared::take_command(&agent.user) {
             agent.obey(command);
@@ -102,7 +113,15 @@ impl Agent {
         }
     }
 
+    /// Strips the session down, if the plan asks for it.
+    fn lighten(&mut self) {
+        if Plan::read(&self.user).is_ok_and(|plan| plan.light_session) {
+            self.message = light::lighten_session();
+        }
+    }
+
     fn on_session_start(&mut self) {
+        self.lighten();
         let Some(plan) = self.plan() else { return };
         if (plan.start_macro || plan.open_roblox)
             && let Err(e) = ensure_roblox_installed()

@@ -12,8 +12,23 @@ manages their sessions and gives you a single control point.
   saved in the Credential Manager, hidden from the login screen, Remote
   Desktop access through a "Queenbee Bees" group, so it works on Windows
   Home too), or adds an account that already exists.
-- **Start / Stop**: opens the bee's session and starts its macro; stops the
-  macro and signs the session out.
+- **Start all / Pause all / Stop all** (F1, F2, F3), and an on/off switch
+  per bee: opens the bees' sessions and starts their macros; stops the
+  macros; signs the sessions out. Session windows open minimized and never
+  take the focus from your game.
+- **Freeze warning**: opening or closing a session makes Windows add or
+  remove a virtual screen, which freezes the PC for about a second (your
+  Roblox may close, Discord voice may cut). Start the bees before you play
+  and leave them on; Queenbee asks first if your Roblox or Discord runs.
+- **One Natro per bee, fixed for several sessions**: each bee gets its own
+  copy of your Natro folder, patched so it only closes the Roblox of its own
+  Windows account (out of the box, Natro closes every Roblox of the PC).
+  The copy can be updated later; the bee's settings are kept.
+- **Light sessions**: in accounts Queenbee made, only Roblox and the macro
+  run: the agent removes OneDrive, Edge, Teams… from the logon programs,
+  closes them, and turns off tips, background apps and visual effects. The
+  sessions share nothing with your PC but copy and paste (no printers,
+  drives, sound or devices).
 - **Agent**: `queenbee.exe --agent` runs hidden in each bee session (logon
   task). It installs Roblox for the account if needed, starts the macro in a
   job object, restarts it if it crashes, and reports its state.
@@ -25,10 +40,10 @@ manages their sessions and gives you a single control point.
   Queenbee keeps a backup, saves, and restarts the macro.
 - **RDPWrapKit**: detection and guided install (GitHub download checked with
   SHA-256, admin rights only for the installer).
-- **Interface**: tabs (Hive, Bee, Macro, System) with section pills, the bees
-  in a side list, a Start (F1) / Pause (F2) / Stop (F3) bar for
-  the selected bee, settings saved as you change them, animated switches,
-  pills and gauges.
+- **Interface**: a small fixed-size window with tabs (Hive, Bee, Macro,
+  System), section pills and a bee picker, a Start all / Pause all / Stop
+  all bar, settings saved as you change them, animated switches and pills,
+  no outlines.
 - Light or dark like Windows.
 
 Files:
@@ -50,8 +65,10 @@ cargo test -- --ignored    # + real Credential Manager and real download
 
 `QUEENBEE_CONFIG=C:\path\test.toml` makes Queenbee use another configuration.
 In debug builds, `QUEENBEE_DEMO=1` fakes running sessions to preview the interface,
-and `QUEENBEE_PAGE=bee|macro|system|new` opens on that tab (`bee:2` on its third
-section) or on the New bee dialog.
+and `QUEENBEE_PAGE=bee|macro|system|new|warn` opens on that tab (`bee:2` on its
+third section) or on the New bee / freeze warning dialog, off-screen (for
+screenshots). `QUEENBEE_NATRO_SAMPLE=<Natro folder>` makes `cargo test` check
+that the Natro fix still applies to that version.
 
 ## Security
 

@@ -2,8 +2,9 @@
 
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    HKEY, REG_DWORD, RRF_NOEXPAND, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ,
-    RRF_RT_REG_SZ, RegGetValueW, RegSetKeyValueW,
+    HKEY, KEY_QUERY_VALUE, REG_DWORD, RRF_NOEXPAND, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
+    RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegCloseKey, RegDeleteKeyValueW, RegEnumValueW,
+    RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
 };
 use windows::core::HSTRING;
 
@@ -113,4 +114,50 @@ pub fn read_binary(root: HKEY, subkey: &str, value: &str) -> Option<Vec<u8>> {
         buffer.truncate(size as usize);
         (status == ERROR_SUCCESS).then_some(buffer)
     }
+}
+
+/// Names of the values of a key (empty if the key doesn't exist).
+pub fn value_names(root: HKEY, subkey: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut key = HKEY::default();
+    // SAFETY: `key` is closed below; each name buffer is big enough for the
+    // longest value name Windows allows (16383 characters).
+    unsafe {
+        if RegOpenKeyExW(
+            root,
+            &HSTRING::from(subkey),
+            None,
+            KEY_QUERY_VALUE,
+            &mut key,
+        ) != ERROR_SUCCESS
+        {
+            return names;
+        }
+        let mut buffer = vec![0u16; 16384];
+        for index in 0.. {
+            let mut len = buffer.len() as u32;
+            let status = RegEnumValueW(
+                key,
+                index,
+                Some(windows::core::PWSTR(buffer.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            );
+            if status != ERROR_SUCCESS {
+                break; // ERROR_NO_MORE_ITEMS: done
+            }
+            names.push(String::from_utf16_lossy(&buffer[..len as usize]));
+        }
+        let _ = RegCloseKey(key);
+    }
+    names
+}
+
+/// Deletes a value. Only works without admin rights under `HKEY_CURRENT_USER`.
+pub fn delete_value(root: HKEY, subkey: &str, value: &str) -> windows::core::Result<()> {
+    // SAFETY: valid strings during the call.
+    unsafe { RegDeleteKeyValueW(root, &HSTRING::from(subkey), &HSTRING::from(value)) }.ok()
 }
