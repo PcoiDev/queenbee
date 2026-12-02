@@ -1,8 +1,9 @@
-//! Queenbee configuration, stored in a TOML file.
+//! Queenbee settings, stored in `%APPDATA%\Queenbee\queenbee.toml`.
 //!
-//! The file lives in `%APPDATA%\Queenbee\queenbee.toml`. It describes the
-//! "bees": one bee = one local Windows account (bot1, bot2…) that runs in
-//! its own RDP session, plus the Roblox account and the macro used there.
+//! The file is managed by the app (Settings dialogs): you never need to edit
+//! it by hand. It describes the "bees": one bee = one local Windows account
+//! that runs in its own RDP session, plus the Roblox account and the macro
+//! used there.
 //!
 //! Security rules (see the project brief):
 //! - no Windows password in this file: they live in the Windows Credential
@@ -14,40 +15,15 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Name of the folder created in `%APPDATA%`.
 const APP_DIR_NAME: &str = "Queenbee";
 /// Name of the configuration file inside that folder.
 const CONFIG_FILE_NAME: &str = "queenbee.toml";
 
-/// Commented template written the first time Queenbee starts.
-/// We write a hand-made template (rather than serializing a struct) so the
-/// user gets explanations right inside the file.
-const DEFAULT_CONFIG: &str = r##"# Queenbee configuration file.
-# Never put a password here: Windows passwords are stored in the
-# Windows Credential Manager, Roblox passwords/cookies are never stored.
-
-[general]
-# Path to the Remote Desktop client. Leave commented to use the default one.
-# mstsc_path = 'C:\Windows\System32\mstsc.exe'
-
-# One [[bees]] block per bot. Copy this example and remove the leading "# ".
-#
-# [[bees]]
-# windows_user = "bot1"     # existing local Windows account
-# host = "127.0.0.2"        # one loopback address per bee (127.0.0.2, .3, .4…)
-# width = 1280              # RDP session resolution
-# height = 720
-#
-# [bees.roblox]
-# username = "MyBeeAlt"     # Roblox username (display only)
-# macro = "natro"           # "natro" or "revolution"
-# notes = ""
-"##;
-
 /// Root of the TOML file.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)] // a typo in a key becomes an error instead of being ignored
 pub struct Config {
     #[serde(default)]
@@ -56,16 +32,23 @@ pub struct Config {
     pub bees: Vec<Bee>,
 }
 
-/// Global settings.
-#[derive(Debug, Clone, Default, Deserialize)]
+/// Settings shared by every bee.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct General {
     /// Custom path to mstsc.exe. `None` = use the one in System32.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mstsc_path: Option<PathBuf>,
+    /// Folder of a downloaded Natro Macro. Each bee gets its own copy of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub natro_folder: Option<PathBuf>,
+    /// Path to RevolutionMacro.exe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revolution_exe: Option<PathBuf>,
 }
 
 /// A bee: a Windows account dedicated to a bot and its RDP session.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bee {
     /// Name of the local Windows account (e.g. "bot1").
@@ -83,14 +66,25 @@ pub struct Bee {
     /// Session height in pixels.
     #[serde(default = "default_height")]
     pub height: u32,
+    /// Start the macro as soon as the session opens.
+    #[serde(default = "default_true")]
+    pub start_macro: bool,
+    /// Also open Bee Swarm Simulator in Roblox when the session opens
+    /// (useful if the macro doesn't do it itself).
+    #[serde(default)]
+    pub open_roblox: bool,
     /// Roblox account played in this session.
     #[serde(default)]
     pub roblox: RobloxAccount,
+    /// The Windows account was created by Queenbee (so deleting the bee may
+    /// delete the account). `false` for an existing account you added.
+    #[serde(default)]
+    pub managed: bool,
 }
 
 /// Roblox account associated with a bee. Informative only: Queenbee
 /// never logs into Roblox itself.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RobloxAccount {
     #[serde(default)]
@@ -102,7 +96,7 @@ pub struct RobloxAccount {
 }
 
 /// Macro that runs in the session.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")] // "natro" / "revolution" in the TOML file
 pub enum MacroKind {
     #[default]
@@ -111,6 +105,8 @@ pub enum MacroKind {
 }
 
 impl MacroKind {
+    pub const ALL: [MacroKind; 2] = [MacroKind::Natro, MacroKind::Revolution];
+
     /// Human-readable name for the interface.
     pub fn label(self) -> &'static str {
         match self {
@@ -120,12 +116,41 @@ impl MacroKind {
     }
 }
 
+/// Resolutions offered in the interface.
+pub const RESOLUTIONS: [(u32, u32); 5] = [
+    (1280, 720),
+    (1366, 768),
+    (1600, 900),
+    (1920, 1080),
+    (2560, 1440),
+];
+
 fn default_width() -> u32 {
     1280
 }
 
 fn default_height() -> u32 {
     720
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Bee {
+    /// A new bee with default settings.
+    pub fn new(windows_user: String, host: Ipv4Addr) -> Self {
+        Self {
+            windows_user,
+            host,
+            width: default_width(),
+            height: default_height(),
+            start_macro: true,
+            open_roblox: false,
+            roblox: RobloxAccount::default(),
+            managed: false,
+        }
+    }
 }
 
 impl Config {
@@ -136,20 +161,56 @@ impl Config {
         Ok(config)
     }
 
-    /// Loads the configuration from `path`. If the file does not exist yet,
-    /// the commented template is written first, so the user has something to edit.
-    pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
+    /// Loads the configuration from `path`; an absent file means "no bees yet".
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
         if !path.exists() {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)
-                    .with_context(|| format!("cannot create {}", dir.display()))?;
-            }
-            std::fs::write(path, DEFAULT_CONFIG)
-                .with_context(|| format!("cannot write {}", path.display()))?;
+            return Ok(Self::default());
         }
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read {}", path.display()))?;
         Self::from_toml(&text).with_context(|| format!("invalid configuration: {}", path.display()))
+    }
+
+    /// Writes the configuration to `path`.
+    ///
+    /// We write a temporary file and then rename it: if the PC crashes in the
+    /// middle, the old file is still intact instead of half-written.
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        self.validate()?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("cannot create {}", dir.display()))?;
+        }
+        let header = "# Queenbee settings. Managed by the app: change them from Queenbee.\n\n";
+        let text = format!("{header}{}", toml::to_string_pretty(self)?);
+        let temp = path.with_extension("toml.tmp");
+        std::fs::write(&temp, text).with_context(|| format!("cannot write {}", temp.display()))?;
+        std::fs::rename(&temp, path)
+            .with_context(|| format!("cannot replace {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Bee using the Windows account `user` (case-insensitive).
+    pub fn bee(&self, user: &str) -> Option<&Bee> {
+        self.bees
+            .iter()
+            .find(|bee| bee.windows_user.eq_ignore_ascii_case(user))
+    }
+
+    /// First loopback address not used by a bee yet (127.0.0.2, .3, …).
+    pub fn next_free_host(&self) -> Ipv4Addr {
+        (2..=254)
+            .map(|last| Ipv4Addr::new(127, 0, 0, last))
+            .find(|host| self.bees.iter().all(|bee| bee.host != *host))
+            .unwrap_or(Ipv4Addr::new(127, 0, 1, 2))
+    }
+
+    /// First "botN" account name not used by a bee yet.
+    pub fn next_free_user(&self) -> String {
+        (1..)
+            .map(|n| format!("bot{n}"))
+            .find(|name| self.bee(name).is_none())
+            .unwrap_or_default()
     }
 
     /// Checks the rules that TOML alone cannot express.
@@ -158,9 +219,7 @@ impl Config {
         let mut hosts = HashSet::new();
 
         for bee in &self.bees {
-            if bee.windows_user.trim().is_empty() {
-                bail!("a bee has an empty `windows_user`");
-            }
+            validate_user_name(&bee.windows_user)?;
             // Windows account names are case-insensitive: "Bot1" == "bot1".
             if !users.insert(bee.windows_user.to_lowercase()) {
                 bail!("the Windows account `{}` is used twice", bee.windows_user);
@@ -186,6 +245,19 @@ impl Config {
     }
 }
 
+/// A Windows account name Queenbee accepts: 1 to 20 letters, digits, `-`,
+/// `_` or `.`. Stricter than Windows on purpose: the name ends up in folder
+/// names and in the command line of the admin helper.
+pub fn validate_user_name(name: &str) -> anyhow::Result<()> {
+    let valid_chars = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if name.is_empty() || name.len() > 20 || !valid_chars || name.starts_with('.') {
+        bail!("account names use 1 to 20 letters, digits, '-', '_' or '.' (got `{name}`)");
+    }
+    Ok(())
+}
+
 /// Folder where Queenbee keeps its files: `%APPDATA%\Queenbee`.
 pub fn app_dir() -> anyhow::Result<PathBuf> {
     let appdata = std::env::var_os("APPDATA").context("APPDATA environment variable is missing")?;
@@ -208,12 +280,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_template_is_valid() {
-        let config = Config::from_toml(DEFAULT_CONFIG).unwrap();
-        assert!(config.bees.is_empty());
-    }
-
-    #[test]
     fn parses_a_bee_with_defaults() {
         let config = Config::from_toml(
             r#"
@@ -228,7 +294,28 @@ mod tests {
         .unwrap();
         let bee = &config.bees[0];
         assert_eq!(bee.width, 1280);
+        assert!(bee.start_macro);
         assert_eq!(bee.roblox.macro_kind, MacroKind::Revolution);
+    }
+
+    #[test]
+    fn save_then_load_gives_the_same_bees() {
+        let mut config = Config::default();
+        config
+            .bees
+            .push(Bee::new("bot1".into(), config.next_free_host()));
+        config
+            .bees
+            .push(Bee::new(config.next_free_user(), config.next_free_host()));
+        assert_eq!(config.bees[1].windows_user, "bot2");
+        assert_eq!(config.bees[1].host, Ipv4Addr::new(127, 0, 0, 3));
+
+        let path = std::env::temp_dir().join("queenbee-test-config.toml");
+        config.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(loaded.bees.len(), 2);
+        assert_eq!(loaded.bees[1].windows_user, "bot2");
     }
 
     #[test]
@@ -249,6 +336,22 @@ mod tests {
             host = "127.0.0.1"
         "#;
         assert!(Config::from_toml(localhost).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_account_names() {
+        assert!(validate_user_name("bot1").is_ok());
+        assert!(validate_user_name("my-bee_2").is_ok());
+        for bad in [
+            "",
+            "bot 1",
+            "bot\"1",
+            "a&b",
+            ".hidden",
+            "averyveryverylongname1",
+        ] {
+            assert!(validate_user_name(bad).is_err(), "{bad} should be refused");
+        }
     }
 
     #[test]

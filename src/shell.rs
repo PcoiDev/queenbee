@@ -30,10 +30,12 @@ pub fn open_url(url: &str) {
     };
 }
 
-/// Runs `exe` as administrator (UAC prompt), waits for it to finish and
-/// returns its exit code. Blocking: call it from a background thread.
-pub fn run_elevated_and_wait(exe: &Path) -> anyhow::Result<u32> {
+/// Runs `exe` as administrator (UAC prompt) with the command-line
+/// `parameters` (may be empty), waits for it to finish and returns its exit
+/// code. Blocking: call it from a background thread.
+pub fn run_elevated_and_wait(exe: &Path, parameters: &str) -> anyhow::Result<u32> {
     let file = HSTRING::from(exe.as_os_str());
+    let parameters = HSTRING::from(parameters);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         // NOCLOSEPROCESS: give us a handle to the process so we can wait for it.
@@ -41,6 +43,8 @@ pub fn run_elevated_and_wait(exe: &Path) -> anyhow::Result<u32> {
         // The "runas" verb is what triggers the UAC prompt.
         lpVerb: w!("runas"),
         lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(parameters.as_ptr()),
+        // Our own admin helper has nothing to show; installers do.
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };

@@ -6,15 +6,31 @@ Queenbee orchestrates the local RDP sessions in which the Bee Swarm Simulator
 macros (Natro Macro, Revolution Macro) run. It doesn't replace the macros: it
 manages their sessions and gives you a single control point.
 
-## Status
+## What it does
 
-Phase 1:
-- TOML configuration (`%APPDATA%\Queenbee\queenbee.toml`);
-- Windows passwords in the Credential Manager (`TERMSRV/<address>`);
-- opening a session with mstsc (one loopback address per bee);
-- RDPWrapKit detection and guided install (GitHub download checked with
-  SHA-256, admin rights only for the installer);
-- simple interface, light or dark like Windows.
+- **New bee**: creates a Windows account in one admin step (random password
+  saved in the Credential Manager, hidden from the login screen, Remote
+  Desktop access through a "Queenbee Bees" group, so it works on Windows
+  Home too), or adds an account that already exists.
+- **Start / Stop**: opens the bee's session and starts its macro; stops the
+  macro and signs the session out.
+- **Agent**: `queenbee.exe --agent` runs hidden in each bee session (logon
+  task). It installs Roblox for the account if needed, starts the macro in a
+  job object, restarts it if it crashes, and reports its state.
+- **Per-bee settings**: Roblox account, macro, resolution, what to start at
+  logon, notes. For Natro, every value of `nm_config.ini` can be edited live:
+  Queenbee keeps a backup, saves, and restarts the macro.
+- **RDPWrapKit**: detection and guided install (GitHub download checked with
+  SHA-256, admin rights only for the installer).
+- Light or dark like Windows.
+
+Files:
+- `%APPDATA%\Queenbee\queenbee.toml`: Queenbee settings (managed by the app);
+- `C:\ProgramData\Queenbee`: shared with the bee sessions (agent, each bee's
+  macro copy, plan, status and settings backups).
+
+Revolution Macro keeps its settings in its own window and account, so they
+are changed from the bee's session, not from Queenbee.
 
 ## Build and run
 

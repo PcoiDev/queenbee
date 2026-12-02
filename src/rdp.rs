@@ -52,6 +52,14 @@ pub fn rdp_file_contents(bee: &Bee, port: u16) -> String {
         "connection type:i:6".into(),
         "networkautodetect:i:0".into(),
         "redirectclipboard:i:1".into(),
+        // Less work per frame = less lag with many sessions at once:
+        // no wallpaper, no font smoothing, no window animations.
+        "disable wallpaper:i:1".into(),
+        "allow font smoothing:i:0".into(),
+        "disable full window drag:i:1".into(),
+        "disable menu anims:i:1".into(),
+        // Keep drawn images in a cache on disk between connections.
+        "bitmapcachepersistenable:i:1".into(),
     ];
     // .rdp files use Windows line endings.
     settings.join("\r\n") + "\r\n"

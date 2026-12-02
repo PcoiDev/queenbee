@@ -163,7 +163,7 @@ pub enum InstallEvent {
 
 /// HTTP client using Windows' own TLS (SChannel), so it trusts exactly the
 /// same certificates as the rest of the system.
-fn http_agent() -> ureq::Agent {
+pub fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .tls_config(
             ureq::tls::TlsConfig::builder()
@@ -195,7 +195,7 @@ pub fn download_and_install(report: impl Fn(InstallEvent)) {
         report(InstallEvent::Step(
             "Installer started: accept the administrator prompt, then follow the installer.".into(),
         ));
-        let exit_code = crate::shell::run_elevated_and_wait(&setup)?;
+        let exit_code = crate::shell::run_elevated_and_wait(&setup, "")?;
         let _ = std::fs::remove_file(&setup);
 
         // Inno Setup returns 0 on success, something else if cancelled or failed.

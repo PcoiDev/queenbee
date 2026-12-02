@@ -1,8 +1,9 @@
-//! Small helpers to read Windows registry values (read-only, no admin needed).
+//! Small helpers to read and write Windows registry values.
 
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    HKEY, RRF_NOEXPAND, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
+    HKEY, REG_DWORD, RRF_NOEXPAND, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    RegGetValueW, RegSetKeyValueW,
 };
 use windows::core::HSTRING;
 
@@ -60,4 +61,22 @@ pub fn read_dword(root: HKEY, subkey: &str, value: &str) -> Option<u32> {
         )
     };
     (status == ERROR_SUCCESS).then_some(data)
+}
+
+/// Writes a number (REG_DWORD), creating the key if needed. Only works
+/// without admin rights under `HKEY_CURRENT_USER`.
+pub fn write_dword(root: HKEY, subkey: &str, value: &str, data: u32) -> windows::core::Result<()> {
+    let (subkey, value) = (HSTRING::from(subkey), HSTRING::from(value));
+    // SAFETY: `data` is 4 bytes and lives during the call.
+    unsafe {
+        RegSetKeyValueW(
+            root,
+            &subkey,
+            &value,
+            REG_DWORD.0,
+            Some((&data as *const u32).cast()),
+            size_of::<u32>() as u32,
+        )
+    }
+    .ok()
 }
