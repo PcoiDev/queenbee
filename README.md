@@ -17,8 +17,11 @@ manages their sessions and gives you a single control point.
 - **Agent**: `queenbee.exe --agent` runs hidden in each bee session (logon
   task). It installs Roblox for the account if needed, starts the macro in a
   job object, restarts it if it crashes, and reports its state.
-- **Per-bee settings**: Roblox account, macro, resolution, what to start at
-  logon, notes. For Natro, every value of `nm_config.ini` can be edited live:
+- **Memory limit per bee**: the macro and Roblox run in a Windows job object
+  with a hard memory cap (default 4 GB), changeable live from the bee's
+  settings. The main window shows each bee's usage against its limit.
+- **Per-bee settings**: Roblox account, macro, resolution, memory limit, what
+  to start at logon, notes. For Natro, every value of `nm_config.ini` can be edited live:
   Queenbee keeps a backup, saves, and restarts the macro.
 - **RDPWrapKit**: detection and guided install (GitHub download checked with
   SHA-256, admin rights only for the installer).
@@ -42,6 +45,7 @@ cargo test -- --ignored    # + real Credential Manager and real download
 ```
 
 `QUEENBEE_CONFIG=C:\path\test.toml` makes Queenbee use another configuration.
+In debug builds, `QUEENBEE_DEMO=1` fakes running sessions to preview the interface.
 
 ## Security
 

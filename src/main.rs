@@ -13,6 +13,7 @@
 //! - `shared`      : `C:\ProgramData\Queenbee`, shared with the bee sessions
 //! - `admin`       : Windows accounts (create / delete), admin rights only
 //! - `agent`       : the in-session macro starter
+//! - `jobs`        : process groups with a memory limit (macro + Roblox)
 //! - `sessions`    : which bee sessions are open
 //! - `natro`, `ini`: live editing of Natro Macro settings
 //! - `credentials` : Windows passwords in the Credential Manager
@@ -32,6 +33,7 @@ mod app;
 mod config;
 mod credentials;
 mod ini;
+mod jobs;
 mod list_view;
 mod natro;
 mod rdp;
@@ -63,8 +65,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Queenbee")
-            .with_inner_size([980.0, 520.0])
-            .with_min_inner_size([700.0, 380.0]),
+            .with_inner_size([1040.0, 640.0])
+            .with_min_inner_size([760.0, 460.0]),
         ..Default::default()
     };
     eframe::run_native(

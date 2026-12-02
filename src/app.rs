@@ -61,6 +61,8 @@ pub struct QueenbeeApp {
     /// Last status written by each bee's agent.
     statuses: HashMap<String, AgentStatus>,
     last_poll: Option<Instant>,
+    /// Physical memory of this PC, in MB.
+    total_ram_mb: u64,
     /// Selected bee.
     selected: Option<String>,
     /// The open dialog, if any.
@@ -100,6 +102,7 @@ struct NewBeeForm {
     macro_kind: MacroKind,
     width: u32,
     height: u32,
+    memory_limit_mb: u32,
     error: Option<String>,
 }
 
@@ -200,6 +203,7 @@ impl QueenbeeApp {
             sessions: HashMap::new(),
             statuses: HashMap::new(),
             last_poll: None,
+            total_ram_mb: total_ram_mb(),
             selected: None,
             dialog: None,
             password_dialog: None,
@@ -291,6 +295,37 @@ impl QueenbeeApp {
                     .map(|status| (key(&bee.windows_user), status))
             })
             .collect();
+        #[cfg(debug_assertions)]
+        if std::env::var_os("QUEENBEE_DEMO").is_some() {
+            self.fake_states();
+        }
+    }
+
+    /// Debug builds only, with `QUEENBEE_DEMO` set: pretend the bees are in
+    /// various states, to see what the interface looks like.
+    #[cfg(debug_assertions)]
+    fn fake_states(&mut self) {
+        let states = [
+            (SessionState::Connected, true, 2900, "Macro running."),
+            (SessionState::Connected, true, 3850, "Macro running."),
+            (SessionState::Disconnected, true, 1700, "Macro running."),
+        ];
+        for (bee, (state, running, used, message)) in self.config.bees.iter().zip(states) {
+            let user = key(&bee.windows_user);
+            self.sessions
+                .insert(user.clone(), Session { id: 99, state });
+            self.statuses.insert(
+                user,
+                AgentStatus {
+                    updated: shared::now_seconds(),
+                    macro_running: running,
+                    roblox_running: running,
+                    memory_used_mb: used,
+                    memory_limit_mb: bee.memory_limit_mb,
+                    message: message.into(),
+                },
+            );
+        }
     }
 
     /// The bee's agent answered in the last seconds (its session is open).
@@ -409,6 +444,7 @@ impl QueenbeeApp {
             macro_kind,
             width: RESOLUTIONS[0].0,
             height: RESOLUTIONS[0].1,
+            memory_limit_mb: config::DEFAULT_MEMORY_LIMIT_MB,
             error: None,
         }));
     }
@@ -586,6 +622,7 @@ impl QueenbeeApp {
         bee.roblox.macro_kind = form.macro_kind;
         bee.width = form.width;
         bee.height = form.height;
+        bee.memory_limit_mb = form.memory_limit_mb;
         bee.managed = !form.existing;
 
         let existing = form.existing;
@@ -787,30 +824,15 @@ impl QueenbeeApp {
 
     fn header(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let c = theme::colors(ui);
-        let running = self
-            .config
-            .bees
-            .iter()
-            .filter(|bee| {
-                self.agent_status(&bee.windows_user)
-                    .is_some_and(|status| status.macro_running)
-            })
-            .count();
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.heading("Queenbee");
-                ui.label(
-                    RichText::new(format!(
-                        "{} bees  ·  {running} macro(s) running",
-                        self.config.bees.len()
-                    ))
-                    .color(c.text_secondary),
-                );
+                ui.label(RichText::new("Your Bee Swarm hive").color(c.text_secondary));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // Right to left: the first button is the rightmost.
                 ui.add_enabled_ui(self.task.is_none(), |ui| {
-                    if theme::primary_button(ui, "New bee").clicked() {
+                    if theme::primary_button(ui, "+  New bee").clicked() {
                         actions.push(Action::NewBee);
                     }
                 });
@@ -822,6 +844,94 @@ impl QueenbeeApp {
                 }
             });
         });
+    }
+
+    /// Three tiles: sessions, macros, memory.
+    fn summary(&self, ui: &mut egui::Ui) {
+        let c = theme::colors(ui);
+        let bees = &self.config.bees;
+        let open = bees
+            .iter()
+            .filter(|bee| self.sessions.contains_key(&key(&bee.windows_user)))
+            .count();
+        let no_window = bees
+            .iter()
+            .filter(|bee| {
+                self.sessions
+                    .get(&key(&bee.windows_user))
+                    .is_some_and(|session| session.state == SessionState::Disconnected)
+            })
+            .count();
+        let agents: Vec<&AgentStatus> = bees
+            .iter()
+            .filter_map(|bee| self.agent_status(&bee.windows_user))
+            .collect();
+        let running = agents.iter().filter(|status| status.macro_running).count();
+        let in_game = agents.iter().filter(|status| status.roblox_running).count();
+        let used_mb: u64 = agents.iter().map(|status| status.memory_used_mb).sum();
+        let allowed_mb: u64 = bees.iter().map(|bee| u64::from(bee.memory_limit_mb)).sum();
+        let unlimited = bees.iter().filter(|bee| bee.memory_limit_mb == 0).count();
+        let total = self.total_ram_mb.max(1) as f32;
+
+        let sessions_detail = if bees.is_empty() {
+            "Create a bee to start".to_owned()
+        } else if no_window > 0 {
+            format!("{no_window} without a window: open it")
+        } else {
+            "Every open bee has its window".to_owned()
+        };
+        let mut memory_detail = format!(
+            "{} allowed to bees · {} in this PC",
+            gigabytes(allowed_mb),
+            gigabytes(self.total_ram_mb)
+        );
+        if unlimited > 0 {
+            memory_detail.push_str(&format!(" · {unlimited} unlimited"));
+        }
+        // Allowed memory in a lighter shade, used memory on top of it.
+        let allowed_color = if allowed_mb as f32 > total * 0.9 {
+            c.warning
+        } else {
+            c.primary.gamma_multiply(0.35)
+        };
+        let memory_bar = [
+            (allowed_mb as f32 / total, allowed_color),
+            (used_mb as f32 / total, c.primary),
+        ];
+
+        let spacing = 10.0;
+        let width = (ui.available_width() - 2.0 * spacing) / 3.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = spacing;
+            theme::stat_tile(
+                ui,
+                width,
+                "Sessions",
+                &format!("{open} of {} on", bees.len()),
+                &sessions_detail,
+                None,
+            );
+            theme::stat_tile(
+                ui,
+                width,
+                "Macros",
+                &format!("{running} running"),
+                &format!("{in_game} in Bee Swarm Simulator"),
+                None,
+            );
+            theme::stat_tile(
+                ui,
+                width,
+                "Memory",
+                &format!("{} used", gigabytes(used_mb)),
+                &memory_detail,
+                Some(&memory_bar),
+            )
+            .on_hover_text(
+                "Light part: memory allowed to the bees (their limits added up).                  Dark part: memory they use now.",
+            );
+        });
+        ui.add_space(6.0);
     }
 
     /// Yellow bars: RDPWrapKit, running task, macros not set up.
@@ -877,14 +987,47 @@ impl QueenbeeApp {
         }
     }
 
-    fn session_cell(&self, bee: &Bee) -> Cell {
+    fn status_cell(&self, bee: &Bee) -> Cell {
         let user = key(&bee.windows_user);
+        let agent = self.agent_status(&bee.windows_user);
         match self.sessions.get(&user).map(|session| session.state) {
-            Some(SessionState::Connected) => Cell::new("On"),
+            None if self.mstsc_windows.contains_key(&user) => Cell::badge("Opening", Tone::Accent),
+            None => Cell::badge("Off", Tone::Secondary),
             // Open but without a window: the game isn't drawn.
-            Some(SessionState::Disconnected) => Cell::toned("On, no window", Tone::Error),
-            None if self.mstsc_windows.contains_key(&user) => Cell::new("Opening…"),
-            None => Cell::toned("Off", Tone::Secondary),
+            Some(SessionState::Disconnected) => Cell::badge("No window", Tone::Warning),
+            Some(SessionState::Connected) => match agent {
+                Some(status) if status.macro_running => Cell::badge("Running", Tone::Good),
+                Some(_) => Cell::badge("Idle", Tone::Accent),
+                None => Cell::badge("Starting", Tone::Accent),
+            },
+        }
+    }
+
+    fn memory_cell(&self, bee: &Bee) -> Cell {
+        match self.agent_status(&bee.windows_user) {
+            Some(status) if status.memory_limit_mb > 0 => {
+                let used = status.memory_used_mb;
+                let limit = u64::from(status.memory_limit_mb);
+                let fraction = used as f32 / limit as f32;
+                let tone = if fraction < 0.8 {
+                    Tone::Accent
+                } else if fraction < 0.95 {
+                    Tone::Warning
+                } else {
+                    Tone::Error
+                };
+                Cell::gauge(
+                    format!("{} / {}", gigabytes(used), gigabytes(limit)),
+                    fraction,
+                    tone,
+                )
+            }
+            Some(status) => Cell::new(format!("{} · no limit", gigabytes(status.memory_used_mb))),
+            None if bee.memory_limit_mb > 0 => Cell::toned(
+                format!("{} max", gigabytes(u64::from(bee.memory_limit_mb))),
+                Tone::Secondary,
+            ),
+            None => Cell::toned("No limit", Tone::Secondary),
         }
     }
 
@@ -897,6 +1040,14 @@ impl QueenbeeApp {
             self.agent_status(&bee.windows_user),
             self.statuses.get(&user),
         ) {
+            // The default message adds nothing to the badge: say more.
+            (Some(status), _) if status.macro_running && status.message == "Macro running." => {
+                if status.roblox_running {
+                    Cell::new("In Bee Swarm Simulator")
+                } else {
+                    Cell::toned("Macro running, Roblox not open yet", Tone::Secondary)
+                }
+            }
             (Some(status), _) if status.macro_running => Cell::new(&status.message),
             (Some(status), _) => Cell::toned(&status.message, Tone::Secondary),
             (None, Some(_)) => Cell::toned("The agent doesn't answer", Tone::Error),
@@ -913,23 +1064,23 @@ impl QueenbeeApp {
         let columns = [
             Column {
                 title: "Bee",
-                weight: 1.0,
-            },
-            Column {
-                title: "Roblox account",
-                weight: 1.3,
+                weight: 1.4,
             },
             Column {
                 title: "Macro",
                 weight: 1.2,
             },
             Column {
-                title: "Session",
-                weight: 1.1,
+                title: "Status",
+                weight: 1.0,
+            },
+            Column {
+                title: "Memory",
+                weight: 1.3,
             },
             Column {
                 title: "Activity",
-                weight: 2.4,
+                weight: 2.2,
             },
         ];
         let rows: Vec<Vec<Cell>> = self
@@ -937,11 +1088,17 @@ impl QueenbeeApp {
             .bees
             .iter()
             .map(|bee| {
+                let roblox = if bee.roblox.username.is_empty() {
+                    "No Roblox account set".to_owned()
+                } else {
+                    format!("Roblox: {}", bee.roblox.username)
+                };
                 vec![
-                    Cell::new(&bee.windows_user),
-                    Cell::new(&bee.roblox.username),
-                    Cell::new(bee.roblox.macro_kind.label()),
-                    self.session_cell(bee),
+                    Cell::new(&bee.windows_user).strong().with_detail(roblox),
+                    Cell::new(bee.roblox.macro_kind.label())
+                        .with_detail(format!("{} x {}", bee.width, bee.height)),
+                    self.status_cell(bee),
+                    self.memory_cell(bee),
                     self.activity_cell(bee),
                 ]
             })
@@ -1074,6 +1231,7 @@ impl QueenbeeApp {
     }
 
     fn new_bee_dialog(&mut self, ctx: &egui::Context, form: &mut NewBeeForm) -> bool {
+        let total_ram = self.total_ram_mb;
         let (mut create, mut cancel) = (false, false);
         let response = theme::dialog(
             ctx,
@@ -1127,6 +1285,9 @@ impl QueenbeeApp {
                             &mut form.width,
                             &mut form.height,
                         );
+                        ui.end_row();
+                        ui.label("Memory limit");
+                        memory_field(ui, &mut form.memory_limit_mb, total_ram);
                         ui.end_row();
                     });
                 ui.add_space(4.0);
@@ -1187,6 +1348,7 @@ impl QueenbeeApp {
             );
         }
         let has_password = self.has_password(&form.bee);
+        let total_ram = self.total_ram_mb;
         let session_open = self.sessions.contains_key(&key(&form.bee.windows_user));
 
         let (mut save, mut cancel) = (false, false);
@@ -1204,7 +1366,7 @@ impl QueenbeeApp {
                 ui.separator();
                 match form.tab {
                     SettingsTab::General => {
-                        general_tab(ui, &mut form.bee, has_password, actions);
+                        general_tab(ui, &mut form.bee, has_password, total_ram, actions);
                     }
                     SettingsTab::Macro => match form.bee.roblox.macro_kind {
                         MacroKind::Natro => {
@@ -1467,7 +1629,13 @@ impl QueenbeeApp {
 // ----- Pieces of dialogs -----
 
 /// "General" tab of the bee settings.
-fn general_tab(ui: &mut egui::Ui, bee: &mut Bee, has_password: bool, actions: &mut Vec<Action>) {
+fn general_tab(
+    ui: &mut egui::Ui,
+    bee: &mut Bee,
+    has_password: bool,
+    total_ram_mb: u64,
+    actions: &mut Vec<Action>,
+) {
     let c = theme::colors(ui);
     egui::Grid::new("bee_general")
         .num_columns(2)
@@ -1510,6 +1678,10 @@ fn general_tab(ui: &mut egui::Ui, bee: &mut Bee, has_password: bool, actions: &m
             resolution_combo(ui, "bee_resolution", &mut bee.width, &mut bee.height);
             ui.end_row();
 
+            ui.label("Memory limit");
+            memory_field(ui, &mut bee.memory_limit_mb, total_ram_mb);
+            ui.end_row();
+
             ui.label("When the session opens");
             ui.vertical(|ui| {
                 ui.checkbox(&mut bee.start_macro, "Start the macro");
@@ -1525,8 +1697,12 @@ fn general_tab(ui: &mut egui::Ui, bee: &mut Bee, has_password: bool, actions: &m
             ui.end_row();
         });
     ui.label(
-        RichText::new("A new resolution applies the next time the session opens.")
-            .color(c.text_secondary),
+        RichText::new(
+            "The memory limit is a hard cap for the macro and Roblox together, applied \
+             right away. If Roblox needs more, it closes and the macro reconnects. A new \
+             resolution applies the next time the session opens.",
+        )
+        .color(c.text_secondary),
     );
 }
 
@@ -1618,6 +1794,57 @@ fn natro_tab(ui: &mut egui::Ui, form: &mut BeeSettingsForm, actions: &mut Vec<Ac
     );
 }
 
+/// Memory limit editor: "[x] Limit to  ━━━●━━━  4 GB".
+fn memory_field(ui: &mut egui::Ui, limit_mb: &mut u32, total_ram_mb: u64) {
+    ui.horizontal(|ui| {
+        let mut limited = *limit_mb > 0;
+        if ui.checkbox(&mut limited, "Limit to").changed() {
+            *limit_mb = if limited {
+                config::DEFAULT_MEMORY_LIMIT_MB
+            } else {
+                0
+            };
+        }
+        if limited {
+            // Up to the PC's memory (at least 2 GB, at most 32 GB).
+            let max_gb = (total_ram_mb as f32 / 1024.0).floor().clamp(2.0, 32.0);
+            let min_gb = config::MIN_MEMORY_LIMIT_MB as f32 / 1024.0;
+            let mut gb = *limit_mb as f32 / 1024.0;
+            if theme::slider(ui, &mut gb, min_gb..=max_gb, 0.5, 170.0) {
+                *limit_mb = (gb * 1024.0).round() as u32;
+            }
+            ui.label(RichText::new(gigabytes(u64::from(*limit_mb))).strong());
+        } else {
+            let c = theme::colors(ui);
+            ui.label(RichText::new("no limit").color(c.text_secondary));
+        }
+    });
+}
+
+/// "1.5 GB", "4 GB".
+fn gigabytes(mb: u64) -> String {
+    let gb = mb as f64 / 1024.0;
+    if (gb - gb.round()).abs() < 0.05 {
+        format!("{} GB", gb.round())
+    } else {
+        format!("{gb:.1} GB")
+    }
+}
+
+/// Physical memory of this PC, in MB.
+fn total_ram_mb() -> u64 {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `dwLength` is set as the function requires.
+    match unsafe { GlobalMemoryStatusEx(&mut status) } {
+        Ok(()) => status.ullTotalPhys / (1024 * 1024),
+        Err(_) => 16 * 1024,
+    }
+}
+
 fn macro_combo(ui: &mut egui::Ui, id: &str, value: &mut MacroKind) {
     egui::ComboBox::from_id_salt(id)
         .selected_text(value.label())
@@ -1694,6 +1921,7 @@ impl eframe::App for QueenbeeApp {
             .frame(page(4, 0))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.summary(ui);
                     self.info_bars(ui, &mut actions);
                     self.bees(ui, &mut actions);
                 });

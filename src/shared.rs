@@ -79,6 +79,9 @@ pub struct Plan {
     pub macro_command: Option<PathBuf>,
     pub start_macro: bool,
     pub open_roblox: bool,
+    /// Memory limit for the macro + Roblox, in MB (0 = no limit).
+    #[serde(default)]
+    pub memory_limit_mb: u32,
 }
 
 impl Plan {
@@ -140,6 +143,7 @@ pub fn prepare_bee(bee: &Bee, general: &General) -> anyhow::Result<()> {
         macro_command: Some(macro_command(bee)),
         start_macro: bee.start_macro,
         open_roblox: bee.open_roblox,
+        memory_limit_mb: bee.memory_limit_mb,
     };
     std::fs::write(plan_path(user), toml::to_string_pretty(&plan)?)
         .context("cannot write the bee's plan")?;
@@ -283,10 +287,16 @@ pub fn take_command(user: &str) -> Option<AgentCommand> {
 
 /// What the agent reports every couple of seconds.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AgentStatus {
     /// Seconds since 1970 when this status was written.
     pub updated: u64,
     pub macro_running: bool,
+    pub roblox_running: bool,
+    /// Memory used by the macro + Roblox, in MB.
+    pub memory_used_mb: u64,
+    /// Their limit, in MB (0 = no limit).
+    pub memory_limit_mb: u32,
     /// Last thing worth telling (error, "Roblox installed"…).
     pub message: String,
 }
@@ -298,13 +308,8 @@ impl AgentStatus {
     }
 }
 
-pub fn write_status(user: &str, macro_running: bool, message: &str) {
-    let status = AgentStatus {
-        updated: now_seconds(),
-        macro_running,
-        message: message.to_owned(),
-    };
-    if let Ok(text) = toml::to_string(&status) {
+pub fn write_status(user: &str, status: &AgentStatus) {
+    if let Ok(text) = toml::to_string(status) {
         let _ = std::fs::write(status_path(user), text);
     }
 }

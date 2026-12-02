@@ -6,10 +6,9 @@
 //! two by itself when the Windows theme changes.
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontData, FontFamily, FontId, Frame, Layout,
-    Margin, Response, RichText, Shadow, Stroke, TextStyle, Theme, ThemePreference, Ui, Visuals,
-    epaint::text::FontInsert, epaint::text::FontPriority, epaint::text::InsertFontFamily, pos2,
-    vec2,
+    self, Align, Color32, CornerRadius, FontData, FontFamily, FontId, Frame, Layout, Margin,
+    Response, RichText, Shadow, Stroke, TextStyle, Theme, ThemePreference, Ui, Visuals,
+    epaint::text::FontInsert, epaint::text::FontPriority, epaint::text::InsertFontFamily, vec2,
 };
 
 /// Font family for titles (Segoe UI Bold).
@@ -37,6 +36,12 @@ pub struct Colors {
     pub text_secondary: Color32,
     pub error: Color32,
     pub link: Color32,
+    /// "Running", "OK".
+    pub success: Color32,
+    /// Needs attention.
+    pub warning: Color32,
+    /// Empty part of bars and gauges.
+    pub track: Color32,
 
     // Normal (gray) buttons.
     pub button: Color32,
@@ -78,6 +83,9 @@ pub const LIGHT: Colors = Colors {
     text_secondary: rgb(0x6B, 0x6B, 0x6B),
     error: rgb(0xC4, 0x2B, 0x1C),
     link: rgb(0x00, 0x66, 0xCC),
+    success: rgb(0x10, 0x7C, 0x10),
+    warning: rgb(0xB0, 0x6A, 0x00),
+    track: rgb(0xE6, 0xE6, 0xE6),
     button: rgb(0xE5, 0xE5, 0xE5),
     button_border: rgb(0xCC, 0xCC, 0xCC),
     button_hover: rgb(0xE5, 0xF1, 0xFB),
@@ -104,6 +112,9 @@ pub const DARK: Colors = Colors {
     text_secondary: rgb(0xA0, 0xA0, 0xA0),
     error: rgb(0xFF, 0x99, 0xA4),
     link: rgb(0x6C, 0xB8, 0xF6),
+    success: rgb(0x6C, 0xCB, 0x5F),
+    warning: rgb(0xF2, 0xB8, 0x4B),
+    track: rgb(0x3C, 0x3C, 0x3C),
     button: rgb(0x37, 0x37, 0x37),
     button_border: rgb(0x4A, 0x4A, 0x4A),
     button_hover: rgb(0x2D, 0x3E, 0x50),
@@ -399,13 +410,127 @@ pub fn dialog_title(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).font(FontId::new(17.0, FontFamily::Name(STRONG_FAMILY.into()))));
 }
 
-/// Text drawn left-aligned and vertically centered in `rect`, clipped to it.
-pub fn cell_text(ui: &Ui, rect: egui::Rect, text: &str, color: Color32) {
-    ui.painter().with_clip_rect(rect).text(
-        pos2(rect.left(), rect.center().y),
-        Align2::LEFT_CENTER,
-        text,
-        FontId::proportional(13.0),
-        color,
+/// Bold font family (Segoe UI Bold).
+pub fn strong_family() -> FontFamily {
+    FontFamily::Name(STRONG_FAMILY.into())
+}
+
+/// Rounded bar: `track` color, then each `(fraction, color)` segment drawn
+/// from the left on top of the previous ones (draw the longest first).
+pub fn paint_bar(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    segments: &[(f32, Color32)],
+    track: Color32,
+) {
+    let radius = rect.height() / 2.0;
+    painter.rect_filled(rect, radius, track);
+    for &(fraction, color) in segments {
+        let width = rect.width() * fraction.clamp(0.0, 1.0);
+        if width > 0.5 {
+            let filled =
+                egui::Rect::from_min_size(rect.min, vec2(width.max(rect.height()), rect.height()));
+            painter.rect_filled(filled, radius, color);
+        }
+    }
+}
+
+/// A summary tile: small title, big value, gray detail, optional bar.
+pub fn stat_tile(
+    ui: &mut Ui,
+    width: f32,
+    title: &str,
+    value: &str,
+    detail: &str,
+    bar: Option<&[(f32, Color32)]>,
+) -> Response {
+    let c = colors(ui);
+    Frame::new()
+        .fill(c.surface)
+        .stroke(Stroke::new(1.0, c.border))
+        .corner_radius(BOX_RADIUS)
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            // Frame margins (14 + 14) and border (1 + 1) are outside `width`.
+            let inner = (width - 30.0).max(40.0);
+            ui.set_width(inner);
+            ui.vertical(|ui| {
+                ui.set_width(inner);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(
+                    RichText::new(title.to_uppercase())
+                        .size(11.0)
+                        .color(c.text_secondary),
+                );
+                ui.label(RichText::new(value).font(FontId::new(19.0, strong_family())));
+                ui.add(
+                    egui::Label::new(RichText::new(detail).size(11.5).color(c.text_secondary))
+                        .truncate(),
+                );
+                // Same height with or without a bar, so the tiles line up.
+                ui.add_space(4.0);
+                let (rect, _) = ui.allocate_exact_size(vec2(inner, 5.0), egui::Sense::hover());
+                if let Some(segments) = bar {
+                    paint_bar(ui.painter(), rect, segments, c.track);
+                }
+            });
+        })
+        .response
+}
+
+/// Slider: a rounded track filled in blue up to the value, and a round
+/// knob. Click or drag anywhere on it. Returns `true` when the value changed.
+pub fn slider(
+    ui: &mut Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    width: f32,
+) -> bool {
+    let c = colors(ui);
+    let (min, max) = (*range.start(), *range.end());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 24.0), egui::Sense::click_and_drag());
+    // The knob's center can go from one end to the other, minus its radius.
+    let knob_radius = 8.0;
+    let left = rect.left() + knob_radius;
+    let right = rect.right() - knob_radius;
+
+    let mut changed = false;
+    if let Some(pointer) = response.interact_pointer_pos() {
+        let t = ((pointer.x - left) / (right - left)).clamp(0.0, 1.0);
+        let new = (min + t * (max - min)) / step;
+        let new = (new.round() * step).clamp(min, max);
+        if new != *value {
+            *value = new;
+            changed = true;
+        }
+    }
+
+    let t = if max > min {
+        ((*value - min) / (max - min)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let track = egui::Rect::from_min_max(
+        egui::pos2(left, rect.center().y - 3.0),
+        egui::pos2(right, rect.center().y + 3.0),
     );
+    let painter = ui.painter();
+    paint_bar(painter, track, &[(t, c.primary)], c.track);
+    let knob = egui::pos2(left + t * (right - left), rect.center().y);
+    let grow = if response.hovered() || response.dragged() {
+        1.0
+    } else {
+        0.0
+    };
+    painter.circle(
+        knob,
+        knob_radius + grow,
+        Color32::WHITE,
+        Stroke::new(2.0, c.primary),
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    changed
 }

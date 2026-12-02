@@ -76,6 +76,10 @@ pub struct Bee {
     /// Roblox account played in this session.
     #[serde(default)]
     pub roblox: RobloxAccount,
+    /// Most memory the macro and Roblox may use together, in MB (0 = no
+    /// limit). A hard cap: Windows refuses them anything above it.
+    #[serde(default = "default_memory_limit")]
+    pub memory_limit_mb: u32,
     /// The Windows account was created by Queenbee (so deleting the bee may
     /// delete the account). `false` for an existing account you added.
     #[serde(default)]
@@ -133,6 +137,15 @@ fn default_height() -> u32 {
     720
 }
 
+/// Enough for Bee Swarm Simulator and its macro with some margin.
+pub const DEFAULT_MEMORY_LIMIT_MB: u32 = 4096;
+/// Below this, Roblox can't even start.
+pub const MIN_MEMORY_LIMIT_MB: u32 = 1024;
+
+fn default_memory_limit() -> u32 {
+    DEFAULT_MEMORY_LIMIT_MB
+}
+
 fn default_true() -> bool {
     true
 }
@@ -148,6 +161,7 @@ impl Bee {
             start_macro: true,
             open_roblox: false,
             roblox: RobloxAccount::default(),
+            memory_limit_mb: default_memory_limit(),
             managed: false,
         }
     }
@@ -234,6 +248,12 @@ impl Config {
             if bee.host == Ipv4Addr::LOCALHOST {
                 bail!("Windows refuses RDP to 127.0.0.1, use 127.0.0.2 or higher");
             }
+            if bee.memory_limit_mb != 0 && bee.memory_limit_mb < MIN_MEMORY_LIMIT_MB {
+                bail!(
+                    "memory limit too small for `{}` (minimum {MIN_MEMORY_LIMIT_MB} MB)",
+                    bee.windows_user
+                );
+            }
             if bee.width < 640 || bee.height < 480 {
                 bail!(
                     "resolution too small for `{}` (minimum 640x480)",
@@ -294,6 +314,7 @@ mod tests {
         .unwrap();
         let bee = &config.bees[0];
         assert_eq!(bee.width, 1280);
+        assert_eq!(bee.memory_limit_mb, DEFAULT_MEMORY_LIMIT_MB);
         assert!(bee.start_macro);
         assert_eq!(bee.roblox.macro_kind, MacroKind::Revolution);
     }

@@ -4,34 +4,25 @@
 //! It runs invisibly in the bee's session and:
 //! 1. installs Roblox for this account if it is missing;
 //! 2. starts the macro (and Bee Swarm Simulator if asked);
-//! 3. restarts the macro if it crashes;
-//! 4. obeys Queenbee's orders (restart / stop the macro, sign out);
-//! 5. writes its status every 2 seconds so Queenbee can show it.
-//!
-//! The macro runs inside a Windows "job object": a group of processes. When
-//! we stop the macro we close the whole group at once, including the
-//! programs it started itself (AutoHotkey, Roblox…).
+//! 3. keeps the macro and Roblox under the bee's memory limit (`jobs.rs`);
+//! 4. restarts the macro if it crashes;
+//! 5. obeys Queenbee's orders (restart / stop the macro, sign out);
+//! 6. writes its status every 2 seconds so Queenbee can show it.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::System::Console::FreeConsole;
-use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JobObjectBasicAccountingInformation, QueryInformationJobObject, TerminateJobObject,
-};
 use windows::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSLogoffSession,
 };
-use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateMutexW, CreateProcessW, PROCESS_INFORMATION,
-    ResumeThread, STARTUPINFOW,
-};
-use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::core::w;
 
-use crate::shared::{self, AgentCommand, Plan};
+use crate::jobs::{self, BeeJob, MacroJob};
+use crate::shared::{self, AgentCommand, AgentStatus, Plan};
 
 /// Bee Swarm Simulator, opened through the Roblox protocol.
 const BEE_SWARM_LINK: &str = "roblox://experiences/start?placeId=1537690962";
@@ -54,28 +45,32 @@ pub fn run() -> anyhow::Result<()> {
     let user = std::env::var("USERNAME").context("USERNAME is not set")?;
     let mut agent = Agent {
         user,
-        job: None,
+        bee_job: BeeJob::new()?,
+        macro_job: None,
         wanted: false,
         last_start: None,
         message: "Agent started.".into(),
     };
+    agent.apply_plan_limit();
     agent.on_session_start();
 
     loop {
+        agent.apply_plan_limit();
         if let Some(command) = shared::take_command(&agent.user) {
             agent.obey(command);
         }
         agent.watch_crash();
-        let running = agent.macro_running();
-        shared::write_status(&agent.user, running, &agent.message);
+        agent.report();
         std::thread::sleep(Duration::from_secs(2));
     }
 }
 
 struct Agent {
     user: String,
+    /// Every program of this bee, under its memory limit.
+    bee_job: BeeJob,
     /// The running macro, if any.
-    job: Option<MacroJob>,
+    macro_job: Option<MacroJob>,
     /// Should the macro be running? (false after a "stop" order)
     wanted: bool,
     /// When the macro was last started, to avoid restarting it in a loop.
@@ -94,6 +89,19 @@ impl Agent {
         }
     }
 
+    /// Applies the memory limit from the plan, if it changed (Queenbee
+    /// rewrites the plan when you change the bee's settings: live change).
+    fn apply_plan_limit(&mut self) {
+        let Ok(plan) = Plan::read(&self.user) else {
+            return;
+        };
+        if plan.memory_limit_mb != self.bee_job.limit_mb()
+            && let Err(e) = self.bee_job.set_limit(plan.memory_limit_mb)
+        {
+            self.message = format!("{e:#}");
+        }
+    }
+
     fn on_session_start(&mut self) {
         let Some(plan) = self.plan() else { return };
         if (plan.start_macro || plan.open_roblox)
@@ -101,8 +109,10 @@ impl Agent {
         {
             self.message = format!("Roblox install failed: {e:#}");
         }
-        if plan.open_roblox {
-            crate::shell::open_url(BEE_SWARM_LINK);
+        if plan.open_roblox
+            && let Err(e) = self.bee_job.open_url(BEE_SWARM_LINK)
+        {
+            self.message = format!("Cannot open Bee Swarm Simulator: {e:#}");
         }
         if plan.start_macro {
             self.start_macro();
@@ -126,7 +136,8 @@ impl Agent {
             }
             AgentCommand::SignOut => {
                 self.stop_macro();
-                shared::write_status(&self.user, false, "Signing out…");
+                self.message = "Signing out…".into();
+                self.report();
                 // Sign out of this session only (not a PC shutdown).
                 // SAFETY: plain call on our own session.
                 let _ = unsafe {
@@ -144,9 +155,9 @@ impl Agent {
         };
         self.wanted = true;
         self.last_start = Some(Instant::now());
-        match MacroJob::start(&command) {
+        match self.bee_job.start_macro(&command) {
             Ok(job) => {
-                self.job = Some(job);
+                self.macro_job = Some(job);
                 self.message = "Macro running.".into();
             }
             Err(e) => self.message = format!("Cannot start the macro: {e:#}"),
@@ -155,13 +166,13 @@ impl Agent {
 
     fn stop_macro(&mut self) {
         self.wanted = false;
-        if let Some(job) = self.job.take() {
+        if let Some(job) = self.macro_job.take() {
             job.stop();
         }
     }
 
     fn macro_running(&self) -> bool {
-        self.job.as_ref().is_some_and(MacroJob::is_running)
+        self.macro_job.as_ref().is_some_and(MacroJob::is_running)
     }
 
     /// Restarts the macro if it closed on its own (crash), at most once
@@ -175,95 +186,26 @@ impl Agent {
             self.start_macro();
         }
     }
-}
 
-/// A macro and every program it starts, grouped in a job object.
-struct MacroJob {
-    job: HANDLE,
-}
-
-impl MacroJob {
-    /// Starts `command` (a .bat or .exe) inside a new job.
-    fn start(command: &Path) -> anyhow::Result<Self> {
-        let is_script = command
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"));
-        // .bat files are run by cmd.exe, without showing its black window.
-        let (command_line, flags) = if is_script {
-            (
-                format!("cmd.exe /c \"{}\"", command.display()),
-                CREATE_SUSPENDED | CREATE_NO_WINDOW,
-            )
-        } else {
-            (format!("\"{}\"", command.display()), CREATE_SUSPENDED)
-        };
-        let directory = HSTRING::from(command.parent().unwrap_or(Path::new(".")).as_os_str());
-        // CreateProcessW may modify the command line buffer: give it a copy.
-        let mut command_line: Vec<u16> = command_line.encode_utf16().chain([0]).collect();
-
-        // SAFETY: every pointer refers to a local that outlives the calls;
-        // handles are closed exactly once.
-        unsafe {
-            let job = CreateJobObjectW(None, PCWSTR::null())?;
-            let startup = STARTUPINFOW {
-                cb: size_of::<STARTUPINFOW>() as u32,
-                ..Default::default()
-            };
-            let mut process = PROCESS_INFORMATION::default();
-            // Started "suspended": it can't start child processes before
-            // being placed in the job, so none escape.
-            let created = CreateProcessW(
-                PCWSTR::null(),
-                Some(PWSTR(command_line.as_mut_ptr())),
-                None,
-                None,
-                false,
-                flags,
-                None,
-                &directory,
-                &startup,
-                &mut process,
-            );
-            if let Err(e) = created {
-                let _ = CloseHandle(job);
-                return Err(e).with_context(|| format!("cannot run {}", command.display()));
-            }
-            let assigned = AssignProcessToJobObject(job, process.hProcess);
-            ResumeThread(process.hThread);
-            let _ = CloseHandle(process.hThread);
-            let _ = CloseHandle(process.hProcess);
-            assigned?;
-            Ok(Self { job })
+    /// Catches Roblox if it was opened outside the macro, and writes the
+    /// status Queenbee shows.
+    fn report(&mut self) {
+        let outside = self.bee_job.adopt(jobs::ROBLOX_PLAYER);
+        if outside > 0 {
+            self.message =
+                "Roblox runs outside the memory limit (restart it from the macro).".into();
         }
-    }
-
-    /// At least one process of the group is still alive.
-    fn is_running(&self) -> bool {
-        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        // SAFETY: `info` is the right structure for this information class.
-        let ok = unsafe {
-            QueryInformationJobObject(
-                Some(self.job),
-                JobObjectBasicAccountingInformation,
-                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                None,
-            )
-        };
-        ok.is_ok() && info.ActiveProcesses > 0
-    }
-
-    /// Closes every process of the group.
-    fn stop(self) {
-        // SAFETY: `self.job` is a valid job handle (closed in `Drop`).
-        let _ = unsafe { TerminateJobObject(self.job, 1) };
-    }
-}
-
-impl Drop for MacroJob {
-    fn drop(&mut self) {
-        // SAFETY: the handle was created by CreateJobObjectW and is closed once.
-        let _ = unsafe { CloseHandle(self.job) };
+        shared::write_status(
+            &self.user,
+            &AgentStatus {
+                updated: shared::now_seconds(),
+                macro_running: self.macro_running(),
+                roblox_running: self.bee_job.runs(jobs::ROBLOX_PLAYER),
+                memory_used_mb: self.bee_job.memory_used_mb(),
+                memory_limit_mb: self.bee_job.limit_mb(),
+                message: self.message.clone(),
+            },
+        );
     }
 }
 
@@ -274,7 +216,14 @@ fn ensure_roblox_installed() -> anyhow::Result<()> {
         return Ok(());
     }
     let user = std::env::var("USERNAME").unwrap_or_default();
-    shared::write_status(&user, false, "Installing Roblox for this account…");
+    shared::write_status(
+        &user,
+        &AgentStatus {
+            updated: shared::now_seconds(),
+            message: "Installing Roblox for this account…".into(),
+            ..Default::default()
+        },
+    );
 
     let installer = std::env::temp_dir().join("RobloxPlayerInstaller.exe");
     let mut response = crate::rdpwrapkit::http_agent()
@@ -310,7 +259,7 @@ fn roblox_installed() -> bool {
         .map(|entries| {
             entries
                 .flatten()
-                .any(|entry| entry.path().join("RobloxPlayerBeta.exe").exists())
+                .any(|entry| entry.path().join(jobs::ROBLOX_PLAYER).exists())
         })
         .unwrap_or(false)
 }
