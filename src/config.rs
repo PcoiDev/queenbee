@@ -142,15 +142,14 @@ impl Config {
         if !path.exists() {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)
-                    .with_context(|| format!("impossible de créer {}", dir.display()))?;
+                    .with_context(|| format!("cannot create {}", dir.display()))?;
             }
             std::fs::write(path, DEFAULT_CONFIG)
-                .with_context(|| format!("impossible d'écrire {}", path.display()))?;
+                .with_context(|| format!("cannot write {}", path.display()))?;
         }
         let text = std::fs::read_to_string(path)
-            .with_context(|| format!("impossible de lire {}", path.display()))?;
-        Self::from_toml(&text)
-            .with_context(|| format!("configuration invalide : {}", path.display()))
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        Self::from_toml(&text).with_context(|| format!("invalid configuration: {}", path.display()))
     }
 
     /// Checks the rules that TOML alone cannot express.
@@ -160,28 +159,25 @@ impl Config {
 
         for bee in &self.bees {
             if bee.windows_user.trim().is_empty() {
-                bail!("une abeille a un `windows_user` vide");
+                bail!("a bee has an empty `windows_user`");
             }
             // Windows account names are case-insensitive: "Bot1" == "bot1".
             if !users.insert(bee.windows_user.to_lowercase()) {
-                bail!(
-                    "le compte Windows `{}` est utilisé deux fois",
-                    bee.windows_user
-                );
+                bail!("the Windows account `{}` is used twice", bee.windows_user);
             }
             if !hosts.insert(bee.host) {
-                bail!("l'adresse `{}` est utilisée par deux abeilles", bee.host);
+                bail!("the address `{}` is used by two bees", bee.host);
             }
             if !bee.host.is_loopback() {
-                bail!("`{}` n'est pas une adresse locale (127.x.x.x)", bee.host);
+                bail!("`{}` is not a local address (127.x.x.x)", bee.host);
             }
             // Windows refuses RDP connections to 127.0.0.1 itself.
             if bee.host == Ipv4Addr::LOCALHOST {
-                bail!("127.0.0.1 est refusé par Windows pour le RDP, utilise 127.0.0.2 ou plus");
+                bail!("Windows refuses RDP to 127.0.0.1, use 127.0.0.2 or higher");
             }
             if bee.width < 640 || bee.height < 480 {
                 bail!(
-                    "résolution trop petite pour `{}` (minimum 640x480)",
+                    "resolution too small for `{}` (minimum 640x480)",
                     bee.windows_user
                 );
             }
@@ -192,8 +188,7 @@ impl Config {
 
 /// Folder where Queenbee keeps its files: `%APPDATA%\Queenbee`.
 pub fn app_dir() -> anyhow::Result<PathBuf> {
-    let appdata =
-        std::env::var_os("APPDATA").context("variable d'environnement APPDATA absente")?;
+    let appdata = std::env::var_os("APPDATA").context("APPDATA environment variable is missing")?;
     Ok(PathBuf::from(appdata).join(APP_DIR_NAME))
 }
 

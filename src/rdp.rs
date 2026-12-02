@@ -59,8 +59,7 @@ pub fn rdp_file_contents(bee: &Bee, port: u16) -> String {
 
 /// Writes the bee's `.rdp` file into `dir` and returns its path.
 pub fn write_rdp_file(bee: &Bee, port: u16, dir: &Path) -> anyhow::Result<PathBuf> {
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("impossible de créer {}", dir.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let path = dir.join(format!("{}.rdp", bee.windows_user));
 
     // mstsc itself writes .rdp files in UTF-16 LE with a BOM; doing the same
@@ -72,8 +71,7 @@ pub fn write_rdp_file(bee: &Bee, port: u16, dir: &Path) -> anyhow::Result<PathBu
             .flat_map(u16::to_le_bytes),
     );
 
-    std::fs::write(&path, bytes)
-        .with_context(|| format!("impossible d'écrire {}", path.display()))?;
+    std::fs::write(&path, bytes).with_context(|| format!("cannot write {}", path.display()))?;
     Ok(path)
 }
 
@@ -97,7 +95,7 @@ pub fn launch(bee: &Bee, port: u16, general: &General, rdp_dir: &Path) -> anyhow
     Command::new(&exe)
         .arg(&rdp_file)
         .spawn()
-        .with_context(|| format!("impossible de lancer {}", exe.display()))
+        .with_context(|| format!("cannot start {}", exe.display()))
 }
 
 #[cfg(test)]

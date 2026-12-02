@@ -1,135 +1,223 @@
-//! Classic Windows look: the native Win32 controls you get in tkinter,
-//! Notepad or the Control Panel (gray #F0F0F0 background, flat gray buttons
-//! that turn light blue on hover, white lists and text boxes, Segoe UI 9 pt).
+//! Queenbee look: the simple gray Windows buttons (like tkinter), with
+//! rounded corners, in light or dark depending on the Windows setting.
 //!
-//! Like those native controls, this look is light only.
+//! Colors live in two `Colors` tables (LIGHT and DARK); `colors(ui)` returns
+//! the one matching the theme currently shown. eframe switches between the
+//! two by itself when the Windows theme changes.
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontData, FontFamily, FontId, Frame, Layout,
-    Margin, Response, Shadow, Stroke, StrokeKind, TextStyle, Theme, ThemePreference, Ui, Visuals,
+    Margin, Response, RichText, Shadow, Stroke, TextStyle, Theme, ThemePreference, Ui, Visuals,
     epaint::text::FontInsert, epaint::text::FontPriority, epaint::text::InsertFontFamily, pos2,
     vec2,
 };
 
-/// Colors of the Windows common controls (Windows 10 visual style).
-pub mod color {
-    use eframe::egui::Color32;
+/// Font family for titles (Segoe UI Bold).
+pub const STRONG_FAMILY: &str = "segoe-strong";
 
-    /// Window / dialog background (COLOR_BTNFACE).
-    pub const FACE: Color32 = Color32::from_rgb(0xF0, 0xF0, 0xF0);
-    /// Lists and text boxes.
-    pub const WINDOW: Color32 = Color32::WHITE;
-    pub const TEXT: Color32 = Color32::BLACK;
-    /// Disabled or secondary text (COLOR_GRAYTEXT).
-    pub const GRAY_TEXT: Color32 = Color32::from_rgb(0x6D, 0x6D, 0x6D);
-    pub const ERROR_TEXT: Color32 = Color32::from_rgb(0xC4, 0x00, 0x00);
-    pub const LINK: Color32 = Color32::from_rgb(0x00, 0x66, 0xCC);
-    /// Big blue sentence at the top of Windows dialogs ("main instruction").
-    pub const MAIN_INSTRUCTION: Color32 = Color32::from_rgb(0x00, 0x33, 0x99);
+/// Corner radius of buttons and text boxes.
+const CONTROL_RADIUS: u8 = 5;
+/// Corner radius of boxes (list, notification bar).
+pub const BOX_RADIUS: u8 = 8;
+/// Corner radius of dialogs.
+const DIALOG_RADIUS: u8 = 10;
 
-    // Push buttons.
-    pub const BUTTON: Color32 = Color32::from_rgb(0xE1, 0xE1, 0xE1);
-    pub const BUTTON_BORDER: Color32 = Color32::from_rgb(0xAD, 0xAD, 0xAD);
-    pub const HOT: Color32 = Color32::from_rgb(0xE5, 0xF1, 0xFB);
-    pub const HOT_BORDER: Color32 = Color32::from_rgb(0x00, 0x78, 0xD7);
-    pub const PRESSED: Color32 = Color32::from_rgb(0xCC, 0xE4, 0xF7);
-    pub const PRESSED_BORDER: Color32 = Color32::from_rgb(0x00, 0x54, 0x99);
+/// Minimum size of a button.
+const BUTTON_SIZE: egui::Vec2 = egui::vec2(80.0, 28.0);
 
-    // Text boxes, lists, group boxes.
-    pub const EDIT_BORDER: Color32 = Color32::from_rgb(0x7A, 0x7A, 0x7A);
-    pub const LIST_BORDER: Color32 = Color32::from_rgb(0x82, 0x87, 0x90);
-    pub const HEADER_TEXT: Color32 = Color32::from_rgb(0x4C, 0x60, 0x7A);
-    pub const HEADER_DIVIDER: Color32 = Color32::from_rgb(0xE5, 0xE5, 0xE5);
-    pub const ROW_HOT: Color32 = Color32::from_rgb(0xE5, 0xF3, 0xFF);
-    pub const ROW_SELECTED: Color32 = Color32::from_rgb(0xCC, 0xE8, 0xFF);
-    pub const ROW_SELECTED_BORDER: Color32 = Color32::from_rgb(0x99, 0xD1, 0xFF);
-    pub const GROUP_BORDER: Color32 = Color32::from_rgb(0xDC, 0xDC, 0xDC);
-    pub const STATUS_DIVIDER: Color32 = Color32::from_rgb(0xD7, 0xD7, 0xD7);
+/// Every color used by the interface, for one theme.
+pub struct Colors {
+    /// Window background.
+    pub background: Color32,
+    /// Lists, text boxes, dialogs.
+    pub surface: Color32,
+    pub border: Color32,
+    pub divider: Color32,
+    pub text: Color32,
+    pub text_secondary: Color32,
+    pub error: Color32,
+    pub link: Color32,
 
-    /// Yellow notification bar (same color as classic tooltips).
-    pub const INFO_BG: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xE1);
-    pub const INFO_BORDER: Color32 = Color32::from_rgb(0xC8, 0xC8, 0xA0);
+    // Normal (gray) buttons.
+    pub button: Color32,
+    pub button_border: Color32,
+    pub button_hover: Color32,
+    pub button_pressed: Color32,
+    /// Border on hover, and focus color of text boxes.
+    pub focus: Color32,
+
+    // Main (blue) button.
+    pub primary: Color32,
+    pub primary_hover: Color32,
+    pub primary_pressed: Color32,
+    pub on_primary: Color32,
+
+    // List rows.
+    pub row_hover: Color32,
+    pub row_selected: Color32,
+
+    // Yellow notification bar.
+    pub info_bg: Color32,
+    pub info_border: Color32,
+    pub info_icon: Color32,
+
+    /// Bottom band of dialogs, behind the buttons.
+    pub dialog_footer: Color32,
 }
 
-use color::*;
+const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
 
-/// Standard size of a Windows push button (75 x 23 pixels).
-const BUTTON_SIZE: egui::Vec2 = egui::vec2(75.0, 23.0);
+pub const LIGHT: Colors = Colors {
+    background: rgb(0xF3, 0xF3, 0xF3),
+    surface: rgb(0xFF, 0xFF, 0xFF),
+    border: rgb(0xDD, 0xDD, 0xDD),
+    divider: rgb(0xEB, 0xEB, 0xEB),
+    text: rgb(0x1A, 0x1A, 0x1A),
+    text_secondary: rgb(0x6B, 0x6B, 0x6B),
+    error: rgb(0xC4, 0x2B, 0x1C),
+    link: rgb(0x00, 0x66, 0xCC),
+    button: rgb(0xE5, 0xE5, 0xE5),
+    button_border: rgb(0xCC, 0xCC, 0xCC),
+    button_hover: rgb(0xE5, 0xF1, 0xFB),
+    button_pressed: rgb(0xCC, 0xE4, 0xF7),
+    focus: rgb(0x00, 0x78, 0xD7),
+    primary: rgb(0x00, 0x78, 0xD4),
+    primary_hover: rgb(0x1A, 0x86, 0xD9),
+    primary_pressed: rgb(0x00, 0x6C, 0xBE),
+    on_primary: Color32::WHITE,
+    row_hover: rgb(0xF0, 0xF6, 0xFC),
+    row_selected: rgb(0xCC, 0xE4, 0xF7),
+    info_bg: rgb(0xFF, 0xF4, 0xCE),
+    info_border: rgb(0xF0, 0xE0, 0xA8),
+    info_icon: rgb(0x9D, 0x5D, 0x00),
+    dialog_footer: rgb(0xF3, 0xF3, 0xF3),
+};
 
-/// Applies the classic look. Call it once at startup.
+pub const DARK: Colors = Colors {
+    background: rgb(0x20, 0x20, 0x20),
+    surface: rgb(0x2B, 0x2B, 0x2B),
+    border: rgb(0x3D, 0x3D, 0x3D),
+    divider: rgb(0x36, 0x36, 0x36),
+    text: rgb(0xF0, 0xF0, 0xF0),
+    text_secondary: rgb(0xA0, 0xA0, 0xA0),
+    error: rgb(0xFF, 0x99, 0xA4),
+    link: rgb(0x6C, 0xB8, 0xF6),
+    button: rgb(0x37, 0x37, 0x37),
+    button_border: rgb(0x4A, 0x4A, 0x4A),
+    button_hover: rgb(0x2D, 0x3E, 0x50),
+    button_pressed: rgb(0x23, 0x38, 0x4C),
+    focus: rgb(0x4C, 0xA0, 0xE0),
+    primary: rgb(0x2B, 0x88, 0xD8),
+    primary_hover: rgb(0x3B, 0x95, 0xE0),
+    primary_pressed: rgb(0x22, 0x77, 0xC0),
+    on_primary: Color32::WHITE,
+    row_hover: rgb(0x33, 0x38, 0x3E),
+    row_selected: rgb(0x2F, 0x4A, 0x63),
+    info_bg: rgb(0x43, 0x35, 0x19),
+    info_border: rgb(0x5C, 0x4A, 0x1F),
+    info_icon: rgb(0xFC, 0xE1, 0x00),
+    dialog_footer: rgb(0x25, 0x25, 0x25),
+};
+
+/// Colors of the theme currently shown by `ui`.
+pub fn colors(ui: &Ui) -> &'static Colors {
+    if ui.visuals().dark_mode {
+        &DARK
+    } else {
+        &LIGHT
+    }
+}
+
+/// Same, when we only have the context.
+pub fn colors_of(ctx: &egui::Context) -> &'static Colors {
+    if ctx.theme() == Theme::Dark {
+        &DARK
+    } else {
+        &LIGHT
+    }
+}
+
+/// Applies the look. Call it once at startup.
 pub fn install(ctx: &egui::Context) {
     install_fonts(ctx);
 
-    // Native controls have no dark mode: always light, title bar included.
-    ctx.set_theme(ThemePreference::Light);
-    ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Light));
-    ctx.set_visuals_of(Theme::Light, visuals());
+    // Follow the Windows light/dark setting (and its changes while running).
+    ctx.set_theme(ThemePreference::System);
+    ctx.set_visuals_of(Theme::Light, visuals(&LIGHT, false));
+    ctx.set_visuals_of(Theme::Dark, visuals(&DARK, true));
 
     ctx.all_styles_mut(|style| {
-        // Segoe UI 9 pt = 12 px, the default Windows UI font.
         style.text_styles = [
-            (TextStyle::Small, FontId::proportional(11.0)),
-            (TextStyle::Body, FontId::proportional(12.0)),
-            (TextStyle::Button, FontId::proportional(12.0)),
+            (TextStyle::Small, FontId::proportional(11.5)),
+            (TextStyle::Body, FontId::proportional(13.0)),
+            (TextStyle::Button, FontId::proportional(13.0)),
             (TextStyle::Monospace, FontId::monospace(12.0)),
-            (TextStyle::Heading, FontId::proportional(16.0)),
+            (
+                TextStyle::Heading,
+                FontId::new(20.0, FontFamily::Name(STRONG_FAMILY.into())),
+            ),
         ]
         .into();
-        style.spacing.item_spacing = vec2(6.0, 6.0);
-        style.spacing.button_padding = vec2(8.0, 3.0);
+        style.spacing.item_spacing = vec2(8.0, 8.0);
+        style.spacing.button_padding = vec2(12.0, 4.0);
         style.spacing.interact_size = vec2(40.0, BUTTON_SIZE.y);
-        style.spacing.window_margin = Margin::same(10);
-        style.spacing.menu_margin = Margin::same(2);
-        style.spacing.scroll = egui::style::ScrollStyle::solid();
+        style.spacing.window_margin = Margin::same(12);
+        style.spacing.menu_margin = Margin::same(4);
     });
 }
 
-fn visuals() -> Visuals {
-    let mut v = Visuals::light();
-    v.panel_fill = FACE;
-    // Menus and tooltips.
-    v.window_fill = Color32::from_rgb(0xF2, 0xF2, 0xF2);
-    v.window_stroke = Stroke::new(1.0, Color32::from_rgb(0xCC, 0xCC, 0xCC));
-    v.window_corner_radius = CornerRadius::ZERO;
-    v.menu_corner_radius = CornerRadius::ZERO;
-    let small_shadow = Shadow {
-        offset: [2, 2],
-        blur: 4,
-        spread: 0,
-        color: Color32::from_black_alpha(50),
+fn visuals(c: &Colors, dark: bool) -> Visuals {
+    let mut v = if dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
     };
-    v.window_shadow = small_shadow;
-    v.popup_shadow = small_shadow;
-    v.faint_bg_color = Color32::from_rgb(0xF7, 0xF7, 0xF7);
-    v.extreme_bg_color = WINDOW;
-    v.text_edit_bg_color = Some(WINDOW);
-    v.hyperlink_color = LINK;
-    v.selection.bg_fill = ROW_SELECTED;
-    v.selection.stroke = Stroke::new(1.0, HOT_BORDER); // focused text box border
-    v.warn_fg_color = Color32::from_rgb(0x9D, 0x5D, 0x00);
-    v.error_fg_color = ERROR_TEXT;
+    v.panel_fill = c.background;
+    // Tooltips and popups.
+    v.window_fill = c.surface;
+    v.window_stroke = Stroke::new(1.0, c.border);
+    v.window_corner_radius = CornerRadius::same(DIALOG_RADIUS);
+    v.menu_corner_radius = CornerRadius::same(BOX_RADIUS);
+    let soft_shadow = Shadow {
+        offset: [0, 2],
+        blur: 8,
+        spread: 0,
+        color: Color32::from_black_alpha(if dark { 90 } else { 30 }),
+    };
+    v.window_shadow = soft_shadow;
+    v.popup_shadow = soft_shadow;
+    v.faint_bg_color = c.row_hover;
+    v.extreme_bg_color = c.surface;
+    v.text_edit_bg_color = Some(c.surface);
+    v.hyperlink_color = c.link;
+    v.selection.bg_fill = c.row_selected;
+    v.selection.stroke = Stroke::new(1.0, c.focus); // focused text box border
+    v.warn_fg_color = c.info_icon;
+    v.error_fg_color = c.error;
 
     let w = &mut v.widgets;
-    // Static things (labels, separators, group boxes).
-    w.noninteractive.bg_fill = FACE;
-    w.noninteractive.weak_bg_fill = FACE;
-    w.noninteractive.bg_stroke = Stroke::new(1.0, GROUP_BORDER);
-    w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    // Static things (labels, separators).
+    w.noninteractive.bg_fill = c.background;
+    w.noninteractive.weak_bg_fill = c.background;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, c.divider);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, c.text);
     // Controls at rest: buttons use `weak_bg_fill`, check boxes `bg_fill`.
-    w.inactive.weak_bg_fill = BUTTON;
-    w.inactive.bg_fill = WINDOW;
-    w.inactive.bg_stroke = Stroke::new(1.0, BUTTON_BORDER);
-    w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    w.inactive.weak_bg_fill = c.button;
+    w.inactive.bg_fill = c.surface;
+    w.inactive.bg_stroke = Stroke::new(1.0, c.button_border);
+    w.inactive.fg_stroke = Stroke::new(1.0, c.text);
     // Mouse over: light blue with a blue border.
-    w.hovered.weak_bg_fill = HOT;
-    w.hovered.bg_fill = HOT;
-    w.hovered.bg_stroke = Stroke::new(1.0, HOT_BORDER);
-    w.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+    w.hovered.weak_bg_fill = c.button_hover;
+    w.hovered.bg_fill = c.button_hover;
+    w.hovered.bg_stroke = Stroke::new(1.0, c.focus);
+    w.hovered.fg_stroke = Stroke::new(1.0, c.text);
     // Pressed.
-    w.active.weak_bg_fill = PRESSED;
-    w.active.bg_fill = PRESSED;
-    w.active.bg_stroke = Stroke::new(1.0, PRESSED_BORDER);
-    w.active.fg_stroke = Stroke::new(1.0, TEXT);
+    w.active.weak_bg_fill = c.button_pressed;
+    w.active.bg_fill = c.button_pressed;
+    w.active.bg_stroke = Stroke::new(1.0, c.focus);
+    w.active.fg_stroke = Stroke::new(1.0, c.text);
     w.open = w.hovered;
 
     for widget in [
@@ -139,23 +227,39 @@ fn visuals() -> Visuals {
         &mut w.active,
         &mut w.open,
     ] {
-        widget.corner_radius = CornerRadius::ZERO;
+        widget.corner_radius = CornerRadius::same(CONTROL_RADIUS);
         widget.expansion = 0.0;
     }
     v
 }
 
-/// Loads Segoe UI from `C:\Windows\Fonts`. If it is missing, egui keeps
-/// its built-in font.
+/// Loads Segoe UI (regular and bold) from `C:\Windows\Fonts`. If a file is
+/// missing, egui keeps its built-in font.
 fn install_fonts(ctx: &egui::Context) {
     let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    let path = std::path::PathBuf::from(system_root).join(r"Fonts\segoeui.ttf");
-    if let Ok(bytes) = std::fs::read(path) {
+    let fonts = std::path::PathBuf::from(system_root).join("Fonts");
+    let load = |file: &str| {
+        std::fs::read(fonts.join(file))
+            .ok()
+            .map(FontData::from_owned)
+    };
+
+    if let Some(data) = load("segoeui.ttf") {
         ctx.add_font(FontInsert::new(
             "segoe-ui",
-            FontData::from_owned(bytes),
+            data,
             vec![InsertFontFamily {
                 family: FontFamily::Proportional,
+                priority: FontPriority::Highest,
+            }],
+        ));
+    }
+    if let Some(data) = load("segoeuib.ttf").or_else(|| load("segoeui.ttf")) {
+        ctx.add_font(FontInsert::new(
+            "segoe-ui-bold",
+            data,
+            vec![InsertFontFamily {
+                family: FontFamily::Name(STRONG_FAMILY.into()),
                 priority: FontPriority::Highest,
             }],
         ));
@@ -163,67 +267,71 @@ fn install_fonts(ctx: &egui::Context) {
 }
 
 // ---------------------------------------------------------------------------
-// Classic controls
+// Controls
 // ---------------------------------------------------------------------------
 
-/// Push button with the standard minimum size (75 x 23).
+/// Normal gray button.
 pub fn button(ui: &mut Ui, text: &str) -> Response {
     ui.add(egui::Button::new(text).min_size(BUTTON_SIZE))
 }
 
-/// The "default" button of a dialog (the one Enter triggers): it has a blue
-/// border even when the mouse is not over it.
-pub fn default_button(ui: &mut Ui, text: &str) -> Response {
-    let response = button(ui, text);
-    if ui.is_enabled() && !response.hovered() {
-        ui.painter().rect_stroke(
-            response.rect,
-            0.0,
-            Stroke::new(1.0, HOT_BORDER),
-            StrokeKind::Inside,
+/// Main blue button (one per screen or dialog: the action you most likely want).
+pub fn primary_button(ui: &mut Ui, text: &str) -> Response {
+    let c = colors(ui);
+    // Same button, with the blue colors swapped in for this widget only,
+    // so hover and pressed states still work.
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        for (state, fill) in [
+            (&mut w.inactive, c.primary),
+            (&mut w.hovered, c.primary_hover),
+            (&mut w.active, c.primary_pressed),
+        ] {
+            state.weak_bg_fill = fill;
+            state.bg_stroke = Stroke::NONE;
+            state.fg_stroke = Stroke::new(1.0, c.on_primary);
+        }
+        button(ui, text)
+    })
+    .inner
+}
+
+/// Text box with a thin border that turns blue when focused.
+pub fn text_box(ui: &mut Ui, edit: egui::TextEdit<'_>) -> Response {
+    let c = colors(ui);
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.bg_stroke = Stroke::new(1.0, c.border);
+        w.hovered.bg_stroke = Stroke::new(1.0, c.button_border);
+        w.hovered.weak_bg_fill = c.surface;
+        ui.add(edit.margin(Margin::symmetric(8, 5)))
+    })
+    .inner
+}
+
+/// Section title, e.g. "Bees  2".
+pub fn section_title(ui: &mut Ui, title: &str, detail: &str) {
+    let c = colors(ui);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(title).font(FontId::new(14.0, FontFamily::Name(STRONG_FAMILY.into()))),
         );
-    }
-    response
+        ui.label(RichText::new(detail).color(c.text_secondary));
+    });
 }
 
-/// Group box: a thin frame with its title written on the top border.
-pub fn group_box<R>(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.add_space(6.0); // room for the title above the border
-    let inner = Frame::new()
-        .stroke(Stroke::new(1.0, GROUP_BORDER))
-        .inner_margin(Margin {
-            left: 10,
-            right: 10,
-            top: 14,
-            bottom: 10,
-        })
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            content(ui)
-        });
-
-    // Title painted over the border, with the background color behind it.
-    let rect = inner.response.rect;
-    let painter = ui.painter();
-    let galley = painter.layout_no_wrap(title.to_owned(), FontId::proportional(12.0), TEXT);
-    let pos = pos2(rect.left() + 8.0, rect.top() - galley.size().y / 2.0);
-    let background =
-        egui::Rect::from_min_size(pos - vec2(3.0, 0.0), galley.size() + vec2(6.0, 0.0));
-    painter.rect_filled(background, 0.0, FACE);
-    painter.galley(pos, galley, TEXT);
-    inner.inner
-}
-
-/// Yellow notification bar with a message and buttons on the right.
+/// Rounded yellow bar with a message and buttons on the right.
 pub fn info_bar(ui: &mut Ui, message: &str, actions: impl FnOnce(&mut Ui)) {
+    let c = colors(ui);
     Frame::new()
-        .fill(INFO_BG)
-        .stroke(Stroke::new(1.0, INFO_BORDER))
-        .inner_margin(Margin::symmetric(8, 6))
+        .fill(c.info_bg)
+        .stroke(Stroke::new(1.0, c.info_border))
+        .corner_radius(BOX_RADIUS)
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("⚠").color(Color32::from_rgb(0xD8, 0x9B, 0x00)));
+                ui.label(RichText::new("⚠").color(c.info_icon));
                 // Buttons first (right to left), then the text fills what's left.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     actions(ui);
@@ -238,8 +346,8 @@ pub fn info_bar(ui: &mut Ui, message: &str, actions: impl FnOnce(&mut Ui)) {
         });
 }
 
-/// Windows dialog box: white area with the message, gray band with the
-/// buttons at the bottom (buttons are added right to left: Cancel first).
+/// Dialog box: message on top, buttons in a band at the bottom (added right
+/// to left: add "Cancel" first, then the main button).
 pub fn dialog(
     ctx: &egui::Context,
     id: &str,
@@ -247,38 +355,38 @@ pub fn dialog(
     body: impl FnOnce(&mut Ui),
     buttons: impl FnOnce(&mut Ui),
 ) -> egui::ModalResponse<()> {
+    let c = colors_of(ctx);
     egui::Modal::new(egui::Id::unique(id))
         .frame(
             Frame::new()
-                .fill(WINDOW)
-                .stroke(Stroke::new(1.0, Color32::from_rgb(0x88, 0x88, 0x88)))
+                .fill(c.surface)
+                .stroke(Stroke::new(1.0, c.border))
+                .corner_radius(DIALOG_RADIUS)
                 .shadow(Shadow {
-                    offset: [0, 4],
-                    blur: 16,
+                    offset: [0, 8],
+                    blur: 24,
                     spread: 0,
-                    color: Color32::from_black_alpha(60),
+                    color: Color32::from_black_alpha(80),
                 }),
         )
-        .backdrop_color(Color32::from_black_alpha(25))
         .show(ctx, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 0.0;
+            Frame::new().inner_margin(Margin::same(18)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+                body(ui);
+            });
+            let radius = DIALOG_RADIUS;
             Frame::new()
-                .fill(WINDOW)
-                .inner_margin(Margin {
-                    left: 12,
-                    right: 12,
-                    top: 12,
-                    bottom: 18,
+                .fill(c.dialog_footer)
+                .corner_radius(CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: radius,
+                    se: radius,
                 })
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    body(ui);
-                });
-            Frame::new()
-                .fill(FACE)
-                .inner_margin(Margin::same(10))
+                .inner_margin(Margin::symmetric(18, 12))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.with_layout(Layout::right_to_left(Align::Center), buttons);
@@ -286,22 +394,9 @@ pub fn dialog(
         })
 }
 
-/// Blue "main instruction" sentence at the top of a dialog.
-pub fn main_instruction(ui: &mut Ui, text: &str) {
-    ui.label(egui::RichText::new(text).size(16.0).color(MAIN_INSTRUCTION));
-}
-
-/// Text box with the classic gray border (buttons share the same egui
-/// setting, so we change it only around this widget).
-pub fn text_box(ui: &mut Ui, edit: egui::TextEdit<'_>) -> Response {
-    ui.scope(|ui| {
-        let widgets = &mut ui.visuals_mut().widgets;
-        widgets.inactive.bg_stroke = Stroke::new(1.0, EDIT_BORDER);
-        widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x17, 0x17, 0x17));
-        widgets.hovered.weak_bg_fill = WINDOW;
-        ui.add(edit.margin(Margin::symmetric(4, 3)))
-    })
-    .inner
+/// Title at the top of a dialog.
+pub fn dialog_title(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).font(FontId::new(17.0, FontFamily::Name(STRONG_FAMILY.into()))));
 }
 
 /// Text drawn left-aligned and vertically centered in `rect`, clipped to it.
@@ -310,7 +405,7 @@ pub fn cell_text(ui: &Ui, rect: egui::Rect, text: &str, color: Color32) {
         pos2(rect.left(), rect.center().y),
         Align2::LEFT_CENTER,
         text,
-        FontId::proportional(12.0),
+        FontId::proportional(13.0),
         color,
     );
 }

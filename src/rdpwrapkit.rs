@@ -72,14 +72,14 @@ impl Status {
 
     /// Detailed explanation, for a tooltip.
     pub fn details(&self) -> String {
-        let yes_no = |ok: bool| if ok { "oui" } else { "non" };
+        let yes_no = |ok: bool| if ok { "yes" } else { "no" };
         format!(
-            "Fichiers TermWrap présents : {}\nServiceDll : {}\nService TermService démarré : {}\nPort RDP : {}",
+            "TermWrap files present: {}\nServiceDll: {}\nTermService running: {}\nRDP port: {}",
             yes_no(self.files_present),
-            self.service_dll.as_deref().unwrap_or("(introuvable)"),
+            self.service_dll.as_deref().unwrap_or("(not found)"),
             match self.service_running {
                 Some(running) => yes_no(running),
-                None => "inconnu",
+                None => "unknown",
             },
             self.rdp_port,
         )
@@ -180,13 +180,11 @@ pub fn download_and_install(report: impl Fn(InstallEvent)) {
     let result = (|| -> anyhow::Result<String> {
         let agent = http_agent();
 
-        report(InstallEvent::Step(
-            "Recherche de la dernière version…".into(),
-        ));
+        report(InstallEvent::Step("Looking for the latest version…".into()));
         let release = fetch_latest_release(&agent)?;
 
         report(InstallEvent::Step(format!(
-            "Téléchargement de RDPWrapKit {}…",
+            "Downloading RDPWrapKit {}…",
             release.tag
         )));
         let dir = std::env::temp_dir().join("Queenbee");
@@ -195,17 +193,16 @@ pub fn download_and_install(report: impl Fn(InstallEvent)) {
         download_verified(&agent, &release.url, &release.sha256, &setup)?;
 
         report(InstallEvent::Step(
-            "Installeur lancé : accepte la demande d'administrateur, puis suis l'installeur."
-                .into(),
+            "Installer started: accept the administrator prompt, then follow the installer.".into(),
         ));
         let exit_code = crate::shell::run_elevated_and_wait(&setup)?;
         let _ = std::fs::remove_file(&setup);
 
         // Inno Setup returns 0 on success, something else if cancelled or failed.
         if exit_code != 0 {
-            bail!("l'installeur s'est terminé avec le code {exit_code} (annulé ou échoué)");
+            bail!("the installer exited with code {exit_code} (cancelled or failed)");
         }
-        Ok(format!("RDPWrapKit {} installé.", release.tag))
+        Ok(format!("RDPWrapKit {} installed.", release.tag))
     })();
 
     report(InstallEvent::Finished(result.map_err(|e| format!("{e:#}"))));
@@ -226,10 +223,10 @@ fn fetch_latest_release(agent: &ureq::Agent) -> anyhow::Result<Release> {
         .header("User-Agent", "Queenbee")
         .header("Accept", "application/vnd.github+json")
         .call()
-        .context("impossible de contacter GitHub")?
+        .context("cannot reach GitHub")?
         .body_mut()
         .read_json()
-        .context("réponse de GitHub illisible")?;
+        .context("unreadable answer from GitHub")?;
 
     let asset = release
         .assets
@@ -237,7 +234,7 @@ fn fetch_latest_release(agent: &ureq::Agent) -> anyhow::Result<Release> {
         .find(|asset| asset.name == SETUP_ASSET_NAME)
         .with_context(|| {
             format!(
-                "{SETUP_ASSET_NAME} absent de la version {}",
+                "{SETUP_ASSET_NAME} missing from release {}",
                 release.tag_name
             )
         })?;
@@ -246,7 +243,7 @@ fn fetch_latest_release(agent: &ureq::Agent) -> anyhow::Result<Release> {
         .digest
         .as_deref()
         .and_then(|digest| digest.strip_prefix("sha256:"))
-        .context("GitHub ne donne pas d'empreinte SHA-256 : installation refusée")?
+        .context("GitHub gives no SHA-256 fingerprint: installation refused")?
         .to_owned();
 
     Ok(Release {
@@ -268,7 +265,7 @@ fn download_verified(
         .get(url)
         .header("User-Agent", "Queenbee")
         .call()
-        .context("téléchargement impossible")?;
+        .context("download failed")?;
     let mut reader = response
         .body_mut()
         .with_config()
@@ -282,9 +279,7 @@ fn download_verified(
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let read = reader
-            .read(&mut buffer)
-            .context("téléchargement interrompu")?;
+        let read = reader.read(&mut buffer).context("download interrupted")?;
         if read == 0 {
             break;
         }
@@ -296,9 +291,7 @@ fn download_verified(
     let actual = to_hex(&hasher.finalize());
     if !actual.eq_ignore_ascii_case(expected_hex) {
         let _ = std::fs::remove_file(&partial);
-        bail!(
-            "empreinte SHA-256 incorrecte : fichier rejeté (attendu {expected_hex}, reçu {actual})"
-        );
+        bail!("wrong SHA-256 fingerprint: file rejected (expected {expected_hex}, got {actual})");
     }
     std::fs::rename(&partial, dest)?;
     Ok(())

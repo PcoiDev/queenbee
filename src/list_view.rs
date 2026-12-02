@@ -1,15 +1,16 @@
-//! "Details" list, like the Windows Explorer or a tkinter Treeview:
-//! white box, column headers, one line per item, click to select,
-//! double-click to open.
+//! Simple list with column headers: rounded box, one line per item,
+//! click to select, double-click to open.
 
-use eframe::egui::{self, Color32, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use eframe::egui::{self, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
-use crate::theme::{self, color};
+use crate::theme::{self, BOX_RADIUS};
 
-const HEADER_HEIGHT: f32 = 24.0;
-const ROW_HEIGHT: f32 = 22.0;
+const HEADER_HEIGHT: f32 = 32.0;
+const ROW_HEIGHT: f32 = 32.0;
+/// Space between the box border and the rows.
+const INSET: f32 = 4.0;
 /// Space between a cell border and its text.
-const CELL_PADDING: f32 = 6.0;
+const CELL_PADDING: f32 = 10.0;
 
 /// A column: title and relative width (a column with weight 2 is twice as
 /// wide as a column with weight 1).
@@ -18,24 +19,29 @@ pub struct Column {
     pub weight: f32,
 }
 
-/// One cell: text and its color.
+/// How a cell's text is colored.
+#[derive(Clone, Copy)]
+pub enum Tone {
+    Normal,
+    Secondary,
+    Error,
+}
+
+/// One cell: text and its tone.
 pub struct Cell {
     pub text: String,
-    pub color: Color32,
+    pub tone: Tone,
 }
 
 impl Cell {
     pub fn new(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            color: color::TEXT,
-        }
+        Self::toned(text, Tone::Normal)
     }
 
-    pub fn colored(text: impl Into<String>, color: Color32) -> Self {
+    pub fn toned(text: impl Into<String>, tone: Tone) -> Self {
         Self {
             text: text.into(),
-            color,
+            tone,
         }
     }
 }
@@ -59,20 +65,27 @@ pub fn show(
     min_rows: usize,
     empty_text: &str,
 ) -> ListResponse {
+    let c = theme::colors(ui);
     let mut response = ListResponse::default();
 
     let visible_rows = rows.len().max(min_rows) as f32;
     let size = vec2(
         ui.available_width(),
-        HEADER_HEIGHT + ROW_HEIGHT * visible_rows + 2.0,
+        HEADER_HEIGHT + ROW_HEIGHT * visible_rows + 2.0 * INSET,
     );
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, color::WINDOW);
-    let inner = rect.shrink(1.0);
+    painter.rect(
+        rect,
+        BOX_RADIUS,
+        c.surface,
+        Stroke::new(1.0, c.border),
+        StrokeKind::Inside,
+    );
+    let inner = rect.shrink(INSET);
 
     // X position of each column border, computed from the weights.
-    let total_weight: f32 = columns.iter().map(|c| c.weight).sum();
+    let total_weight: f32 = columns.iter().map(|column| column.weight).sum();
     let mut edges = vec![inner.left()];
     for column in columns {
         let last = *edges.last().unwrap();
@@ -82,19 +95,21 @@ pub fn show(
         Rect::from_x_y_ranges(edges[index]..=edges[index + 1], y).shrink2(vec2(CELL_PADDING, 0.0))
     };
 
-    // Header: titles in blue-gray, thin vertical dividers.
+    // Header: gray titles and a thin line below.
     let header = Rect::from_min_size(inner.min, vec2(inner.width(), HEADER_HEIGHT));
-    let divider = Stroke::new(1.0, color::HEADER_DIVIDER);
     for (index, column) in columns.iter().enumerate() {
         theme::cell_text(
             ui,
             cell(index, header.y_range()),
             column.title,
-            color::HEADER_TEXT,
+            c.text_secondary,
         );
-        painter.vline(edges[index + 1] - 1.0, header.y_range(), divider);
     }
-    painter.hline(header.x_range(), header.bottom(), divider);
+    painter.hline(
+        rect.shrink(1.0).x_range(),
+        header.bottom(),
+        Stroke::new(1.0, c.divider),
+    );
 
     if rows.is_empty() {
         let body = Rect::from_min_max(pos2(inner.left(), header.bottom()), inner.max);
@@ -102,13 +117,13 @@ pub fn show(
             body.center(),
             egui::Align2::CENTER_CENTER,
             empty_text,
-            egui::FontId::proportional(12.0),
-            color::GRAY_TEXT,
+            egui::FontId::proportional(13.0),
+            c.text_secondary,
         );
     }
 
     for (row_index, row) in rows.iter().enumerate() {
-        let top = header.bottom() + 1.0 + ROW_HEIGHT * row_index as f32;
+        let top = header.bottom() + ROW_HEIGHT * row_index as f32;
         let row_rect =
             Rect::from_min_size(pos2(inner.left(), top), vec2(inner.width(), ROW_HEIGHT));
         let row_response = ui.interact(
@@ -117,26 +132,21 @@ pub fn show(
             Sense::click(),
         );
 
-        // Selected = blue with a border, hovered = lighter blue.
+        // Selected = blue, hovered = lighter; drawn slightly inset and rounded.
+        let highlight = row_rect.shrink2(vec2(0.0, 1.0));
         if selected == Some(row_index) {
-            painter.rect(
-                row_rect,
-                0.0,
-                color::ROW_SELECTED,
-                Stroke::new(1.0, color::ROW_SELECTED_BORDER),
-                StrokeKind::Inside,
-            );
+            painter.rect_filled(highlight, 5.0, c.row_selected);
         } else if row_response.hovered() {
-            painter.rect_filled(row_rect, 0.0, color::ROW_HOT);
+            painter.rect_filled(highlight, 5.0, c.row_hover);
         }
 
         for (index, value) in row.iter().enumerate().take(columns.len()) {
-            theme::cell_text(
-                ui,
-                cell(index, row_rect.y_range()),
-                &value.text,
-                value.color,
-            );
+            let color = match value.tone {
+                Tone::Normal => c.text,
+                Tone::Secondary => c.text_secondary,
+                Tone::Error => c.error,
+            };
+            theme::cell_text(ui, cell(index, row_rect.y_range()), &value.text, color);
         }
 
         if row_response.clicked() {
@@ -146,12 +156,5 @@ pub fn show(
             response.double_clicked = Some(row_index);
         }
     }
-
-    painter.rect_stroke(
-        rect,
-        0.0,
-        Stroke::new(1.0, color::LIST_BORDER),
-        StrokeKind::Inside,
-    );
     response
 }

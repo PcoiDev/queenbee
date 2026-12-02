@@ -2,37 +2,37 @@
 
 A queen who manages its bees => sessions.
 
-Queenbee orchestre les sessions RDP locales dans lesquelles tournent les macros
-Bee Swarm Simulator (Natro Macro, Revolution Macro). Elle ne remplace pas les
-macros : elle gère les sessions et sert de point de contrôle unique.
+Queenbee orchestrates the local RDP sessions in which the Bee Swarm Simulator
+macros (Natro Macro, Revolution Macro) run. It doesn't replace the macros: it
+manages their sessions and gives you a single control point.
 
-## État
+## Status
 
-Phase 1 :
-- configuration TOML (`%APPDATA%\Queenbee\queenbee.toml`) ;
-- mots de passe Windows dans le Gestionnaire d'identifiants (`TERMSRV/<adresse>`) ;
-- ouverture d'une session avec mstsc (une adresse de bouclage par abeille) ;
-- détection de RDPWrapKit et installation guidée (téléchargement GitHub vérifié
-  par SHA-256, élévation uniquement pour l'installeur) ;
-- interface au style Windows 10, thème clair/sombre et couleur d'accent du système.
+Phase 1:
+- TOML configuration (`%APPDATA%\Queenbee\queenbee.toml`);
+- Windows passwords in the Credential Manager (`TERMSRV/<address>`);
+- opening a session with mstsc (one loopback address per bee);
+- RDPWrapKit detection and guided install (GitHub download checked with
+  SHA-256, admin rights only for the installer);
+- simple interface, light or dark like Windows.
 
-## Compiler et lancer
+## Build and run
 
 ```powershell
-cargo run            # version de développement (avec console)
+cargo run                  # development build (with a console)
 cargo build --release
-cargo test           # tests rapides
-cargo test -- --ignored   # + Gestionnaire d'identifiants et téléchargement réel
+cargo test                 # quick tests
+cargo test -- --ignored    # + real Credential Manager and real download
 ```
 
-`QUEENBEE_CONFIG=C:\chemin\test.toml` permet d'utiliser une autre configuration.
+`QUEENBEE_CONFIG=C:\path\test.toml` makes Queenbee use another configuration.
 
-## Sécurité
+## Security
 
-- Aucun mot de passe en clair : Gestionnaire d'identifiants Windows uniquement.
-- Aucun cookie Roblox (`.ROBLOSECURITY`), jamais.
-- Le dépôt refuse les cookies : `.gitignore` + hook pre-commit. À activer une
-  fois après chaque clone :
+- No plain-text passwords: Windows Credential Manager only.
+- No Roblox cookies (`.ROBLOSECURITY`), ever.
+- The repository refuses cookies: `.gitignore` + pre-commit hook. Enable it
+  once after each clone:
 
   ```powershell
   git config core.hooksPath .githooks

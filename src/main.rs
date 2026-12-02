@@ -8,8 +8,8 @@
 //! - `rdpwrapkit`  : RDPWrapKit detection and installation
 //! - `registry`    : registry reading helpers
 //! - `shell`       : opening URLs, running a program as administrator
-//! - `theme`       : classic Windows look (native controls, like tkinter)
-//! - `list_view`   : "details" list with column headers
+//! - `theme`       : look (simple rounded buttons, light/dark like Windows)
+//! - `list_view`   : list with column headers
 //! - `app`         : egui interface
 
 // In release builds, don't open a console window next to the app.
@@ -40,7 +40,7 @@ fn main() -> eframe::Result {
         "Queenbee",
         options,
         Box::new(|creation_context| {
-            // Classic Windows fonts and colors, applied once at startup.
+            // Fonts and colors, applied once at startup.
             theme::install(&creation_context.egui_ctx);
             Ok(Box::new(app::QueenbeeApp::new()))
         }),

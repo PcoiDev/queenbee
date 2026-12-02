@@ -48,10 +48,10 @@ pub fn run_elevated_and_wait(exe: &Path) -> anyhow::Result<u32> {
     // SAFETY: `info` is fully initialized and `file` outlives the call.
     if let Err(e) = unsafe { ShellExecuteExW(&mut info) } {
         if e.code() == ERROR_CANCELLED.to_hresult() {
-            anyhow::bail!("élévation refusée (tu as cliqué « Non » dans la fenêtre UAC)");
+            anyhow::bail!("elevation refused (\"No\" was clicked in the UAC prompt)");
         }
         return Err(anyhow::anyhow!(
-            "impossible de lancer {} : {}",
+            "cannot start {}: {}",
             exe.display(),
             e.message()
         ));

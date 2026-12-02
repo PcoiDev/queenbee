@@ -10,14 +10,14 @@ status=0
 # 1. Files whose name looks like a cookie export (cookies.txt, etc.).
 bad_names=$(git diff --cached --name-only --diff-filter=ACMR | grep -iE '(^|/)[^/]*(cookie|roblosecurity)[^/]*$')
 if [ -n "$bad_names" ]; then
-    echo "Commit refusé : fichier(s) de cookies détecté(s) :" >&2
+    echo "Commit refused: cookie file(s) detected:" >&2
     echo "$bad_names" | sed 's/^/    /' >&2
     status=1
 fi
 
 # 2. Added lines that contain a Roblox cookie value.
 if git diff --cached -U0 --diff-filter=ACMR | grep '^+' | grep -qF "$marker"; then
-    echo "Commit refusé : un cookie Roblox (.ROBLOSECURITY) est présent dans les changements." >&2
+    echo "Commit refused: a Roblox cookie (.ROBLOSECURITY) is in the changes." >&2
     status=1
 fi
 
