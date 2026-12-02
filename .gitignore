@@ -1,0 +1,11 @@
+/target
+
+# Never commit Roblox cookies or browser cookie exports.
+# (Queenbee never stores them; this protects against accidents.)
+*cookie*
+*.ROBLOSECURITY*
+
+# Personal files that may sit next to the project while testing.
+*.rdp
+queenbee.toml
+.env

@@ -1,0 +1,2 @@
+# Shell hooks must keep LF line endings, otherwise sh fails on Windows.
+.githooks/* text eol=lf
