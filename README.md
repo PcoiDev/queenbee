@@ -44,11 +44,13 @@ manages their sessions and gives you a single control point.
   Queenbee keeps a backup, saves, and restarts the macro.
 - **RDPWrapKit**: detection and guided install (GitHub download checked with
   SHA-256, admin rights only for the installer).
-- **Interface**: a small fixed-size window with tabs (Hive, Bee, Macro,
-  System), section pills and a bee picker, a Start all / Pause all / Stop
-  all bar, settings saved as you change them, animated switches and pills,
-  no outlines.
-- Light or dark like Windows.
+- **Interface**: [Slint](https://slint.dev) with its Windows 11 Fluent
+  style. A small fixed-size window with tabs (Hive, Bee, Macro, System),
+  sections and a bee picker, a Start all / Pause all / Stop all bar (F1 /
+  F2 / F3; F5 refreshes, Ctrl+N adds a bee), right-click menus, settings
+  saved as you change them. The look lives in `ui/*.slint`, the logic in
+  `src/app.rs`.
+- Light or dark like Windows (or chosen in System > General).
 
 Files:
 - `%APPDATA%\Queenbee\queenbee.toml`: Queenbee settings (managed by the app);
@@ -71,7 +73,10 @@ cargo test -- --ignored    # + real Credential Manager and real download
 In debug builds, `QUEENBEE_DEMO=1` fakes running sessions to preview the interface,
 and `QUEENBEE_PAGE=bee|macro|system|new|warn` opens on that tab (`bee:2` on its
 third section) or on the New bee / freeze warning dialog, off-screen (for
-screenshots). `QUEENBEE_NATRO_SAMPLE=<Natro folder>` makes `cargo test` check
+screenshots). `QUEENBEE_SNAPSHOT=C:\path\shot.png` draws the window without
+showing it, saves that PNG and quits; `QUEENBEE_CLICK=r:300,120;l:40,70;k:F5`
+first right-clicks, left-clicks (in pixels) or types keys, one after the other.
+`QUEENBEE_NATRO_SAMPLE=<Natro folder>` makes `cargo test` check
 that the Natro fix still applies to that version.
 
 ## Security
