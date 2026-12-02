@@ -1,5 +1,6 @@
-//! Queenbee look: deep navy panels, soft rounded cards, one bright blue for
-//! what's active, and white toggles. Dark or light, following Windows.
+//! Queenbee look: a neutral gray frame around a navy gradient, compact rows,
+//! small corners, one blue for what's active. Dark or light, following
+//! Windows.
 //!
 //! Colors live in two `Colors` tables (LIGHT and DARK); `colors(ui)` returns
 //! the one matching the theme currently shown. eframe switches between the
@@ -18,39 +19,50 @@ pub const STRONG_FAMILY: &str = "segoe-strong";
 /// Font family for icons (Segoe Fluent Icons / Segoe MDL2 Assets).
 pub const ICON_FAMILY: &str = "segoe-icons";
 
-/// Corner radius of buttons, text boxes and cards.
-pub const CONTROL_RADIUS: u8 = 6;
-/// Corner radius of panels.
-pub const BOX_RADIUS: u8 = 8;
+/// Corner radius of buttons, text boxes and rows.
+pub const CONTROL_RADIUS: u8 = 4;
+/// Corner radius of popups and toasts.
+pub const BOX_RADIUS: u8 = 6;
 /// Corner radius of dialogs.
-const DIALOG_RADIUS: u8 = 10;
+const DIALOG_RADIUS: u8 = 8;
 
 /// Minimum size of a button.
-const BUTTON_SIZE: egui::Vec2 = egui::vec2(80.0, 30.0);
+const BUTTON_SIZE: egui::Vec2 = egui::vec2(64.0, 30.0);
 
 /// Every color used by the interface, for one theme.
 pub struct Colors {
-    /// Window background (tab bar, sidebar, bottom bar).
+    /// Frame of the window: tab bar, side bar, bottom bar.
     pub background: Color32,
-    /// The page area in the middle.
+    /// The selected top tab.
+    pub tab_selected: Color32,
+    /// The page area is a gradient from left to right.
+    pub page_left: Color32,
+    pub page_right: Color32,
+    /// Windows title bar.
+    pub title: Color32,
+    /// Behind scroll bars and other sunken things.
     pub surface: Color32,
-    /// Rows and tiles inside a page.
+    /// Setting rows inside a page.
     pub card: Color32,
     pub card_hover: Color32,
     pub border: Color32,
+    /// Border of the pills.
+    pub outline: Color32,
     pub divider: Color32,
     pub text: Color32,
+    /// Selected and important text.
+    pub text_strong: Color32,
     pub text_secondary: Color32,
     pub error: Color32,
     pub link: Color32,
-    /// "Running", "OK".
+    /// "Running", "Saved".
     pub success: Color32,
     /// Needs attention.
     pub warning: Color32,
-    /// Empty part of bars, toggles and gauges.
+    /// Empty part of bars and switches.
     pub track: Color32,
 
-    // Normal (gray) buttons.
+    // Gray controls (buttons, text boxes, chips, round buttons).
     pub button: Color32,
     pub button_border: Color32,
     pub button_hover: Color32,
@@ -78,62 +90,79 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
 }
 
 pub const DARK: Colors = Colors {
-    background: rgb(0x16, 0x1B, 0x26),
-    surface: rgb(0x1B, 0x21, 0x2E),
-    card: rgb(0x25, 0x2B, 0x38),
-    card_hover: rgb(0x2C, 0x33, 0x42),
-    border: rgb(0x2B, 0x32, 0x42),
-    divider: rgb(0x29, 0x2F, 0x3D),
-    text: rgb(0xE9, 0xEC, 0xF1),
-    text_secondary: rgb(0x9C, 0xA5, 0xB5),
-    error: rgb(0xFF, 0x7A, 0x7A),
-    link: rgb(0x6E, 0xB2, 0xFF),
-    success: rgb(0x4E, 0xCB, 0x8D),
-    warning: rgb(0xF0, 0xB4, 0x4C),
-    track: rgb(0x3A, 0x41, 0x50),
-    button: rgb(0x2A, 0x30, 0x3E),
-    button_border: rgb(0x34, 0x3B, 0x4B),
-    button_hover: rgb(0x33, 0x3A, 0x4A),
-    button_pressed: rgb(0x29, 0x2F, 0x3C),
-    focus: rgb(0x3C, 0x8B, 0xE3),
-    primary: rgb(0x2B, 0x7C, 0xD8),
-    primary_hover: rgb(0x3C, 0x8B, 0xE3),
-    primary_pressed: rgb(0x23, 0x69, 0xBB),
+    background: rgb(0x24, 0x24, 0x24),
+    tab_selected: rgb(0x2C, 0x2C, 0x2C),
+    page_left: rgb(0x1E, 0x20, 0x24),
+    page_right: rgb(0x1A, 0x20, 0x33),
+    title: rgb(0x1B, 0x21, 0x2B),
+    surface: rgb(0x1F, 0x1F, 0x1F),
+    card: rgb(0x24, 0x24, 0x24),
+    card_hover: rgb(0x29, 0x29, 0x29),
+    border: rgb(0x42, 0x42, 0x42),
+    outline: rgb(0x49, 0x50, 0x57),
+    divider: rgb(0x37, 0x37, 0x37),
+    text: rgb(0xC9, 0xC9, 0xC9),
+    text_strong: rgb(0xF1, 0xF3, 0xF5),
+    text_secondary: rgb(0x82, 0x82, 0x82),
+    error: rgb(0xFF, 0x87, 0x87),
+    link: rgb(0x4D, 0xAB, 0xF7),
+    success: rgb(0x69, 0xDB, 0x7C),
+    warning: rgb(0xFF, 0xD4, 0x3B),
+    track: rgb(0x3B, 0x3B, 0x3B),
+    button: rgb(0x2E, 0x2E, 0x2E),
+    button_border: rgb(0x42, 0x42, 0x42),
+    button_hover: rgb(0x36, 0x36, 0x36),
+    button_pressed: rgb(0x2A, 0x2A, 0x2A),
+    focus: rgb(0x19, 0x71, 0xC2),
+    primary: rgb(0x19, 0x71, 0xC2),
+    primary_hover: rgb(0x1C, 0x7E, 0xD6),
+    primary_pressed: rgb(0x18, 0x64, 0xAB),
     on_primary: Color32::WHITE,
-    info_bg: rgb(0x3A, 0x31, 0x1C),
-    info_border: rgb(0x5A, 0x4A, 0x22),
-    info_icon: rgb(0xF5, 0xC8, 0x4C),
-    dialog_footer: rgb(0x1E, 0x24, 0x31),
+    info_bg: rgb(0x36, 0x32, 0x22),
+    info_border: rgb(0x36, 0x32, 0x22),
+    info_icon: rgb(0xFF, 0xD4, 0x3B),
+    dialog_footer: rgb(0x1F, 0x1F, 0x1F),
 };
 
 pub const LIGHT: Colors = Colors {
-    background: rgb(0xE8, 0xEC, 0xF3),
-    surface: rgb(0xF3, 0xF5, 0xF9),
+    background: rgb(0xF1, 0xF3, 0xF5),
+    tab_selected: rgb(0xFF, 0xFF, 0xFF),
+    page_left: rgb(0xE9, 0xEC, 0xEF),
+    page_right: rgb(0xE1, 0xE9, 0xF5),
+    title: rgb(0xF1, 0xF3, 0xF5),
+    surface: rgb(0xF8, 0xF9, 0xFA),
     card: rgb(0xFF, 0xFF, 0xFF),
-    card_hover: rgb(0xEE, 0xF3, 0xFA),
-    border: rgb(0xD5, 0xDC, 0xE7),
-    divider: rgb(0xE1, 0xE6, 0xEE),
-    text: rgb(0x18, 0x20, 0x2E),
-    text_secondary: rgb(0x5B, 0x65, 0x76),
-    error: rgb(0xD2, 0x3C, 0x3C),
-    link: rgb(0x1F, 0x6F, 0xD0),
-    success: rgb(0x1E, 0x9E, 0x5A),
-    warning: rgb(0xB8, 0x73, 0x0A),
-    track: rgb(0xCB, 0xD3, 0xDF),
-    button: rgb(0xE2, 0xE7, 0xEF),
-    button_border: rgb(0xCD, 0xD5, 0xE1),
-    button_hover: rgb(0xD8, 0xE0, 0xEB),
-    button_pressed: rgb(0xCC, 0xD5, 0xE2),
-    focus: rgb(0x2B, 0x7C, 0xD8),
-    primary: rgb(0x2B, 0x7C, 0xD8),
-    primary_hover: rgb(0x3C, 0x8B, 0xE3),
-    primary_pressed: rgb(0x23, 0x69, 0xBB),
+    card_hover: rgb(0xF8, 0xF9, 0xFA),
+    border: rgb(0xDE, 0xE2, 0xE6),
+    outline: rgb(0xCE, 0xD4, 0xDA),
+    divider: rgb(0xDE, 0xE2, 0xE6),
+    text: rgb(0x21, 0x25, 0x29),
+    text_strong: rgb(0x00, 0x00, 0x00),
+    text_secondary: rgb(0x86, 0x8E, 0x96),
+    error: rgb(0xE0, 0x31, 0x31),
+    link: rgb(0x19, 0x71, 0xC2),
+    success: rgb(0x2F, 0x9E, 0x44),
+    warning: rgb(0xE6, 0x77, 0x00),
+    track: rgb(0xDE, 0xE2, 0xE6),
+    button: rgb(0xFF, 0xFF, 0xFF),
+    button_border: rgb(0xCE, 0xD4, 0xDA),
+    button_hover: rgb(0xF1, 0xF3, 0xF5),
+    button_pressed: rgb(0xE9, 0xEC, 0xEF),
+    focus: rgb(0x19, 0x71, 0xC2),
+    primary: rgb(0x19, 0x71, 0xC2),
+    primary_hover: rgb(0x1C, 0x7E, 0xD6),
+    primary_pressed: rgb(0x18, 0x64, 0xAB),
     on_primary: Color32::WHITE,
-    info_bg: rgb(0xFF, 0xF3, 0xD1),
-    info_border: rgb(0xF0, 0xDD, 0xA0),
-    info_icon: rgb(0x9D, 0x64, 0x00),
-    dialog_footer: rgb(0xEC, 0xF0, 0xF6),
+    info_bg: rgb(0xFF, 0xF3, 0xBF),
+    info_border: rgb(0xFF, 0xE0, 0x66),
+    info_icon: rgb(0xE6, 0x77, 0x00),
+    dialog_footer: rgb(0xF8, 0xF9, 0xFA),
 };
+
+/// Tinted background for a colored text ("light" buttons and badges).
+pub fn light(c: &Colors, color: Color32) -> Color32 {
+    mix(c.card, color, 0.15)
+}
 
 /// Colors of the theme currently shown by `ui`.
 pub fn colors(ui: &Ui) -> &'static Colors {
@@ -164,15 +193,15 @@ pub fn install(ctx: &egui::Context) {
 
     ctx.all_styles_mut(|style| {
         style.text_styles = [
-            (TextStyle::Small, FontId::proportional(11.5)),
-            (TextStyle::Body, FontId::proportional(13.5)),
-            (TextStyle::Button, FontId::proportional(13.5)),
+            (TextStyle::Small, FontId::proportional(12.0)),
+            (TextStyle::Body, FontId::proportional(14.0)),
+            (TextStyle::Button, FontId::proportional(14.0)),
             (TextStyle::Monospace, FontId::monospace(12.0)),
             (TextStyle::Heading, FontId::new(20.0, strong_family())),
         ]
         .into();
         style.spacing.item_spacing = vec2(8.0, 8.0);
-        style.spacing.button_padding = vec2(12.0, 5.0);
+        style.spacing.button_padding = vec2(14.0, 5.0);
         style.spacing.interact_size = vec2(40.0, BUTTON_SIZE.y);
         style.spacing.window_margin = Margin::same(12);
         style.spacing.menu_margin = Margin::same(4);
@@ -201,17 +230,17 @@ fn visuals(c: &Colors, dark: bool) -> Visuals {
     v.popup_shadow = soft_shadow;
     v.faint_bg_color = c.card_hover;
     v.extreme_bg_color = c.surface;
-    v.text_edit_bg_color = Some(c.background);
+    v.text_edit_bg_color = Some(c.button);
     v.hyperlink_color = c.link;
-    v.selection.bg_fill = c.primary.gamma_multiply(0.45);
+    v.selection.bg_fill = light(c, c.primary);
     v.selection.stroke = Stroke::new(1.0, c.focus); // focused text box border
     v.warn_fg_color = c.warning;
     v.error_fg_color = c.error;
 
     let w = &mut v.widgets;
     // Static things (labels, separators).
-    w.noninteractive.bg_fill = c.surface;
-    w.noninteractive.weak_bg_fill = c.surface;
+    w.noninteractive.bg_fill = c.card;
+    w.noninteractive.weak_bg_fill = c.card;
     w.noninteractive.bg_stroke = Stroke::new(1.0, c.divider);
     w.noninteractive.fg_stroke = Stroke::new(1.0, c.text);
     // Controls at rest: buttons use `weak_bg_fill`, check boxes `bg_fill`.
@@ -327,6 +356,44 @@ pub fn primary_button(ui: &mut Ui, text: &str) -> Response {
     .inner
 }
 
+/// Tinted button with colored text ("Import…", "Delete…").
+pub fn light_button(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    let c = colors(ui);
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        for (state, strength) in [
+            (&mut w.inactive, 0.15),
+            (&mut w.hovered, 0.24),
+            (&mut w.active, 0.32),
+        ] {
+            state.weak_bg_fill = mix(c.card, color, strength);
+            state.bg_stroke = Stroke::NONE;
+            state.fg_stroke = Stroke::new(1.0, color);
+        }
+        button(ui, text)
+    })
+    .inner
+}
+
+/// Button that is only blue text until the mouse is on it ("Folder").
+pub fn subtle_button(ui: &mut Ui, text: &str) -> Response {
+    let c = colors(ui);
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        for (state, strength) in [
+            (&mut w.inactive, 0.0),
+            (&mut w.hovered, 0.15),
+            (&mut w.active, 0.24),
+        ] {
+            state.weak_bg_fill = mix(Color32::TRANSPARENT, c.link, strength);
+            state.bg_stroke = Stroke::NONE;
+            state.fg_stroke = Stroke::new(1.0, c.link);
+        }
+        button(ui, text)
+    })
+    .inner
+}
+
 /// Text box with a thin border that turns blue when focused.
 pub fn text_box(ui: &mut Ui, edit: egui::TextEdit<'_>) -> Response {
     let c = colors(ui);
@@ -334,8 +401,8 @@ pub fn text_box(ui: &mut Ui, edit: egui::TextEdit<'_>) -> Response {
         let w = &mut ui.visuals_mut().widgets;
         w.inactive.bg_stroke = Stroke::new(1.0, c.border);
         w.hovered.bg_stroke = Stroke::new(1.0, c.button_border);
-        w.hovered.weak_bg_fill = c.background;
-        ui.add(edit.margin(Margin::symmetric(9, 6)))
+        w.hovered.weak_bg_fill = c.button;
+        ui.add(edit.margin(Margin::symmetric(10, 6)))
     })
     .inner
 }
@@ -346,8 +413,8 @@ pub fn info_bar(ui: &mut Ui, message: &str, actions: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(c.info_bg)
         .stroke(Stroke::new(1.0, c.info_border))
-        .corner_radius(BOX_RADIUS)
-        .inner_margin(Margin::symmetric(12, 8))
+        .corner_radius(CONTROL_RADIUS)
+        .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -384,7 +451,7 @@ pub fn dialog(
         .backdrop_color(Color32::from_black_alpha(120))
         .frame(
             Frame::new()
-                .fill(c.surface)
+                .fill(c.background)
                 .stroke(Stroke::new(1.0, c.border))
                 .corner_radius(DIALOG_RADIUS)
                 .shadow(Shadow {
@@ -446,11 +513,24 @@ pub fn paint_bar(
     }
 }
 
+/// Paints the page background: a gradient from `page_left` to `page_right`.
+pub fn paint_page(painter: &egui::Painter, rect: egui::Rect) {
+    let c = colors_of(painter.ctx());
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), c.page_left);
+    mesh.colored_vertex(rect.right_top(), c.page_right);
+    mesh.colored_vertex(rect.right_bottom(), c.page_right);
+    mesh.colored_vertex(rect.left_bottom(), c.page_left);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(mesh);
+}
+
 // ---------------------------------------------------------------------------
 // Title bar
 // ---------------------------------------------------------------------------
 
-/// Paints the Windows title bar of our window in the app's background color
+/// Paints the Windows title bar of our window in the app's title color
 /// (Windows 11; ignored on Windows 10), so it blends with the rest.
 pub fn color_title_bar(dark: bool) {
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM};
@@ -491,7 +571,7 @@ pub fn color_title_bar(dark: bool) {
     let to_ref = |color: Color32| {
         COLORREF(u32::from(color.r()) | u32::from(color.g()) << 8 | u32::from(color.b()) << 16)
     };
-    let colors = [to_ref(c.background), to_ref(c.text)];
+    let colors = [to_ref(c.title), to_ref(c.text_strong)];
     // SAFETY: the callback only reads `colors` during the call.
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&colors as *const _ as isize));

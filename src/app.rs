@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Id, Key, Layout, Margin, RichText, Sense, TextEdit,
-    emath::easing, pos2, vec2,
+    emath::easing, pos2, scroll_area::ScrollBarVisibility, vec2,
 };
 use zeroize::Zeroizing;
 
@@ -37,7 +37,7 @@ use crate::rdpwrapkit::{self, InstallEvent};
 use crate::sessions::{self, Session, SessionState};
 use crate::shared::{self, AgentCommand, AgentStatus};
 use crate::theme::{self, Colors, mix};
-use crate::widgets::{self, SideItem, icon};
+use crate::widgets::{self, icon};
 use crate::{admin, credentials, natro, rdp, shell};
 
 const NATRO_DOWNLOAD_URL: &str = "https://github.com/NatroTeam/NatroMacro/releases";
@@ -65,6 +65,11 @@ enum Page {
 
 impl Page {
     const ALL: [Page; 4] = [Page::Hive, Page::Bee, Page::Macro, Page::System];
+
+    /// Position in `ALL` (and in `QueenbeeApp::sub_page`).
+    fn index(self) -> usize {
+        self as usize
+    }
 
     fn icon(self) -> &'static str {
         match self {
@@ -155,8 +160,10 @@ pub struct QueenbeeApp {
     /// Selected bee.
     selected: Option<String>,
     page: Page,
+    /// Selected section (pill) of each page.
+    sub_page: [usize; 4],
     /// What was shown last frame, and since when (for the fade-in).
-    shown: (Page, Option<String>),
+    shown: (Page, usize, Option<String>),
     shown_at: Instant,
     /// The selected bee's settings being edited (saved automatically).
     bee_edit: Option<BeeEdit>,
@@ -217,8 +224,8 @@ struct NatroEditor {
     /// Sections of the file, in order.
     sections: Vec<String>,
     section: usize,
-    /// Search text, when the search box is open.
-    search: Option<String>,
+    /// Search text (empty = show the selected section).
+    search: String,
 }
 
 /// A Natro setting being edited, and its value in the file.
@@ -306,7 +313,8 @@ impl QueenbeeApp {
             total_ram_mb: total_ram_mb(),
             selected: None,
             page: Page::Hive,
-            shown: (Page::Hive, None),
+            sub_page: [0; 4],
+            shown: (Page::Hive, 0, None),
             shown_at: Instant::now(),
             bee_edit: None,
             natro: None,
@@ -995,7 +1003,7 @@ impl QueenbeeApp {
         }
         let (section, search) = match self.natro.take() {
             Some(old) if old.user == key(user) => (old.section, old.search),
-            _ => (0, None),
+            _ => (0, String::new()),
         };
         self.natro = Some(NatroEditor {
             user: key(user),
@@ -1080,21 +1088,14 @@ impl QueenbeeApp {
 
     fn tab_bar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = 0.0;
             for page in Page::ALL {
                 if widgets::tab(ui, page.icon(), page.label(), self.page == page).clicked() {
                     actions.push(Action::Show(page));
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if widgets::round_button(ui, icon::ADD, true, self.task.is_none())
-                    .on_hover_text("New bee")
-                    .clicked()
-                {
-                    actions.push(Action::NewBee);
-                }
-                if widgets::round_button(ui, icon::REFRESH, false, true)
+                if widgets::round_button(ui, icon::REFRESH, true, true)
                     .on_hover_text("Refresh (F5)")
                     .clicked()
                 {
@@ -1104,86 +1105,108 @@ impl QueenbeeApp {
         });
     }
 
+    /// Left bar: one round button per bee, and "+" at the bottom.
     fn sidebar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let c = theme::colors(ui);
-        let items: Vec<SideItem> = self
-            .config
-            .bees
-            .iter()
-            .map(|bee| {
-                let state = self.state(bee);
-                SideItem {
-                    label: bee.windows_user.clone(),
-                    dot: state.is_on().then(|| state.color(c)),
-                }
-            })
-            .collect();
-        let selected = self.selected.as_ref().and_then(|user| {
-            self.config
-                .bees
-                .iter()
-                .position(|bee| &key(&bee.windows_user) == user)
-        });
-        if items.is_empty() {
-            ui.add_space(8.0);
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No bees yet").color(c.text_secondary));
-                if theme::primary_button(ui, "New bee").clicked() {
-                    actions.push(Action::NewBee);
-                }
-            });
-            return;
-        }
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if let Some(index) = widgets::sidebar(ui, Id::unique("bees_sidebar"), &items, selected) {
-                actions.push(Action::Select(self.config.bees[index].windows_user.clone()));
+        ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            if widgets::side_button(ui, icon::ADD, true, false, true, None)
+                .on_hover_text("New bee")
+                .clicked()
+            {
+                actions.push(Action::NewBee);
             }
+            let (line, _) = ui.allocate_exact_size(vec2(36.0, 1.0), Sense::hover());
+            ui.painter().rect_filled(line, 0.0, c.divider);
+            ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            for bee in &self.config.bees {
+                                let state = self.state(bee);
+                                let selected = self.selected.as_deref()
+                                    == Some(key(&bee.windows_user).as_str());
+                                let hint = format!("{} · {}", bee.windows_user, state.label());
+                                if widgets::side_button(
+                                    ui,
+                                    &short_name(&bee.windows_user),
+                                    false,
+                                    selected,
+                                    false,
+                                    state.is_on().then(|| state.color(c)),
+                                )
+                                .on_hover_text(hint)
+                                .clicked()
+                                {
+                                    actions.push(Action::Select(bee.windows_user.clone()));
+                                }
+                            }
+                        });
+                    });
+            });
         });
     }
 
-    /// Bottom bar: status, bee picker, Start / Pause / Stop, window.
+    /// Bottom bar: status and bee picker, then Start / Pause / Stop and the
+    /// session window.
     fn bottom_bar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let c = theme::colors(ui);
         let gap = 6.0;
-        let half = (ui.available_width() - gap) / 2.0;
+        let width = ui.available_width();
+        let left = ((width - gap) * 0.55).floor();
+        let right = width - gap - left;
+        // Room for the two round buttons after the right-hand field.
+        let field = right - 2.0 * (widgets::SMALL + gap);
         let bee = self.selected_bee();
         let state = bee.map_or(BeeState::Off, |bee| self.state(bee));
         let user = bee.map(|bee| bee.windows_user.clone());
 
-        ui.spacing_mut().item_spacing = vec2(gap, gap);
+        ui.spacing_mut().item_spacing = vec2(gap, 5.0);
         ui.horizontal(|ui| {
             let (activity, color) = match bee {
                 Some(bee) => self.activity(bee, c),
                 None => ("No bee selected".into(), c.text_secondary),
             };
-            widgets::chip(ui, half, "Status", &activity, Some(color), |_| {});
-            let name = user.clone().unwrap_or_else(|| "—".into());
+            widgets::chip(ui, left, "Status", &activity, color);
+            let name = user.clone().unwrap_or_else(|| "None".into());
+            widgets::chip(ui, field, "Bee", &name, c.text);
+            let count = self.config.bees.len();
             let index = user.as_ref().and_then(|user| {
                 self.config
                     .bees
                     .iter()
                     .position(|b| key(&b.windows_user) == key(user))
             });
-            let count = self.config.bees.len();
-            widgets::chip(ui, half, "Bee", &name, Some(c.text), |ui| {
-                let next = index.map_or(0, |i| (i + 1) % count.max(1));
-                let previous = index.map_or(0, |i| (i + count.max(1) - 1) % count.max(1));
-                if widgets::round_button(ui, icon::RIGHT, false, count > 1).clicked() {
-                    actions.push(Action::Select(self.config.bees[next].windows_user.clone()));
-                }
-                if widgets::round_button(ui, icon::LEFT, false, count > 1).clicked() {
-                    actions.push(Action::Select(
-                        self.config.bees[previous].windows_user.clone(),
-                    ));
-                }
-            });
+            let step = |forward: bool| {
+                let i = index.unwrap_or(0);
+                let next = if forward { i + 1 } else { i + count - 1 } % count;
+                Action::Select(self.config.bees[next].windows_user.clone())
+            };
+            if widgets::round_button(ui, icon::LEFT, false, count > 1)
+                .on_hover_text("Previous bee")
+                .clicked()
+            {
+                actions.push(step(false));
+            }
+            if widgets::round_button(ui, icon::RIGHT, false, count > 1)
+                .on_hover_text("Next bee")
+                .clicked()
+            {
+                actions.push(step(true));
+            }
         });
         ui.horizontal(|ui| {
-            let button = (half - 2.0 * gap) / 3.0;
-            let can_start = user.is_some() && !matches!(state, BeeState::Running);
-            let can_pause = matches!(state, BeeState::Running);
+            let button = (left - 2.0 * gap) / 3.0;
+            let can_start = user.is_some() && state != BeeState::Running;
+            let can_pause = state == BeeState::Running;
             let can_stop = state.is_on();
-            if widgets::action_button(ui, button, icon::PLAY, "Start", "F1", can_start).clicked() {
+            if widgets::action_button(ui, button, icon::PLAY, "Start", "F1", can_start)
+                .on_hover_text("Open the session and start the macro")
+                .clicked()
+            {
                 actions.extend(user.clone().map(Action::Start));
             }
             if widgets::action_button(ui, button, icon::PAUSE, "Pause", "F2", can_pause)
@@ -1200,18 +1223,23 @@ impl QueenbeeApp {
             }
             let (window, color) = match state {
                 BeeState::Off => ("Closed", c.text_secondary),
-                BeeState::Opening => ("Opening…", c.text_secondary),
-                BeeState::NoWindow => ("Not shown: open it", c.warning),
-                _ => ("Open", c.text_secondary),
+                BeeState::Opening => ("Opening…", c.text),
+                BeeState::NoWindow => ("Not shown", c.warning),
+                _ => ("Open", c.text),
             };
-            widgets::chip(ui, half, "Window", window, Some(color), |ui| {
-                if widgets::round_button(ui, icon::WINDOW, state == BeeState::NoWindow, user.is_some())
-                    .on_hover_text("Show the session window")
-                    .clicked()
-                {
-                    actions.extend(user.clone().map(Action::OpenWindow));
-                }
-            });
+            widgets::chip(ui, field, "Window", window, color);
+            if widgets::round_button(ui, icon::WINDOW, false, user.is_some())
+                .on_hover_text("Show the session window")
+                .clicked()
+            {
+                actions.extend(user.clone().map(Action::OpenWindow));
+            }
+            if widgets::round_button(ui, icon::SYSTEM, true, user.is_some())
+                .on_hover_text("Settings of this bee")
+                .clicked()
+            {
+                actions.push(Action::Show(Page::Bee));
+            }
         });
     }
 
@@ -1233,12 +1261,12 @@ impl QueenbeeApp {
         } else if !self.rdpwrapkit.is_ready() {
             let (message, label) = if !self.rdpwrapkit.is_installed() {
                 (
-                    "RDPWrapKit is not installed. Without it, Windows Home doesn't allow several sessions at the same time.",
+                    "RDPWrapKit is not installed: Windows Home can't open several sessions without it.",
                     "Install",
                 )
             } else {
                 (
-                    "The Remote Desktop service (TermService) is stopped. Restart the PC or repair RDPWrapKit.",
+                    "The Remote Desktop service is stopped. Restart the PC or repair RDPWrapKit.",
                     "Repair",
                 )
             };
@@ -1284,13 +1312,13 @@ impl QueenbeeApp {
             .order(egui::Order::Foreground)
             .anchor(
                 Align2::RIGHT_BOTTOM,
-                vec2(-16.0 + (1.0 - appear) * 40.0, -104.0),
+                vec2(-16.0 + (1.0 - appear) * 40.0, -84.0),
             )
             .interactable(false)
             .show(ctx, |ui| {
                 ui.multiply_opacity(appear.min(fade));
                 egui::Frame::new()
-                    .fill(c.card)
+                    .fill(c.button)
                     .stroke(egui::Stroke::new(1.0, c.border))
                     .corner_radius(theme::BOX_RADIUS)
                     .inner_margin(Margin::symmetric(14, 10))
@@ -1315,8 +1343,12 @@ impl QueenbeeApp {
     // =====================================================================
 
     fn page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        // Fade + small slide up when the page or the bee changes.
-        let shown = (self.page, self.selected.clone());
+        // Fade + small slide up when the page, its section or the bee changes.
+        let shown = (
+            self.page,
+            self.sub_page[self.page.index()],
+            self.selected.clone(),
+        );
         if shown != self.shown {
             self.shown = shown;
             self.shown_at = Instant::now();
@@ -1338,38 +1370,41 @@ impl QueenbeeApp {
         }
     }
 
-    /// Placeholder when a page needs a bee and none is selected.
+    /// Shown when a page needs a bee and there is none.
     fn no_bee(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        let c = theme::colors(ui);
-        ui.add_space(40.0);
-        ui.vertical_centered(|ui| {
-            ui.label(RichText::new(icon::BEE).font(theme::icon_font(34.0)).color(c.text_secondary));
-            ui.add_space(6.0);
-            ui.label(RichText::new("No bee selected").font(FontId::new(17.0, theme::strong_family())));
-            ui.label(RichText::new("Create one to get started.").color(c.text_secondary));
-            ui.add_space(6.0);
-            if theme::primary_button(ui, "New bee").clicked() {
-                actions.push(Action::NewBee);
-            }
-        });
+        widgets::card_row(
+            ui,
+            "No bee yet",
+            "A bee is a Windows account running one macro",
+            |ui| {
+                if theme::primary_button(ui, "New bee").clicked() {
+                    actions.push(Action::NewBee);
+                }
+            },
+        );
     }
 
     // ----- Hive -----
 
     fn hive_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        self.summary(ui);
-        widgets::section(ui, "Bees");
-        if self.config.bees.is_empty() {
-            self.no_bee(ui, actions);
-            return;
-        }
-        for bee in &self.config.bees {
-            self.bee_row(ui, bee, actions);
-        }
+        let index = Page::Hive.index();
+        header(ui, "hive_sections", &["Bees", "Overview"], &mut self.sub_page[index]);
+        let section = self.sub_page[index];
+        rows(ui, |ui| {
+            if section == 1 {
+                self.overview(ui);
+            } else if self.config.bees.is_empty() {
+                self.no_bee(ui, actions);
+            } else {
+                for bee in &self.config.bees {
+                    self.bee_row(ui, bee, actions);
+                }
+            }
+        });
     }
 
-    /// Three tiles: sessions, macros, memory.
-    fn summary(&self, ui: &mut egui::Ui) {
+    /// Totals: sessions, macros, memory.
+    fn overview(&self, ui: &mut egui::Ui) {
         let c = theme::colors(ui);
         let bees = &self.config.bees;
         let states: Vec<BeeState> = bees.iter().map(|bee| self.state(bee)).collect();
@@ -1386,151 +1421,117 @@ impl QueenbeeApp {
         let unlimited = bees.iter().filter(|bee| bee.memory_limit_mb == 0).count();
         let total = self.total_ram_mb.max(1) as f32;
 
-        let sessions_detail = if bees.is_empty() {
-            "Create a bee to start".to_owned()
-        } else if no_window > 0 {
-            format!("{no_window} without a window: show it")
-        } else {
-            "Every open bee has its window".to_owned()
-        };
-        let mut memory_detail = format!(
-            "{} allowed · {} in this PC",
-            gigabytes(allowed_mb),
-            gigabytes(self.total_ram_mb)
+        widgets::card_row(ui, "Sessions", "Bees whose Windows session is open", |ui| {
+            widgets::badge(ui, &format!("{open} of {} on", bees.len()), c.primary_hover);
+            if no_window > 0 {
+                widgets::badge(ui, &format!("{no_window} without a window"), c.warning);
+            }
+        });
+        widgets::card_row(ui, "Macros", "Bees whose macro is running", |ui| {
+            widgets::badge(ui, &format!("{running} running"), c.success);
+            ui.label(
+                RichText::new(format!("{in_game} in Bee Swarm Simulator"))
+                    .color(c.text_secondary),
+            );
+        });
+        // The bar glides to its new value.
+        let used = ui.ctx().animate_value_with_time(
+            Id::unique("used_ram"),
+            used_mb as f32 / total,
+            0.5,
         );
-        if unlimited > 0 {
-            memory_detail.push_str(&format!(" · {unlimited} unlimited"));
-        }
         let allowed_color = if allowed_mb as f32 > total * 0.9 {
             c.warning
         } else {
-            c.primary.gamma_multiply(0.35)
+            mix(c.track, c.primary, 0.35)
         };
-        // Bars glide to their new value.
-        let used = ui
-            .ctx()
-            .animate_value_with_time(Id::unique("used_ram"), used_mb as f32 / total, 0.5);
-        let memory_bar = [(allowed_mb as f32 / total, allowed_color), (used, c.primary)];
-
-        let gap = 8.0;
-        let width = (ui.available_width() - 2.0 * gap) / 3.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            widgets::stat_tile(
-                ui,
-                width,
-                "Sessions",
-                &format!("{open} of {} on", bees.len()),
-                &sessions_detail,
-                None,
-            );
-            widgets::stat_tile(
-                ui,
-                width,
-                "Macros",
-                &format!("{running} running"),
-                &format!("{in_game} in Bee Swarm Simulator"),
-                None,
-            );
-            widgets::stat_tile(
-                ui,
-                width,
-                "Memory",
-                &format!("{} used", gigabytes(used_mb)),
-                &memory_detail,
-                Some(&memory_bar),
-            )
-            .on_hover_text(
-                "Light part: memory allowed to the bees (their limits added up). \
-                 Dark part: memory they use now.",
+        widgets::card_row(
+            ui,
+            "Memory",
+            "Light part: what the bees may use (their limits added up). Blue: what they use now.",
+            |ui| {
+                widgets::gauge(
+                    ui,
+                    160.0,
+                    &[(allowed_mb as f32 / total, allowed_color), (used, c.primary)],
+                );
+                let mut text = format!(
+                    "{} used · {} allowed",
+                    gigabytes(used_mb),
+                    gigabytes(allowed_mb)
+                );
+                if unlimited > 0 {
+                    text.push_str(&format!(" · {unlimited} unlimited"));
+                }
+                ui.label(RichText::new(text).color(c.text));
+            },
+        );
+        widgets::card_row(ui, "This PC", "", |ui| {
+            ui.label(
+                RichText::new(format!("{} of memory", gigabytes(self.total_ram_mb)))
+                    .color(c.text_secondary),
             );
         });
     }
 
-    /// One bee on the Hive page: name, macro, state, memory, activity and
-    /// an on/off switch.
+    /// One bee on the Hive page: name, Roblox account, activity, memory,
+    /// state and an on/off switch.
     fn bee_row(&self, ui: &mut egui::Ui, bee: &Bee, actions: &mut Vec<Action>) {
         let c = theme::colors(ui);
         let user = key(&bee.windows_user);
         let selected = self.selected.as_deref() == Some(user.as_str());
         let state = self.state(bee);
 
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 60.0), Sense::click());
-        let hover = ui
-            .ctx()
-            .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.12);
-        let on = ui
-            .ctx()
-            .animate_bool_with_time(response.id.with("sel"), selected, 0.2);
+        let (rect, response) = ui
+            .push_id(&user, |ui| widgets::row(ui, Sense::click(), selected))
+            .inner;
         let painter = ui.painter();
-        let fill = mix(mix(c.card, c.card_hover, hover), c.primary, on * 0.14);
-        painter.rect(
-            rect,
-            theme::CONTROL_RADIUS,
-            fill,
-            egui::Stroke::new(1.0, mix(Color32::TRANSPARENT, c.primary, on)),
-            egui::StrokeKind::Inside,
-        );
-
-        let w = rect.width();
-        let x = |fraction: f32| rect.left() + 16.0 + (w - 90.0) * fraction;
-        let top = rect.center().y - 9.0;
-        let bottom = rect.center().y + 10.0;
-        let clip = |from: f32, to: f32| {
-            egui::Rect::from_x_y_ranges(x(from)..=x(to) - 10.0, rect.y_range())
-        };
-        // Name and Roblox account.
-        let p = painter.with_clip_rect(clip(0.0, 0.22));
-        p.text(
-            pos2(x(0.0), top),
+        let name = painter.text(
+            pos2(rect.left() + 12.0, rect.center().y),
             Align2::LEFT_CENTER,
             &bee.windows_user,
-            FontId::new(14.5, theme::strong_family()),
-            c.text,
+            FontId::new(14.0, theme::strong_family()),
+            c.text_strong,
         );
-        let roblox = if bee.roblox.username.is_empty() {
-            "No Roblox account set".to_owned()
+        let detail = if bee.roblox.username.is_empty() {
+            bee.roblox.macro_kind.label().to_owned()
         } else {
-            bee.roblox.username.clone()
+            format!("{} · {}", bee.roblox.username, bee.roblox.macro_kind.label())
         };
-        p.text(
-            pos2(x(0.0), bottom),
+        let detail = painter.with_clip_rect(rect).text(
+            pos2(name.right() + 10.0, rect.center().y),
             Align2::LEFT_CENTER,
-            roblox,
-            FontId::proportional(12.0),
+            detail,
+            FontId::proportional(13.0),
             c.text_secondary,
         );
-        // Macro and resolution.
-        let p = painter.with_clip_rect(clip(0.22, 0.42));
-        p.text(
-            pos2(x(0.22), top),
-            Align2::LEFT_CENTER,
-            bee.roblox.macro_kind.label(),
-            FontId::proportional(13.5),
-            c.text,
+
+        // Controls, right to left, never over the name.
+        let mut area = rect;
+        area.min.x = detail.right().min(rect.center().x) + 16.0;
+        let mut right = widgets::row_controls(ui, area);
+        let ui = &mut right;
+        let mut on = state.is_on();
+        if widgets::toggle(ui, &mut on).changed() {
+            actions.push(Action::Select(bee.windows_user.clone()));
+            actions.push(if on {
+                Action::Start(bee.windows_user.clone())
+            } else {
+                Action::Stop(bee.windows_user.clone())
+            });
+        }
+        // Fixed-width slot so the columns line up from row to row.
+        ui.allocate_ui_with_layout(
+            vec2(84.0, 20.0),
+            Layout::left_to_right(Align::Center),
+            |ui| widgets::badge(ui, state.label(), state.color(c)),
         );
-        p.text(
-            pos2(x(0.22), bottom),
-            Align2::LEFT_CENTER,
-            format!("{} x {}", bee.width, bee.height),
-            FontId::proportional(12.0),
-            c.text_secondary,
-        );
-        // State badge.
-        widgets::paint_badge(
-            painter,
-            pos2(x(0.42), rect.center().y),
-            state.label(),
-            state.color(c),
-        );
-        // Memory gauge.
+        // Memory: "2.8 / 4 GB" and a small gauge.
         let (memory_text, fraction, color) = match self.agent_status(&bee.windows_user) {
             Some(status) if status.memory_limit_mb > 0 => {
-                let fraction =
-                    status.memory_used_mb as f32 / status.memory_limit_mb as f32;
+                let fraction = status.memory_used_mb as f32 / status.memory_limit_mb as f32;
                 let color = if fraction < 0.8 {
-                    c.primary
+                    c.primary_hover
                 } else if fraction < 0.95 {
                     c.warning
                 } else {
@@ -1547,7 +1548,7 @@ impl QueenbeeApp {
                 )
             }
             Some(status) => (
-                format!("{} · no limit", gigabytes(status.memory_used_mb)),
+                format!("{} used", gigabytes(status.memory_used_mb)),
                 0.0,
                 c.primary,
             ),
@@ -1559,53 +1560,19 @@ impl QueenbeeApp {
             None => ("No limit".into(), 0.0, c.primary),
         };
         let fraction = ui.ctx().animate_value_with_time(
-            response.id.with("mem"),
+            Id::unique(("memory", &user)),
             fraction.clamp(0.0, 1.0),
             0.5,
         );
-        painter.text(
-            pos2(x(0.60), top),
-            Align2::LEFT_CENTER,
-            memory_text,
-            FontId::proportional(12.5),
-            c.text,
+        widgets::gauge(ui, 70.0, &[(fraction, color)]);
+        ui.allocate_ui_with_layout(
+            vec2(86.0, 20.0),
+            Layout::right_to_left(Align::Center),
+            |ui| ui.label(RichText::new(memory_text).color(c.text)),
         );
-        let bar = egui::Rect::from_min_size(
-            pos2(x(0.60), bottom - 2.0),
-            vec2(((x(0.80) - x(0.60)) - 16.0).min(140.0), 5.0),
-        );
-        theme::paint_bar(painter, bar, &[(fraction, color)], c.track);
-        // Activity.
+        ui.add_space(10.0);
         let (activity, color) = self.activity(bee, c);
-        painter
-            .with_clip_rect(clip(0.80, 1.0))
-            .text(
-                pos2(x(0.80), rect.center().y),
-                Align2::LEFT_CENTER,
-                activity,
-                FontId::proportional(13.0),
-                color,
-            );
-        // On / off switch.
-        let mut on_switch = state.is_on();
-        let switch_rect = egui::Rect::from_center_size(
-            pos2(rect.right() - 36.0, rect.center().y),
-            vec2(40.0, 22.0),
-        );
-        // A detached child: drawing the switch must not move the row layout.
-        let mut switch_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(switch_rect)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        if widgets::toggle(&mut switch_ui, &mut on_switch).changed() {
-            actions.push(Action::Select(bee.windows_user.clone()));
-            actions.push(if on_switch {
-                Action::Start(bee.windows_user.clone())
-            } else {
-                Action::Stop(bee.windows_user.clone())
-            });
-        }
+        ui.add(egui::Label::new(RichText::new(activity).color(color)).truncate());
 
         if response.clicked() {
             actions.push(Action::Select(bee.windows_user.clone()));
@@ -1618,6 +1585,14 @@ impl QueenbeeApp {
     // ----- Bee -----
 
     fn bee_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let index = Page::Bee.index();
+        header(
+            ui,
+            "bee_sections",
+            &["Account", "Macro", "Session"],
+            &mut self.sub_page[index],
+        );
+        let section = self.sub_page[index];
         let Some(bee) = self.selected_bee().cloned() else {
             self.no_bee(ui, actions);
             return;
@@ -1644,110 +1619,142 @@ impl QueenbeeApp {
         let before = edit.bee.clone();
         let b = &mut edit.bee;
 
-        // Header: name, state, address.
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&b.windows_user).font(FontId::new(22.0, theme::strong_family())));
-            let (rect, _) = ui.allocate_exact_size(vec2(110.0, 24.0), Sense::hover());
-            widgets::paint_badge(
-                ui.painter(),
-                pos2(rect.left() + 4.0, rect.center().y),
-                state.label(),
-                state.color(c),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{}  ·  connects to {}", if b.managed { "Created by Queenbee" } else { "Existing account" }, b.host))
-                        .color(c.text_secondary),
+        rows(ui, |ui| match section {
+            0 => {
+                widgets::card_row(
+                    ui,
+                    "Windows account",
+                    &format!("Queenbee connects to it at {}", b.host),
+                    |ui| {
+                        let origin = if b.managed {
+                            "Created by Queenbee"
+                        } else {
+                            "Existing"
+                        };
+                        widgets::badge(ui, origin, c.text_secondary);
+                        ui.label(RichText::new(&b.windows_user).color(c.text_strong));
+                    },
                 );
-            });
-        });
-
-        widgets::section(ui, "Account");
-        widgets::card_row(ui, "Roblox account", "Just a reminder: Queenbee never logs into Roblox", |ui| {
-            theme::text_box(
-                ui,
-                TextEdit::singleline(&mut b.roblox.username)
-                    .hint_text("Username")
-                    .desired_width(220.0),
-            );
-        });
-        let password_detail = if has_password {
-            "Saved encrypted in the Windows Credential Manager"
-        } else {
-            "Missing: the session can't open without it"
-        };
-        widgets::card_row(ui, "Windows password", password_detail, |ui| {
-            if theme::button(ui, "Change…").clicked() {
-                actions.push(Action::Password(b.windows_user.clone()));
+                widgets::card_row(
+                    ui,
+                    "Roblox account",
+                    "Just a reminder: Queenbee never logs into Roblox",
+                    |ui| {
+                        theme::text_box(
+                            ui,
+                            TextEdit::singleline(&mut b.roblox.username)
+                                .hint_text("Username")
+                                .desired_width(220.0),
+                        );
+                    },
+                );
+                widgets::card_row(
+                    ui,
+                    "Windows password",
+                    "Saved encrypted in the Windows Credential Manager",
+                    |ui| {
+                        if theme::light_button(ui, "Change…", c.link).clicked() {
+                            actions.push(Action::Password(b.windows_user.clone()));
+                        }
+                        if has_password {
+                            widgets::badge(ui, "Saved", c.success);
+                        } else {
+                            widgets::badge(ui, "Missing", c.error);
+                        }
+                    },
+                );
+                widgets::card_row(ui, "Notes", "", |ui| {
+                    theme::text_box(
+                        ui,
+                        TextEdit::singleline(&mut b.roblox.notes)
+                            .hint_text("Anything to remember")
+                            .desired_width(300.0),
+                    );
+                });
+                widgets::card_row(
+                    ui,
+                    "Delete this bee",
+                    "Asks for administrator rights",
+                    |ui| {
+                        if theme::light_button(ui, "Delete…", c.error).clicked() {
+                            actions.push(Action::Delete(b.windows_user.clone()));
+                        }
+                    },
+                );
+            }
+            1 => {
+                widgets::card_row(ui, "Macro", "Changing it restarts the macro", |ui| {
+                    let mut index = MacroKind::ALL
+                        .iter()
+                        .position(|kind| *kind == b.roblox.macro_kind)
+                        .unwrap_or(0);
+                    egui::ComboBox::from_id_salt("bee_macro")
+                        .width(170.0)
+                        .selected_text(b.roblox.macro_kind.label())
+                        .show_ui(ui, |ui| {
+                            for (i, kind) in MacroKind::ALL.iter().enumerate() {
+                                ui.selectable_value(&mut index, i, kind.label());
+                            }
+                        });
+                    b.roblox.macro_kind = MacroKind::ALL[index];
+                });
+                widgets::card_row(ui, "Start the macro when the session opens", "", |ui| {
+                    widgets::toggle(ui, &mut b.start_macro);
+                });
+                widgets::card_row(
+                    ui,
+                    "Also open Bee Swarm Simulator",
+                    "For macros that don't open it themselves",
+                    |ui| {
+                        widgets::toggle(ui, &mut b.open_roblox);
+                    },
+                );
+            }
+            _ => {
+                widgets::card_row(
+                    ui,
+                    "Resolution",
+                    "Applies the next time the session opens",
+                    |ui| {
+                        egui::ComboBox::from_id_salt("bee_resolution")
+                            .width(140.0)
+                            .selected_text(format!("{} x {}", b.width, b.height))
+                            .show_ui(ui, |ui| {
+                                for (w, h) in RESOLUTIONS {
+                                    let current = b.width == w && b.height == h;
+                                    if ui.selectable_label(current, format!("{w} x {h}")).clicked()
+                                    {
+                                        (b.width, b.height) = (w, h);
+                                    }
+                                }
+                            });
+                    },
+                );
+                widgets::card_row(
+                    ui,
+                    "Memory limit",
+                    "Hard cap for the macro and Roblox together, applied live",
+                    |ui| memory_field(ui, &mut b.memory_limit_mb, total_ram),
+                );
+                widgets::card_row(
+                    ui,
+                    "Session window",
+                    "The macro needs it to see the game",
+                    |ui| {
+                        if theme::primary_button(ui, "Open").clicked() {
+                            actions.push(Action::OpenWindow(b.windows_user.clone()));
+                        }
+                        let (text, color) = match state {
+                            BeeState::Off => ("Closed", c.text_secondary),
+                            BeeState::NoWindow => ("Not shown", c.warning),
+                            BeeState::Opening => ("Opening", c.primary_hover),
+                            _ => ("Shown", c.success),
+                        };
+                        widgets::badge(ui, text, color);
+                    },
+                );
             }
         });
-
-        widgets::section(ui, "Macro");
-        widgets::card_row(ui, "Macro", "Changing it restarts the macro", |ui| {
-            let mut index = MacroKind::ALL
-                .iter()
-                .position(|kind| *kind == b.roblox.macro_kind)
-                .unwrap_or(0);
-            let labels: Vec<&str> = MacroKind::ALL.iter().map(|kind| kind.label()).collect();
-            if widgets::segmented(ui, Id::unique("bee_macro"), &labels, &mut index) {
-                b.roblox.macro_kind = MacroKind::ALL[index];
-            }
-        });
-        widgets::card_row(ui, "Start the macro when the session opens", "", |ui| {
-            widgets::toggle(ui, &mut b.start_macro);
-        });
-        widgets::card_row(ui, "Also open Bee Swarm Simulator", "For macros that don't open it themselves", |ui| {
-            widgets::toggle(ui, &mut b.open_roblox);
-        });
-
-        widgets::section(ui, "Session");
-        widgets::card_row(ui, "Resolution", "Applies the next time the session opens", |ui| {
-            let index = RESOLUTIONS
-                .iter()
-                .position(|&(w, h)| w == b.width && h == b.height);
-            let last = RESOLUTIONS.len() - 1;
-            if widgets::round_button(ui, icon::RIGHT, false, index != Some(last)).clicked() {
-                let next = index.map_or(0, |i| (i + 1).min(last));
-                (b.width, b.height) = RESOLUTIONS[next];
-            }
-            ui.add_sized(
-                vec2(90.0, 24.0),
-                egui::Label::new(RichText::new(format!("{} x {}", b.width, b.height)).strong()),
-            );
-            if widgets::round_button(ui, icon::LEFT, false, index != Some(0)).clicked() {
-                let previous = index.map_or(0, |i| i.saturating_sub(1));
-                (b.width, b.height) = RESOLUTIONS[previous];
-            }
-        });
-        widgets::card_row(
-            ui,
-            "Memory limit",
-            "Hard cap for the macro + Roblox, applied live",
-            |ui| memory_field(ui, &mut b.memory_limit_mb, total_ram),
-        );
-
-        widgets::section(ui, "Notes");
-        widgets::card_row(ui, "Notes", "", |ui| {
-            theme::text_box(
-                ui,
-                TextEdit::singleline(&mut b.roblox.notes)
-                    .hint_text("Anything to remember")
-                    .desired_width(300.0),
-            );
-        });
-
-        widgets::section(ui, "Danger zone");
-        widgets::card_row(
-            ui,
-            "Delete this bee",
-            "Asks for administrator rights",
-            |ui| {
-                if theme::button(ui, "Delete…").clicked() {
-                    actions.push(Action::Delete(b.windows_user.clone()));
-                }
-            },
-        );
-        ui.add_space(8.0);
 
         if edit.bee != before {
             edit.dirty_since = Some(Instant::now());
@@ -1758,25 +1765,28 @@ impl QueenbeeApp {
 
     fn macro_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let Some(bee) = self.selected_bee().cloned() else {
+            header(ui, "macro_none", &["Macro"], &mut 0);
             self.no_bee(ui, actions);
             return;
         };
         let c = theme::colors(ui);
         if bee.roblox.macro_kind == MacroKind::Revolution {
-            ui.label(RichText::new("Revolution Macro").font(FontId::new(20.0, theme::strong_family())));
+            header(ui, "macro_revolution", &["Revolution Macro"], &mut 0);
+            let state = self.state(&bee);
             widgets::card_row(
                 ui,
-                "Its settings live in its own window",
-                "And in your Revolution account: Queenbee can't edit them from here",
+                "Revolution Macro",
+                "Its settings live in its own window and in your Revolution account",
                 |ui| {
-                    if theme::primary_button(ui, "Show the session").clicked() {
+                    if theme::primary_button(ui, "Open").clicked() {
                         actions.push(Action::OpenWindow(bee.windows_user.clone()));
                     }
+                    if state == BeeState::Running {
+                        widgets::badge(ui, "Running", c.success);
+                    } else {
+                        widgets::badge(ui, "Offline", c.text_secondary);
+                    }
                 },
-            );
-            ui.label(
-                RichText::new("The macro keeps running while you change them.")
-                    .color(c.text_secondary),
             );
             return;
         }
@@ -1791,42 +1801,24 @@ impl QueenbeeApp {
         let Some(editor) = &mut self.natro else {
             return;
         };
+        let labels: Vec<&str> = editor.sections.iter().map(String::as_str).collect();
+        let labels = if labels.is_empty() {
+            vec!["Natro Macro"]
+        } else {
+            labels
+        };
+        header(ui, "natro_sections", &labels, &mut editor.section);
 
-        // Header: title, search, section arrows.
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Natro settings").font(FontId::new(20.0, theme::strong_family())));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let count = editor.sections.len();
-                if widgets::round_button(ui, icon::RIGHT, false, editor.section + 1 < count).clicked() {
-                    editor.section += 1;
-                }
-                if widgets::round_button(ui, icon::LEFT, false, editor.section > 0).clicked() {
-                    editor.section -= 1;
-                }
-                let searching = editor.search.is_some();
-                if widgets::round_button(ui, icon::SEARCH, true, true)
-                    .on_hover_text("Search a setting")
-                    .clicked()
-                {
-                    editor.search = if searching { None } else { Some(String::new()) };
-                }
-                if widgets::round_button(ui, icon::FOLDER, false, true)
-                    .on_hover_text("Backups of these settings")
-                    .clicked()
-                {
-                    actions.push(Action::OpenFolder(shared::backups_dir(&bee.windows_user)));
-                }
-            });
-        });
-
-        let rows = match &mut editor.rows {
+        let settings = match &mut editor.rows {
             Ok(rows) => rows,
             Err(error) => {
                 widgets::card_row(
                     ui,
                     "No Natro settings yet",
-                    "Start this bee once: Natro creates them the first time it runs",
-                    |_| {},
+                    "Natro creates them the first time it runs",
+                    |ui| {
+                        widgets::badge(ui, "Start this bee once", c.text_secondary);
+                    },
                 );
                 // Any other problem (unreadable file…) is worth showing.
                 if !error.contains("doesn't exist yet") {
@@ -1836,184 +1828,204 @@ impl QueenbeeApp {
             }
         };
 
-        // Pending changes.
-        let changed = rows.iter().filter(|row| row.setting.value != row.original).count();
-        if changed > 0 {
-            theme::info_bar(
-                ui,
-                &format!("{changed} change(s). Natro reads its settings when it starts: applying restarts it."),
-                |ui| {
+        // Settings file: changes, backups, apply.
+        let changed = settings
+            .iter()
+            .filter(|row| row.setting.value != row.original)
+            .count();
+        widgets::card_row(
+            ui,
+            "Settings file",
+            "Natro reads its settings when it starts: applying restarts it. A backup is kept.",
+            |ui| {
+                if changed > 0 {
                     if theme::primary_button(ui, "Apply").clicked() {
                         actions.push(Action::ApplyNatro);
                     }
-                    if theme::button(ui, "Undo").clicked() {
+                    if theme::subtle_button(ui, "Undo").clicked() {
                         actions.push(Action::UndoNatro);
                     }
-                },
-            );
-        }
-
-        // Search box, or the section pills.
-        let filter = if let Some(search) = &mut editor.search {
-            let field = theme::text_box(
-                ui,
-                TextEdit::singleline(search)
-                    .hint_text("Search every section")
-                    .desired_width(f32::INFINITY),
-            );
-            if search.is_empty() {
-                field.request_focus();
-            }
-            Some(search.to_lowercase())
-        } else {
-            let labels: Vec<&str> = editor.sections.iter().map(String::as_str).collect();
-            egui::ScrollArea::horizontal()
-                .id_salt("natro_sections")
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    widgets::segmented(ui, Id::unique("natro_sections"), &labels, &mut editor.section);
-                });
-            None
-        };
-        let section = editor.sections.get(editor.section).cloned().unwrap_or_default();
-
-        for (index, row) in rows.iter_mut().enumerate() {
-            let visible = match &filter {
-                Some(filter) => {
-                    filter.is_empty()
-                        || row.setting.key.to_lowercase().contains(filter)
-                        || row.setting.section.to_lowercase().contains(filter)
+                    widgets::badge(ui, &format!("{changed} changed"), c.warning);
+                } else {
+                    widgets::badge(ui, "Saved", c.success);
                 }
-                None => row.setting.section == section,
-            };
-            if !visible {
-                continue;
-            }
-            let is_changed = row.setting.value != row.original;
-            let label = if is_changed {
-                format!("{}  •", row.setting.key)
-            } else {
-                row.setting.key.clone()
-            };
-            let detail = if filter.is_some() { row.setting.section.as_str() } else { "" };
-            ui.push_id(index, |ui| {
-                widgets::card_row(ui, &label, detail, |ui| {
-                    if row.switch {
-                        let mut on = row.setting.value.trim() == "1";
-                        if widgets::toggle(ui, &mut on).changed() {
-                            row.setting.value = if on { "1" } else { "0" }.into();
+                if theme::subtle_button(ui, "Backups").clicked() {
+                    actions.push(Action::OpenFolder(shared::backups_dir(&bee.windows_user)));
+                }
+            },
+        );
+        widgets::card_row(ui, "Search", "Looks in every section", |ui| {
+            theme::text_box(
+                ui,
+                TextEdit::singleline(&mut editor.search)
+                    .hint_text("Setting name")
+                    .desired_width(240.0),
+            );
+        });
+
+        let filter = editor.search.trim().to_lowercase();
+        let section = editor
+            .sections
+            .get(editor.section)
+            .cloned()
+            .unwrap_or_default();
+        rows(ui, |ui| {
+            for (index, row) in settings.iter_mut().enumerate() {
+                let visible = if filter.is_empty() {
+                    row.setting.section == section
+                } else {
+                    row.setting.key.to_lowercase().contains(&filter)
+                };
+                if !visible {
+                    continue;
+                }
+                let label = if row.setting.value != row.original {
+                    format!("{}  •", row.setting.key)
+                } else {
+                    row.setting.key.clone()
+                };
+                let help = if filter.is_empty() {
+                    String::new()
+                } else {
+                    format!("In {}", row.setting.section)
+                };
+                ui.push_id(index, |ui| {
+                    widgets::card_row(ui, &label, &help, |ui| {
+                        if row.switch {
+                            let mut on = row.setting.value.trim() == "1";
+                            if widgets::toggle(ui, &mut on).changed() {
+                                row.setting.value = if on { "1" } else { "0" }.into();
+                            }
+                        } else {
+                            theme::text_box(
+                                ui,
+                                TextEdit::singleline(&mut row.setting.value).desired_width(260.0),
+                            );
                         }
-                    } else {
-                        theme::text_box(
-                            ui,
-                            TextEdit::singleline(&mut row.setting.value).desired_width(260.0),
-                        );
-                    }
+                    });
                 });
-            });
-        }
-        ui.add_space(8.0);
+            }
+        });
     }
 
     // ----- System -----
 
     fn system_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let index = Page::System.index();
+        header(
+            ui,
+            "system_sections",
+            &["Macros", "Remote Desktop", "Folders"],
+            &mut self.sub_page[index],
+        );
+        let section = self.sub_page[index];
         let c = theme::colors(ui);
-        let path_text = |path: &Option<PathBuf>| {
-            path.as_ref()
-                .map_or("Not set".to_owned(), |p| p.display().to_string())
+        let path_label = |ui: &mut egui::Ui, path: &Option<PathBuf>| match path {
+            Some(path) => {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(path.display().to_string()).color(c.text_secondary),
+                    )
+                    .truncate(),
+                );
+            }
+            None => {
+                widgets::badge(ui, "Not set", c.warning);
+            }
         };
 
-        widgets::section(ui, "Macros");
-        widgets::card_row(
-            ui,
-            "Natro Macro folder",
-            &path_text(&self.config.general.natro_folder),
-            |ui| {
-                if theme::button(ui, "Browse…").clicked() {
-                    actions.push(Action::BrowseNatro);
-                }
-                if ui.link("Download").clicked() {
-                    shell::open_url(NATRO_DOWNLOAD_URL);
-                }
-            },
-        );
-        widgets::card_row(
-            ui,
-            "Revolution Macro",
-            &path_text(&self.config.general.revolution_exe),
-            |ui| {
-                if theme::button(ui, "Browse…").clicked() {
-                    actions.push(Action::BrowseRevolution);
-                }
-            },
-        );
-
-        widgets::section(ui, "Remote Desktop");
-        let (state, color) = if self.rdpwrapkit.is_ready() {
-            ("Active", c.success)
-        } else if self.rdpwrapkit.is_installed() {
-            ("Service stopped", c.warning)
-        } else {
-            ("Not installed", c.error)
-        };
-        widgets::card_row(
-            ui,
-            "RDPWrapKit",
-            "Lets Windows Home open several sessions at once",
-            |ui| {
-                if !self.rdpwrapkit.is_ready() {
-                    let label = if self.rdpwrapkit.is_installed() { "Repair" } else { "Install" };
-                    if theme::primary_button(ui, label).clicked() {
-                        actions.push(Action::InstallRdpWrapKit);
+        rows(ui, |ui| match section {
+            0 => {
+                widgets::card_row(
+                    ui,
+                    "Natro Macro",
+                    "The folder you extracted from Natro's zip (it contains START.bat)",
+                    |ui| {
+                        if theme::light_button(ui, "Browse…", c.link).clicked() {
+                            actions.push(Action::BrowseNatro);
+                        }
+                        if theme::subtle_button(ui, "Download").clicked() {
+                            shell::open_url(NATRO_DOWNLOAD_URL);
+                        }
+                        path_label(ui, &self.config.general.natro_folder);
+                    },
+                );
+                widgets::card_row(ui, "Revolution Macro", "RevolutionMacro.exe", |ui| {
+                    if theme::light_button(ui, "Browse…", c.link).clicked() {
+                        actions.push(Action::BrowseRevolution);
                     }
+                    path_label(ui, &self.config.general.revolution_exe);
+                });
+            }
+            1 => {
+                widgets::card_row(
+                    ui,
+                    "RDPWrapKit",
+                    "Lets Windows Home open several sessions at once",
+                    |ui| {
+                        if !self.rdpwrapkit.is_ready() {
+                            let label = if self.rdpwrapkit.is_installed() {
+                                "Repair"
+                            } else {
+                                "Install"
+                            };
+                            if theme::primary_button(ui, label).clicked() {
+                                actions.push(Action::InstallRdpWrapKit);
+                            }
+                        }
+                        let (text, color) = if self.rdpwrapkit.is_ready() {
+                            ("Active", c.success)
+                        } else if self.rdpwrapkit.is_installed() {
+                            ("Service stopped", c.warning)
+                        } else {
+                            ("Not installed", c.error)
+                        };
+                        widgets::badge(ui, text, color).on_hover_text(self.rdpwrapkit.details());
+                    },
+                );
+                widgets::card_row(ui, "Remote Desktop port", "", |ui| {
+                    ui.label(
+                        RichText::new(self.rdpwrapkit.rdp_port.to_string())
+                            .color(c.text_secondary),
+                    );
+                });
+                widgets::card_row(
+                    ui,
+                    "Minimized windows keep drawing",
+                    "So a minimized bee never goes blind",
+                    |ui| {
+                        widgets::badge(ui, "On", c.success);
+                    },
+                );
+            }
+            _ => {
+                if let Ok(dir) = config::app_dir() {
+                    widgets::card_row(ui, "Queenbee settings", "", |ui| {
+                        if theme::light_button(ui, "Open", c.link).clicked() {
+                            actions.push(Action::OpenFolder(dir.clone()));
+                        }
+                        ui.label(
+                            RichText::new(dir.display().to_string()).color(c.text_secondary),
+                        );
+                    });
                 }
-                ui.label(RichText::new(state).color(color))
-                    .on_hover_text(self.rdpwrapkit.details());
-            },
-        );
-        widgets::card_row(ui, "Remote Desktop port", "", |ui| {
-            ui.label(RichText::new(self.rdpwrapkit.rdp_port.to_string()).color(c.text_secondary));
+                let shared_dir = shared::root();
+                widgets::card_row(
+                    ui,
+                    "Shared with the bees",
+                    "Agent, macro copies, plans and backups",
+                    |ui| {
+                        if theme::light_button(ui, "Open", c.link).clicked() {
+                            actions.push(Action::OpenFolder(shared_dir.clone()));
+                        }
+                        ui.label(
+                            RichText::new(shared_dir.display().to_string())
+                                .color(c.text_secondary),
+                        );
+                    },
+                );
+            }
         });
-        widgets::card_row(
-            ui,
-            "Minimized windows keep drawing",
-            "So a minimized bee never goes blind",
-            |ui| {
-                ui.label(RichText::new("On").color(c.success));
-            },
-        );
-
-        widgets::section(ui, "Folders");
-        if let Ok(dir) = config::app_dir() {
-            widgets::card_row(ui, "Queenbee settings", &dir.display().to_string(), |ui| {
-                if theme::button(ui, "Open").clicked() {
-                    actions.push(Action::OpenFolder(dir.clone()));
-                }
-            });
-        }
-        let shared_dir = shared::root();
-        widgets::card_row(
-            ui,
-            "Shared with the bees",
-            &shared_dir.display().to_string(),
-            |ui| {
-                if theme::button(ui, "Open").clicked() {
-                    actions.push(Action::OpenFolder(shared_dir.clone()));
-                }
-            },
-        );
-
-        widgets::section(ui, "This PC");
-        widgets::card_row(
-            ui,
-            "Memory",
-            "Give each bee a limit so they all fit",
-            |ui| {
-                ui.label(RichText::new(gigabytes(self.total_ram_mb)).color(c.text_secondary));
-            },
-        );
-        ui.add_space(8.0);
     }
 
     // =====================================================================
@@ -2316,6 +2328,65 @@ impl QueenbeeApp {
 
 // ----- Small helpers -----
 
+/// Top of a page: section pills on the left, ‹ › on the right.
+fn header(ui: &mut egui::Ui, id: &str, labels: &[&str], selected: &mut usize) {
+    ui.horizontal(|ui| {
+        let arrows = 2.0 * widgets::SMALL + 6.0 + 12.0;
+        let pills = (ui.available_width() - arrows).max(0.0);
+        ui.allocate_ui_with_layout(
+            vec2(pills, 30.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt(id)
+                    .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        widgets::segmented(ui, Id::unique(id), labels, selected);
+                    });
+            },
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let count = labels.len();
+            if widgets::round_button(ui, icon::RIGHT, false, *selected + 1 < count).clicked() {
+                *selected += 1;
+            }
+            if widgets::round_button(ui, icon::LEFT, false, *selected > 0).clicked() {
+                *selected -= 1;
+            }
+        });
+    });
+    ui.add_space(3.0);
+}
+
+/// Scrolling list of rows filling the rest of the page.
+fn rows(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            content(ui);
+        });
+}
+
+/// What the side bar shows for a bee: "B1" for bot1, "MA" for main.
+fn short_name(name: &str) -> String {
+    let digits: String = name
+        .chars()
+        .rev()
+        .take_while(char::is_ascii_digit)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let letters = name.chars().filter(|c| c.is_alphabetic());
+    if !digits.is_empty() && digits.len() <= 2 {
+        letters.take(1).collect::<String>().to_uppercase() + &digits
+    } else {
+        letters.take(2).collect::<String>().to_uppercase()
+    }
+}
+
 /// Natro on/off settings: value 0 or 1, and a name that reads like a check
 /// box ("…Check", "Enable…", "Always…").
 fn looks_like_switch(setting: &Setting) -> bool {
@@ -2433,56 +2504,42 @@ impl eframe::App for QueenbeeApp {
 
         egui::Panel::top("tabs")
             .frame(frame(Margin {
-                left: 10,
-                right: 12,
-                top: 8,
-                bottom: 6,
+                left: 6,
+                right: 8,
+                top: 0,
+                bottom: 0,
             }))
+            .exact_size(38.0)
             .show_separator_line(false)
             .show(ui, |ui| self.tab_bar(ui, &mut actions));
         egui::Panel::bottom("bar")
             .frame(frame(Margin {
-                left: 10,
-                right: 10,
+                left: 8,
+                right: 8,
                 top: 6,
-                bottom: 10,
+                bottom: 7,
             }))
             .show_separator_line(false)
             .show(ui, |ui| self.bottom_bar(ui, &mut actions));
         egui::Panel::left("sidebar")
             .frame(frame(Margin {
-                left: 10,
-                right: 4,
-                top: 4,
-                bottom: 4,
+                left: 0,
+                right: 0,
+                top: 8,
+                bottom: 8,
             }))
-            .exact_size(150.0)
+            .exact_size(58.0)
             .resizable(false)
             .show_separator_line(false)
             .show(ui, |ui| self.sidebar(ui, &mut actions));
         egui::CentralPanel::default()
-            .frame(frame(Margin {
-                left: 4,
-                right: 10,
-                top: 4,
-                bottom: 0,
-            }))
+            .frame(egui::Frame::new().inner_margin(Margin::same(8)))
             .show(ui, |ui| {
-                // The page sits in a slightly lighter rounded panel.
-                egui::Frame::new()
-                    .fill(c.surface)
-                    .stroke(egui::Stroke::new(1.0, c.border))
-                    .corner_radius(theme::BOX_RADIUS)
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_min_size(ui.available_size());
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 6.0;
-                                self.page(ui, &mut actions);
-                            });
-                    });
+                // The page sits on a navy gradient.
+                let page = ui.max_rect().expand(8.0);
+                theme::paint_page(ui.painter(), page);
+                ui.spacing_mut().item_spacing.y = 5.0;
+                self.page(ui, &mut actions);
             });
 
         let ctx = ui.ctx().clone();
