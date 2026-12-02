@@ -11,6 +11,7 @@
 //! 7. keeps the session light: only Roblox and the macro (`light.rs`).
 
 use std::path::Path;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -55,6 +56,8 @@ pub fn run() -> anyhow::Result<()> {
         wanted: false,
         last_start: None,
         message: "Agent started.".into(),
+        roblox_install: None,
+        after_install: AfterInstall::default(),
     };
     agent.apply_plan_limit();
     agent.on_session_start();
@@ -62,6 +65,7 @@ pub fn run() -> anyhow::Result<()> {
     let mut lightened_again = false;
 
     loop {
+        agent.watch_install();
         if !lightened_again && started.elapsed() >= LIGHTEN_AGAIN_AFTER {
             lightened_again = true;
             agent.lighten();
@@ -87,6 +91,18 @@ struct Agent {
     /// When the macro was last started, to avoid restarting it in a loop.
     last_start: Option<Instant>,
     message: String,
+    /// Roblox being installed for this account, in a background thread so
+    /// the agent keeps reporting and obeying meanwhile.
+    roblox_install: Option<JoinHandle<anyhow::Result<()>>>,
+    /// What to do once that install is done.
+    after_install: AfterInstall,
+}
+
+/// What waits for Roblox to be installed.
+#[derive(Default)]
+struct AfterInstall {
+    open_roblox: bool,
+    start_macro: bool,
 }
 
 impl Agent {
@@ -123,23 +139,67 @@ impl Agent {
     fn on_session_start(&mut self) {
         self.lighten();
         let Some(plan) = self.plan() else { return };
-        if (plan.start_macro || plan.open_roblox)
-            && let Err(e) = ensure_roblox_installed()
-        {
-            self.message = format!("Roblox install failed: {e:#}");
+        if (plan.start_macro || plan.open_roblox) && !roblox_installed() {
+            // Takes a minute or two: done in the background, the rest waits.
+            self.message = "Installing Roblox for this account (1-2 minutes)…".into();
+            self.after_install = AfterInstall {
+                open_roblox: plan.open_roblox,
+                start_macro: plan.start_macro,
+            };
+            self.roblox_install = Some(std::thread::spawn(install_roblox));
+            return;
         }
-        if plan.open_roblox
-            && let Err(e) = self.bee_job.open_url(BEE_SWARM_LINK)
-        {
-            self.message = format!("Cannot open Bee Swarm Simulator: {e:#}");
+        if plan.open_roblox {
+            self.open_bee_swarm();
         }
         if plan.start_macro {
             self.start_macro();
         }
     }
 
+    fn installing_roblox(&self) -> bool {
+        self.roblox_install.is_some()
+    }
+
+    /// When the Roblox install finishes: does what was waiting for it.
+    fn watch_install(&mut self) {
+        if !self
+            .roblox_install
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
+            return;
+        }
+        let Some(install) = self.roblox_install.take() else {
+            return;
+        };
+        let after = std::mem::take(&mut self.after_install);
+        match install.join() {
+            Ok(Ok(())) => {
+                self.message = "Roblox installed.".into();
+                if after.open_roblox {
+                    self.open_bee_swarm();
+                }
+                if after.start_macro {
+                    self.start_macro();
+                }
+            }
+            Ok(Err(e)) => self.message = format!("Roblox install failed: {e:#}"),
+            Err(_) => self.message = "Roblox install failed unexpectedly.".into(),
+        }
+    }
+
+    fn open_bee_swarm(&mut self) {
+        if let Err(e) = self.bee_job.open_url(BEE_SWARM_LINK) {
+            self.message = format!("Cannot open Bee Swarm Simulator: {e:#}");
+        }
+    }
+
     fn obey(&mut self, command: AgentCommand) {
         match command {
+            AgentCommand::StartMacro | AgentCommand::RestartMacro if self.installing_roblox() => {
+                self.after_install.start_macro = true;
+            }
             AgentCommand::StartMacro => {
                 if !self.macro_running() {
                     self.start_macro();
@@ -150,6 +210,7 @@ impl Agent {
                 self.start_macro();
             }
             AgentCommand::StopMacro => {
+                self.after_install.start_macro = false;
                 self.stop_macro();
                 self.message = "Macro stopped.".into();
             }
@@ -228,22 +289,9 @@ impl Agent {
     }
 }
 
-/// Roblox installs per account. If this account doesn't have it yet,
-/// download and run the official installer (no admin rights needed).
-fn ensure_roblox_installed() -> anyhow::Result<()> {
-    if roblox_installed() {
-        return Ok(());
-    }
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    shared::write_status(
-        &user,
-        &AgentStatus {
-            updated: shared::now_seconds(),
-            message: "Installing Roblox for this account…".into(),
-            ..Default::default()
-        },
-    );
-
+/// Roblox installs per account: download and run the official installer
+/// for this account (no admin rights needed). Blocking: run it in a thread.
+fn install_roblox() -> anyhow::Result<()> {
     let installer = std::env::temp_dir().join("RobloxPlayerInstaller.exe");
     let mut response = crate::rdpwrapkit::http_agent()
         .get(ROBLOX_INSTALLER_URL)
