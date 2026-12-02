@@ -38,6 +38,8 @@ pub mod icon {
     pub const RIGHT: &str = "\u{E76C}";
     pub const WINDOW: &str = "\u{E8A7}"; // OpenInNewWindow
     pub const REFRESH: &str = "\u{E72C}";
+    pub const UP: &str = "\u{E70E}";
+    pub const DOWN: &str = "\u{E70D}";
 }
 
 /// Draws `icon` centered at `center`.
@@ -152,6 +154,67 @@ pub fn side_button(
         );
     }
     hand(response, true)
+}
+
+/// An item of the side list.
+pub struct SideItem {
+    pub label: String,
+    /// Small colored dot on the right (state of the bee).
+    pub dot: Option<Color32>,
+}
+
+/// List of names; the selected one sits on a blue pill that glides to the
+/// item you click. Returns the clicked item.
+pub fn side_list(ui: &mut Ui, id: Id, items: &[SideItem], selected: Option<usize>) -> Option<usize> {
+    let c = theme::colors(ui);
+    let height = 28.0;
+    let width = ui.available_width();
+    let origin = ui.cursor().min;
+    let mut clicked = None;
+
+    if let Some(index) = selected {
+        let y = ui
+            .ctx()
+            .animate_value_with_time(id.with("pill"), index as f32 * height, SLIDE);
+        let pill = Rect::from_min_size(origin + vec2(0.0, y), vec2(width, height));
+        ui.painter().rect_filled(pill, CONTROL_RADIUS, c.primary);
+    }
+    for (index, item) in items.iter().enumerate() {
+        let rect = Rect::from_min_size(
+            origin + vec2(0.0, index as f32 * height),
+            vec2(width, height),
+        );
+        let response = hand(ui.interact(rect, id.with(index), Sense::click()), true);
+        let is_selected = selected == Some(index);
+        let on = ui
+            .ctx()
+            .animate_bool_with_time(id.with(("on", index)), is_selected, SLIDE);
+        let hover = hover_fade(ui, &response);
+        let painter = ui.painter();
+        if !is_selected && hover > 0.0 {
+            painter.rect_filled(rect, CONTROL_RADIUS, c.button.gamma_multiply(hover));
+        }
+        let color = mix(mix(c.text_secondary, c.text, hover), c.on_primary, on);
+        let font = if is_selected {
+            FontId::new(15.0, theme::strong_family())
+        } else {
+            FontId::proportional(15.0)
+        };
+        painter.text(rect.center(), Align2::CENTER_CENTER, &item.label, font, color);
+        if let Some(dot) = item.dot {
+            painter.circle(
+                pos2(rect.right() - 12.0, rect.center().y),
+                3.5,
+                dot,
+                Stroke::new(1.5, mix(c.background, c.primary, on)),
+            );
+        }
+        if response.clicked() {
+            clicked = Some(index);
+        }
+    }
+    ui.allocate_exact_size(vec2(width, height * items.len() as f32), Sense::hover());
+    clicked
 }
 
 // ---------------------------------------------------------------------------
@@ -279,8 +342,8 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     );
     let knob = pos2(x, rect.center().y);
     painter.circle_filled(knob, radius, Color32::WHITE);
-    // A dark dot in the knob when off (like a power ring).
-    painter.circle_filled(knob, 3.0 * (1.0 - t), track);
+    // A dot in the middle of the knob, in the track's color.
+    painter.circle_filled(knob, 3.5, track);
     hand(response, true)
 }
 
@@ -488,62 +551,103 @@ pub fn gauge(ui: &mut Ui, width: f32, segments: &[(f32, Color32)]) {
     theme::paint_bar(ui.painter(), rect, segments, c.track);
 }
 
-/// Slider: a rounded track filled in blue up to the value, and a white
-/// knob that grows a little under the mouse. Click or drag anywhere on it.
-/// Returns `true` when the value changed.
-pub fn slider(
-    ui: &mut Ui,
-    value: &mut f32,
-    range: std::ops::RangeInclusive<f32>,
-    step: f32,
-    width: f32,
-) -> bool {
+/// Number box with small up / down arrows on its right ("30 ⌃⌄").
+/// Returns +1 or -1 when an arrow is clicked, 0 otherwise.
+pub fn stepper(ui: &mut Ui, width: f32, text: &str, can_down: bool, can_up: bool) -> i32 {
     let c = theme::colors(ui);
-    let (min, max) = (*range.start(), *range.end());
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click_and_drag());
-    let knob_radius = 8.0;
-    let left = rect.left() + knob_radius;
-    let right = rect.right() - knob_radius;
-
-    let mut changed = false;
-    if let Some(pointer) = response.interact_pointer_pos() {
-        let t = ((pointer.x - left) / (right - left)).clamp(0.0, 1.0);
-        let new = ((min + t * (max - min)) / step).round() * step;
-        let new = new.clamp(min, max);
-        if new != *value {
-            *value = new;
-            changed = true;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+    ui.painter().rect(
+        rect,
+        CONTROL_RADIUS,
+        c.button,
+        Stroke::new(1.0, c.button_border),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        pos2(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(14.0),
+        if can_down || can_up { c.text } else { c.text_secondary },
+    );
+    let arrows_x = rect.right() - 11.0;
+    ui.painter().vline(
+        arrows_x - 11.0,
+        (rect.top() + 6.0)..=(rect.bottom() - 6.0),
+        Stroke::new(1.0, c.button_border),
+    );
+    let mut step = 0;
+    for (up, enabled) in [(true, can_up), (false, can_down)] {
+        let center = pos2(arrows_x, rect.center().y + if up { -7.0 } else { 7.0 });
+        let area = Rect::from_center_size(center, vec2(22.0, 15.0));
+        let sense = if enabled { Sense::click() } else { Sense::hover() };
+        let arrow = hand(ui.interact(area, response.id.with(up), sense), enabled);
+        let hover = if enabled { hover_fade(ui, &arrow) } else { 0.0 };
+        let color = if enabled {
+            mix(c.text_secondary, c.text_strong, hover)
+        } else {
+            c.text_secondary.gamma_multiply(0.35)
+        };
+        paint_icon(ui.painter(), center, if up { icon::UP } else { icon::DOWN }, 8.0, color);
+        if arrow.clicked() {
+            step = if up { 1 } else { -1 };
         }
     }
+    step
+}
 
-    let target = if max > min {
-        ((*value - min) / (max - min)).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    // While dragging, follow the mouse exactly; otherwise glide.
-    let t = if response.dragged() {
-        target
-    } else {
-        ui.ctx()
-            .animate_value_with_time(response.id.with("t"), target, 0.15)
-    };
-    let hover = hover_fade(ui, &response).max(if response.dragged() { 1.0 } else { 0.0 });
-    let track = Rect::from_min_max(
-        pos2(left, rect.center().y - 3.0),
-        pos2(right, rect.center().y + 3.0),
-    );
+/// Bordered table: a header row, then rows whose first cell names the row.
+/// `weights` gives the relative width of each column.
+pub fn table(ui: &mut Ui, weights: &[f32], header: &[&str], rows: &[Vec<(String, Color32)>]) {
+    let c = theme::colors(ui);
+    let header_height = 32.0;
+    let row_height = 34.0;
+    let height = header_height + row_height * rows.len() as f32;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let painter = ui.painter();
-    theme::paint_bar(painter, track, &[(t, c.primary)], c.track);
-    let knob = pos2(egui::lerp(left..=right, t), rect.center().y);
-    painter.circle(
-        knob,
-        knob_radius + hover * 1.5,
-        Color32::WHITE,
-        Stroke::new(2.0, c.primary),
-    );
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    let line = Stroke::new(1.0, c.divider);
+    painter.rect(rect, CONTROL_RADIUS, c.card, line, StrokeKind::Inside);
+
+    // Left edge of each column, and the right edge of the last one.
+    let total: f32 = weights.iter().sum();
+    let mut edges = vec![rect.left()];
+    for weight in weights {
+        let last = edges[edges.len() - 1];
+        edges.push(last + rect.width() * weight / total);
     }
-    changed
+    for x in &edges[1..edges.len() - 1] {
+        painter.vline(*x, rect.y_range(), line);
+    }
+    for i in 0..rows.len() {
+        painter.hline(rect.x_range(), rect.top() + header_height + row_height * i as f32, line);
+    }
+    let cell = |column: usize, top: f32, height: f32, text: &str, font: FontId, color: Color32| {
+        let clip = Rect::from_min_max(
+            pos2(edges[column], top),
+            pos2(edges[column + 1] - 6.0, top + height),
+        );
+        painter.with_clip_rect(clip).text(
+            pos2(edges[column] + 12.0, top + height / 2.0),
+            Align2::LEFT_CENTER,
+            text,
+            font,
+            color,
+        );
+    };
+    for (column, title) in header.iter().enumerate().take(weights.len()) {
+        cell(
+            column,
+            rect.top(),
+            header_height,
+            title,
+            FontId::new(12.5, theme::strong_family()),
+            c.text_strong,
+        );
+    }
+    for (i, row) in rows.iter().enumerate() {
+        let top = rect.top() + header_height + row_height * i as f32;
+        for (column, (text, color)) in row.iter().enumerate().take(weights.len()) {
+            cell(column, top, row_height, text, FontId::proportional(13.5), *color);
+        }
+    }
 }

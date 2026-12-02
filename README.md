@@ -26,7 +26,7 @@ manages their sessions and gives you a single control point.
 - **RDPWrapKit**: detection and guided install (GitHub download checked with
   SHA-256, admin rights only for the installer).
 - **Interface**: tabs (Hive, Bee, Macro, System) with section pills, the bees
-  as round buttons in a side bar, a Start (F1) / Pause (F2) / Stop (F3) bar for
+  in a side list, a Start (F1) / Pause (F2) / Stop (F3) bar for
   the selected bee, settings saved as you change them, animated switches,
   pills and gauges.
 - Light or dark like Windows.
@@ -50,7 +50,8 @@ cargo test -- --ignored    # + real Credential Manager and real download
 
 `QUEENBEE_CONFIG=C:\path\test.toml` makes Queenbee use another configuration.
 In debug builds, `QUEENBEE_DEMO=1` fakes running sessions to preview the interface,
-and `QUEENBEE_PAGE=bee|macro|system|new` opens on that tab (or the New bee dialog).
+and `QUEENBEE_PAGE=bee|macro|system|new` opens on that tab (`bee:2` on its third
+section) or on the New bee dialog.
 
 ## Security
 
