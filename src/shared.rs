@@ -56,6 +56,11 @@ pub fn backups_dir(user: &str) -> PathBuf {
     bee_dir(user).join("backups")
 }
 
+/// Folder every bee and your PC can read and write, to pass files around.
+pub fn drop_dir() -> PathBuf {
+    root().join("Drop")
+}
+
 fn plan_path(user: &str) -> PathBuf {
     bee_dir(user).join("plan.toml")
 }
@@ -117,6 +122,10 @@ pub fn prepare_bee(bee: &Bee, general: &General) -> anyhow::Result<()> {
         // Everything created inside later inherits these rights.
         grant_modify(&dir, user)?;
     }
+
+    let drop = drop_dir();
+    std::fs::create_dir_all(&drop).context("cannot create the Drop folder")?;
+    grant_modify(&drop, user)?;
 
     match bee.roblox.macro_kind {
         MacroKind::Natro => {

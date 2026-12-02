@@ -138,6 +138,11 @@ impl Agent {
 
     fn on_session_start(&mut self) {
         self.lighten();
+        light::drop_shortcut();
+        if Plan::read(&self.user).is_ok_and(|plan| plan.light_session) {
+            // Slow and nothing waits for it: its own thread, never joined.
+            std::thread::spawn(light::remove_apps);
+        }
         let Some(plan) = self.plan() else { return };
         if (plan.start_macro || plan.open_roblox) && !roblox_installed() {
             // Takes a minute or two: done in the background, the rest waits.
