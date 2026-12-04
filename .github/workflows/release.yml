@@ -1,0 +1,63 @@
+# When a release is published on GitHub: builds Queenbee, makes the setup
+# (Inno Setup, installer/queenbee.iss) and attaches it to the release.
+# Can also be run by hand (Actions tab): the setup is then kept as an
+# artifact of the run.
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write # to attach the setup to the release
+
+jobs:
+  setup:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release
+
+      # "v1.2.0" -> "1.2.0"; a run by hand gets "0.0.0-dev".
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.release.tag_name }}"
+          if (-not $tag) { $tag = "0.0.0-dev" }
+          "value=$($tag.TrimStart('v'))" >> $env:GITHUB_OUTPUT
+
+      - name: Make the setup
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y | Out-Null
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=${{ steps.version.outputs.value }}" installer\queenbee.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Attach it to the release
+        if: github.event_name == 'release'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" (Get-ChildItem target\installer\*.exe).FullName --clobber
+
+      - name: Keep it (run by hand)
+        if: github.event_name != 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Queenbee-Setup
+          path: target/installer/*.exe

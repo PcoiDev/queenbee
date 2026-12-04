@@ -15,7 +15,9 @@ manages their sessions and gives you a single control point.
 - **Start all / Pause all / Stop all** (F1, F2, F3), and an on/off switch
   per bee: opens the bees' sessions and starts their macros; stops the
   macros; signs the sessions out. Session windows open minimized and never
-  take the focus from your game.
+  take the focus from your game. "Start macros" next to Start all: off, it
+  only opens the sessions. Each bee's macro is prepared (copied, updated)
+  in the background, so the window never freezes while bees start.
 - **Freeze warning**: opening or closing a session makes Windows add or
   remove a virtual screen, which freezes the PC for about a second (your
   Roblox may close, Discord voice may cut). Start the bees before you play
@@ -53,8 +55,13 @@ manages their sessions and gives you a single control point.
   with a hard memory cap (default 4 GB), changeable live from the bee's
   settings. The Hive shows the memory in use, of this PC's, and the limits
   added up, in tiles above the list of bees; each bee shows its own usage.
+- **Live view**: the Live tab of a bee shows its screen, small, twice a
+  second (pictures taken by its agent inside the session; nothing is
+  kept). Full screen (or a double-click) brings up its Remote Desktop
+  window maximized, to use it with your mouse and keyboard; minimize it to
+  give it back.
 - **Per-bee settings**: click a bee in the Hive and its settings open right
-  under it (Account, Macro, Session): Roblox account, macro, resolution,
+  under it (Account, Macro, Session, Live): Roblox account, macro, resolution,
   memory limit, what to start at logon, notes. For Natro, every value of `nm_config.ini` can be edited live:
   Queenbee keeps a backup, saves, and restarts the macro.
 - **RDPWrapKit**: detection and guided install (GitHub download checked with
@@ -74,6 +81,16 @@ Files:
 
 Revolution Macro's settings are changed in its own window, in the bee's
 session; Queenbee shows and copies them (see above).
+
+## Install
+
+Each [release](https://github.com/PcoiDev/queenbee/releases) has a
+`Queenbee-Setup-<version>.exe`: it installs Queenbee for your account (no
+admin rights), with a Start menu shortcut. It is made by GitHub Actions
+(`.github/workflows/release.yml`) when a release is published; the CI
+workflow builds, runs clippy and the tests on every push. By hand:
+`cargo build --release` then `iscc /DAppVersion=1.2.3 installer\queenbee.iss`
+(Inno Setup 6).
 
 ## Build and run
 
