@@ -29,6 +29,8 @@ OutputBaseFilename=Queenbee-Setup-{#AppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+; The setup program itself shows the queen bee too.
+SetupIconFile=..\assets\queenbee.ico
 UninstallDisplayIcon={app}\queenbee.exe
 ; Closes a running Queenbee before replacing it.
 CloseApplications=yes
