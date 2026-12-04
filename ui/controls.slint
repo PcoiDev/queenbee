@@ -36,6 +36,9 @@ export global Theme {
     out property <color> control-pressed: dark ? #FFFFFF08 : #F9F9F94D;
     out property <color> control-stroke: dark ? #FFFFFF14 : #0000001A;
     out property <color> accent-disabled: dark ? #FFFFFF28 : #00000037;
+    /// Buttons that destroy or close something (Delete, Close).
+    out property <color> danger: dark ? #D13438 : #C42B1C;
+    out property <color> danger-hover: dark ? #DC5054 : #B12619;
     /// Background of a bee's settings opened in the Hive.
     out property <color> inset: dark ? #FFFFFF08 : #00000006;
     /// Yellow and neutral notification bars.
@@ -174,13 +177,15 @@ export component LinkButton {
 }
 
 /// Push button, Fluent look: `primary` = filled with the accent color
-/// (the main action), otherwise light with a thin border. Slint's own
-/// Button can't show the hand cursor, hence this one.
+/// (the main action), `danger` = filled in red (deletes or closes
+/// something), otherwise light with a thin border. Slint's own Button
+/// can't show the hand cursor, hence this one.
 export component Btn {
     in property <string> text;
     /// Optional icon before the text.
     in property <string> glyph;
     in property <bool> primary;
+    in property <bool> danger;
     in property <bool> enabled: true;
     callback clicked();
     horizontal-stretch: 0;
@@ -194,10 +199,12 @@ export component Btn {
 
     Rectangle {
         border-radius: 4px;
-        background: root.primary
+        background: root.danger
+            ? (!root.enabled ? Theme.accent-disabled : touch.pressed ? Theme.danger.transparentize(0.2) : touch.has-hover ? Theme.danger-hover : Theme.danger)
+            : root.primary
             ? (!root.enabled ? Theme.accent-disabled : touch.pressed ? Theme.accent.transparentize(0.2) : touch.has-hover ? Theme.accent-hover : Theme.accent)
             : (!root.enabled ? Theme.subtle-pressed : touch.pressed ? Theme.control-pressed : touch.has-hover ? Theme.control-hover : Theme.control);
-        border-width: root.primary ? 0 : 1px;
+        border-width: root.primary || root.danger ? 0 : 1px;
         border-color: Theme.control-stroke;
         animate background { duration: 90ms; }
     }
@@ -215,7 +222,7 @@ export component Btn {
         caption := Text {
             text: root.text;
             vertical-alignment: center;
-            color: !root.enabled ? Theme.text-disabled : root.primary ? Theme.accent-text : Theme.text;
+            color: !root.enabled ? Theme.text-disabled : root.danger ? #FFFFFF : root.primary ? Theme.accent-text : Theme.text;
         }
     }
 
@@ -714,6 +721,8 @@ export component DialogFrame {
     in property <length> dialog-width: 440px;
     in property <string> ok-text: "OK";
     in property <bool> ok-enabled: true;
+    /// The main button deletes or closes something: red.
+    in property <bool> ok-danger;
     in property <string> cancel-text: "Cancel";
     callback ok();
     callback cancel();
@@ -775,7 +784,8 @@ export component DialogFrame {
                         alignment: end;
                         Btn {
                             text: root.ok-text;
-                            primary: true;
+                            primary: !root.ok-danger;
+                            danger: root.ok-danger;
                             enabled: root.ok-enabled;
                             min-width: 110px;
                             clicked => { root.ok(); }

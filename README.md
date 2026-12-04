@@ -55,6 +55,10 @@ manages their sessions and gives you a single control point.
   with a hard memory cap (default 4 GB), changeable live from the bee's
   settings. The Hive shows the memory in use, of this PC's, and the limits
   added up, in tiles above the list of bees; each bee shows its own usage.
+- **Low RAM mode** (per bee, or "All bees"): the agent sets Roblox to its
+  lowest graphics before it starts (quality level 1, lowest textures, no
+  anti-aliasing) and, every minute, makes the bee's programs give back the
+  memory they aren't using. Turn it off if the macro misses things.
 - **Live view**: the Live tab of a bee shows its screen, small, twice a
   second (pictures taken by its agent inside the session; nothing is
   kept). Full screen (or a double-click) brings up its Remote Desktop

@@ -117,6 +117,10 @@ pub struct Bee {
     /// delete the account). `false` for an existing account you added.
     #[serde(default)]
     pub managed: bool,
+    /// Low RAM mode: Roblox at its lowest graphics, unused memory given back
+    /// every minute (see `lowram.rs`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub low_ram: bool,
 }
 
 /// Roblox account associated with a bee. Informative only: Queenbee
@@ -196,6 +200,7 @@ impl Bee {
             roblox: RobloxAccount::default(),
             memory_limit_mb: default_memory_limit(),
             managed: false,
+            low_ram: false,
         }
     }
 }

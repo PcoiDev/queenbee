@@ -39,6 +39,7 @@ mod ini;
 mod jobs;
 mod light;
 mod live;
+mod lowram;
 mod natro;
 mod rdp;
 mod rdpwrapkit;

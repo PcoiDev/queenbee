@@ -417,6 +417,8 @@ enum Action {
     SetStopOnClose(bool),
     /// Start all also starts the macros (otherwise: the sessions only).
     SetStartAllMacros(bool),
+    /// Low RAM mode for every bee.
+    LowRamAll,
     /// Close the window (asks first if bees are on).
     Quit,
 }
@@ -882,6 +884,21 @@ impl QueenbeeApp {
             Action::SetStopOnClose(stop) => {
                 self.config.general.stop_bees_on_close = stop;
                 self.save_config();
+            }
+            Action::LowRamAll => {
+                // The open form would save its own copy over this: save it
+                // first, and start it again from the new settings.
+                self.flush_bee_edit();
+                self.bee_edit = None;
+                for bee in &mut self.config.bees {
+                    bee.low_ram = true;
+                }
+                if self.save_config() {
+                    self.set_status(
+                        "Low RAM mode on for every bee (graphics: next time each session opens).",
+                        false,
+                    );
+                }
             }
             Action::SetStartAllMacros(on) => {
                 self.config.general.start_all_without_macros = !on;
@@ -1879,6 +1896,7 @@ impl QueenbeeApp {
             "ask-close" => Action::SetConfirmClose(arg == "1"),
             "stop-on-close" => Action::SetStopOnClose(arg == "1"),
             "start-all-macros" => Action::SetStartAllMacros(arg == "1"),
+            "low-ram-all" => Action::LowRamAll,
             "warn-freeze" => Action::SetSessionWarning(arg == "1"),
             "quit" => Action::Quit,
             _ => return,
@@ -1935,6 +1953,7 @@ impl QueenbeeApp {
                 }
             }
             "memory" => b.memory_limit_mb = u32::try_from(number).unwrap_or(0),
+            "low-ram" => b.low_ram = value == "1",
             _ => {}
         }
         if *b != before {
@@ -2254,6 +2273,7 @@ impl QueenbeeApp {
                 .position(|&(w, h)| w == b.width && h == b.height);
             g.set_b_res(res.map_or(-1, |i| i as i32));
             g.set_b_memory(b.memory_limit_mb as i32);
+            g.set_b_low_ram(b.low_ram);
         }
 
         // ----- Live view of the selected bee -----
