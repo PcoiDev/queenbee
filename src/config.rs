@@ -61,6 +61,10 @@ pub struct General {
     /// Start all opens the sessions without starting the macros.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub start_all_without_macros: bool,
+    /// Keep the minimized session windows in the taskbar (by default they
+    /// leave it: open them from Queenbee).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_windows_in_taskbar: bool,
 }
 
 /// Look of the window.

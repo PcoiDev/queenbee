@@ -15,7 +15,8 @@ manages their sessions and gives you a single control point.
 - **Start all / Pause all / Stop all** (F1, F2, F3), and an on/off switch
   per bee: opens the bees' sessions and starts their macros; stops the
   macros; signs the sessions out. Session windows open minimized and never
-  take the focus from your game. "Start macros" next to Start all: off, it
+  take the focus from your game, and stay out of the taskbar while
+  minimized (open one from its bee; System > Remote Desktop to keep them). "Start macros" next to Start all: off, it
   only opens the sessions. Each bee's macro is prepared (copied, updated)
   in the background, so the window never freezes while bees start.
 - **Freeze warning**: opening or closing a session makes Windows add or

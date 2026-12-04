@@ -234,6 +234,13 @@ pub fn show(pid: Option<u32>, host: Ipv4Addr, how: Show) -> bool {
         Show::Normal => SW_RESTORE,
         Show::Maximized => SW_MAXIMIZE,
     };
+    // Its taskbar button comes back while it is on screen.
+    with_taskbar(|taskbar| {
+        for window in &windows {
+            // SAFETY: plain COM call on a window handle.
+            let _ = unsafe { taskbar.AddTab(*window) };
+        }
+    });
     for window in &windows {
         // SAFETY: plain calls on a window handle.
         unsafe {
@@ -242,6 +249,57 @@ pub fn show(pid: Option<u32>, host: Ipv4Addr, how: Show) -> bool {
         }
     }
     !windows.is_empty()
+}
+
+/// Takes the taskbar buttons of the bee's minimized session windows away
+/// (`hide`), or puts them back. A minimized window without a button is
+/// out of sight but unchanged: the session keeps drawing, the macro keeps
+/// seeing. Windows may add a button back (Explorer restarting…): Queenbee
+/// calls this again every 2 seconds.
+pub fn taskbar_buttons(pid: Option<u32>, host: Ipv4Addr, hide: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+    let windows: Vec<HWND> = session_windows(pid, host)
+        .into_iter()
+        // SAFETY: plain call on a window handle.
+        .filter(|window| !hide || unsafe { IsIconic(*window).as_bool() })
+        .collect();
+    if windows.is_empty() {
+        return;
+    }
+    with_taskbar(|taskbar| {
+        for window in windows {
+            // SAFETY: plain COM calls on a window handle.
+            let _ = unsafe {
+                if hide {
+                    taskbar.DeleteTab(window)
+                } else {
+                    taskbar.AddTab(window)
+                }
+            };
+        }
+    });
+}
+
+/// Calls `f` with the taskbar's COM interface (ITaskbarList), if Windows
+/// gives it.
+fn with_taskbar(f: impl FnOnce(&windows::Win32::UI::Shell::ITaskbarList)) {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    };
+    use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
+    // SAFETY: COM is initialized for this thread before use (a second call
+    // just says it already is); the interface is released when dropped.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(taskbar) =
+            CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+        else {
+            return;
+        };
+        if taskbar.HrInit().is_ok() {
+            f(&taskbar);
+        }
+    }
 }
 
 #[cfg(test)]
