@@ -12,6 +12,12 @@ manages their sessions and gives you a single control point.
   saved in the Credential Manager, hidden from the login screen, Remote
   Desktop access through a "Queenbee Bees" group, so it works on Windows
   Home too), or adds an account that already exists.
+- **Rename a bee** (Account section or right-click, bee off): renames its
+  Windows account too, in one admin step. Its rights, groups and files
+  stay (same account underneath); the login screen list, the logon task
+  and its folder in `C:\ProgramData\Queenbee` follow. Accounts Queenbee
+  made get a new random password, saved for you; for an existing account,
+  you type its password again. `C:\Users\<old name>` keeps its name.
 - **Start all / Pause all / Stop all** (F1, F2, F3), and an on/off switch
   per bee: opens the bees' sessions and starts their macros; stops the
   macros; signs the sessions out. Session windows open minimized and never
