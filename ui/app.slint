@@ -121,7 +121,6 @@ export global App {
     in property <bool> b-managed;
     in property <bool> b-has-password;
     in-out property <string> b-roblox;
-    in-out property <string> b-notes;
     in-out property <int> b-macro;
     in property <bool> b-start-macro;
     in property <bool> b-open-roblox;
@@ -581,16 +580,6 @@ component BeeEditor inherits Rectangle {
                 }
             }
             SettingCard {
-                title: "Notes";
-                description: "Just for you (alt account, private server…): Queenbee does nothing with it";
-                LineEdit {
-                    width: 260px;
-                    placeholder-text: "Anything to remember";
-                    text <=> App.b-notes;
-                    edited(text) => { App.bee-changed("notes", text); }
-                }
-            }
-            SettingCard {
                 title: "Delete this bee";
                 description: "Asks for administrator rights";
                 Btn {
@@ -705,7 +694,8 @@ component BeeEditor inherits Rectangle {
             }
             SettingCard {
                 title: "Low RAM mode";
-                description: "Roblox at its lowest graphics and textures, and the bee's programs give back unused memory every minute. Graphics change the next time the session opens. If the macro misses things, turn it off.";
+                description: "Lowest Roblox graphics, unused memory given back";
+                more: "Roblox at its lowest graphics and textures (from the next time the session opens), and every minute the bee's programs give back the memory they aren't using. If the macro misses things, turn it off.";
                 LinkButton {
                     text: "All bees";
                     clicked => { App.act("low-ram-all", ""); }
@@ -718,7 +708,8 @@ component BeeEditor inherits Rectangle {
             }
             SettingCard {
                 title: "Light session";
-                description: "Only Roblox and the macro run: no OneDrive, Edge, Teams, tips or background apps. Only for accounts Queenbee made.";
+                description: "Only Roblox and the macro run";
+                more: "No OneDrive, Edge, Teams, Copilot, tips or background apps in this session. Only for accounts Queenbee made.";
                 Badge {
                     text: App.b-managed ? "On" : "Off: existing account";
                     tone: App.b-managed ? Tone.success : Tone.secondary;

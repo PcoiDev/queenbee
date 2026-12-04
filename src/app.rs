@@ -209,6 +209,8 @@ pub struct QueenbeeApp {
     preparing: HashMap<String, Preparing>,
     /// The bee shown in the Live tab.
     live: Option<LiveView>,
+    /// Macro switches being prepared in the background.
+    saves: Vec<Receiver<Result<String, String>>>,
 }
 
 /// A bee being prepared in a background thread.
@@ -460,6 +462,7 @@ impl QueenbeeApp {
             revolution_view: None,
             preparing: HashMap::new(),
             live: None,
+            saves: Vec::new(),
         };
         app.reload_config();
         app.selected = app.config.bees.first().map(|bee| key(&bee.windows_user));
@@ -1358,20 +1361,54 @@ impl QueenbeeApp {
             self.config.bees[index] = previous;
             return;
         }
-        // Rewrites the plan: the agent applies a new memory limit at once.
-        if let Err(e) = shared::prepare_bee(&bee, &self.config.general) {
-            self.set_status(format!("{name}: saved, but {e:#}"), true);
+        if macro_changed {
+            // The new macro must be copied first: in the background, the
+            // window stays responsive (see `poll_saves`).
+            self.natro = None;
+            let restart = self.agent_status(&name).is_some();
+            let general = self.config.general.clone();
+            let (sender, done) = mpsc::channel();
+            let user = name.clone();
+            std::thread::spawn(move || {
+                let name = user;
+                let result = shared::prepare_bee(&bee, &general)
+                    .and_then(|()| {
+                        if restart {
+                            shared::send_command(&name, AgentCommand::RestartMacro)?;
+                        }
+                        Ok(format!("{name}: macro switched."))
+                    })
+                    .map_err(|e| format!("{name}: saved, but {e:#}"));
+                let _ = sender.send(result);
+            });
+            self.saves.push(done);
+            self.set_status(format!("{name}: saved, switching macro…"), false);
             return;
         }
-        if macro_changed {
-            self.natro = None;
-            if self.agent_status(&name).is_some() {
-                let _ = shared::send_command(&name, AgentCommand::RestartMacro);
-                self.set_status(format!("{name}: saved, switching macro…"), false);
-                return;
+        // Only the plan: the agent applies a new memory limit at once.
+        match shared::write_plan(&bee) {
+            Ok(()) => self.set_status(format!("{name}: saved."), false),
+            Err(e) => self.set_status(format!("{name}: saved, but {e:#}"), true),
+        }
+    }
+
+    /// Macro switches finished in the background: say how it went.
+    fn poll_saves(&mut self) {
+        let mut results = Vec::new();
+        self.saves.retain(|done| match done.try_recv() {
+            Ok(result) => {
+                results.push(result);
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => false,
+        });
+        for result in results {
+            match result {
+                Ok(text) => self.set_status(text, false),
+                Err(text) => self.set_status(text, true),
             }
         }
-        self.set_status(format!("{name}: saved."), false);
     }
 
     // ----- Natro settings -----
@@ -1825,6 +1862,7 @@ impl QueenbeeApp {
             .retain(|_, child| matches!(child.try_wait(), Ok(None)));
         self.poll_install();
         self.poll_preparing();
+        self.poll_saves();
         self.poll_task();
         self.poll_states();
         self.autosave_bee_edit();
@@ -1961,7 +1999,6 @@ impl QueenbeeApp {
         let index = usize::try_from(number).ok();
         match field {
             "roblox" => b.roblox.username = value.to_owned(),
-            "notes" => b.roblox.notes = value.to_owned(),
             "macro" => {
                 if let Some(kind) = index.and_then(|i| MacroKind::ALL.get(i)) {
                     b.roblox.macro_kind = *kind;
@@ -2281,7 +2318,6 @@ impl QueenbeeApp {
         if let Some(edit) = &self.bee_edit {
             let b = &edit.bee;
             g.set_b_roblox(s(&b.roblox.username));
-            g.set_b_notes(s(&b.roblox.notes));
             g.set_b_macro(
                 MacroKind::ALL
                     .iter()
