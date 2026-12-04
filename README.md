@@ -77,6 +77,12 @@ manages their sessions and gives you a single control point.
   Queenbee keeps a backup, saves, and restarts the macro.
 - **RDPWrapKit**: detection and guided install (GitHub download checked with
   SHA-256, admin rights only for the installer).
+- **"Unknown remote connection"**: since the April 2026 Windows update,
+  Remote Desktop asks for a click each time a .rdp file opens, so the bees
+  wait. System > Remote Desktop > Fix (admin rights, once) brings back the
+  warning of before on this PC (policy `RedirectionWarningDialogVersion` =
+  1), whose "Don't ask me again" Queenbee fills in for each bee's address.
+  Other .rdp files you open get that older warning too.
 - **Interface**: [Slint](https://slint.dev) with its Windows 11 Fluent
   style. A small fixed-size window with tabs (Hive, Macro, System),
   sections and a bee picker, a Start all / Pause all / Stop all bar (F1 /

@@ -117,6 +117,15 @@ pub fn sign_out(session_id: u32) -> anyhow::Result<()> {
     run_task(&["sign-out", &session_id.to_string()])
 }
 
+/// Brings back the Remote Desktop warning of before April 2026 on this PC,
+/// so the bees' sessions open without a click (see the explanation in
+/// `rdp.rs`). For every .rdp file, not only Queenbee's.
+pub fn allow_rdp_files() -> anyhow::Result<()> {
+    run_task(&["allow-rdp-files"])?;
+    crate::rdp::accept_rdp_files_notice();
+    Ok(())
+}
+
 /// Runs `queenbee.exe --admin <args> <result file>` as administrator and
 /// returns the error it reported, if any. Blocking (waits for the task).
 fn run_task(args: &[&str]) -> anyhow::Result<()> {
@@ -226,6 +235,13 @@ fn run_admin_task(task: &[String]) -> anyhow::Result<()> {
             unsafe { WTSLogoffSession(Some(WTS_CURRENT_SERVER_HANDLE), id, false)? };
             Ok(())
         }
+        "allow-rdp-files" => registry::write_dword(
+            HKEY_LOCAL_MACHINE,
+            crate::rdp::CLIENT_POLICY_KEY,
+            crate::rdp::WARNING_VERSION_VALUE,
+            1,
+        )
+        .context("cannot change the Remote Desktop policy"),
         other => bail!("unknown admin task `{other}`"),
     }
 }
