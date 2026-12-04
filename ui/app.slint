@@ -158,6 +158,7 @@ export global App {
     in property <int> theme-choice;
     in property <bool> ask-close;
     in property <bool> stop-on-close;
+    in property <bool> windows-in-taskbar;
     in property <bool> warn-freeze;
     in property <string> natro-path;
     in property <string> natro-path-full;
@@ -581,6 +582,7 @@ component BeeEditor inherits Rectangle {
             }
             SettingCard {
                 title: "Notes";
+                description: "Just for you (alt account, private server…): Queenbee does nothing with it";
                 LineEdit {
                     width: 260px;
                     placeholder-text: "Anything to remember";
@@ -1160,6 +1162,14 @@ component SystemPage {
                         Badge {
                             text: "On";
                             tone: Tone.success;
+                        }
+                    }
+                    SettingCard {
+                        title: "Show them in the taskbar";
+                        description: "Off: minimized \"Remote Desktop Connection\" windows stay out of the taskbar. Open one from its bee: Live tab, or right-click > Show session window.";
+                        ToggleSwitch {
+                            on: App.windows-in-taskbar;
+                            toggled(on) => { App.act("windows-in-taskbar", on ? "1" : "0"); }
                         }
                     }
                     SettingCard {

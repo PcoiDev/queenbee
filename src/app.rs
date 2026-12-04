@@ -419,6 +419,8 @@ enum Action {
     SetStartAllMacros(bool),
     /// Low RAM mode for every bee.
     LowRamAll,
+    /// Minimized session windows stay in the taskbar (`true`) or leave it.
+    SetWindowsInTaskbar(bool),
     /// Close the window (asks first if bees are on).
     Quit,
 }
@@ -544,6 +546,15 @@ impl QueenbeeApp {
         self.last_poll = Some(Instant::now());
         self.system_dark = system_dark();
         self.sessions = sessions::list();
+        // Minimized session windows stay out of the taskbar.
+        if !self.config.general.session_windows_in_taskbar {
+            for bee in &self.config.bees {
+                if self.sessions.contains_key(&key(&bee.windows_user)) {
+                    let pid = self.mstsc_windows.get(&key(&bee.windows_user)).map(Child::id);
+                    rdp::taskbar_buttons(pid, bee.host, true);
+                }
+            }
+        }
         self.statuses = self
             .config
             .bees
@@ -884,6 +895,16 @@ impl QueenbeeApp {
             Action::SetStopOnClose(stop) => {
                 self.config.general.stop_bees_on_close = stop;
                 self.save_config();
+            }
+            Action::SetWindowsInTaskbar(on) => {
+                self.config.general.session_windows_in_taskbar = on;
+                self.save_config();
+                if on {
+                    for bee in &self.config.bees {
+                        let pid = self.mstsc_windows.get(&key(&bee.windows_user)).map(Child::id);
+                        rdp::taskbar_buttons(pid, bee.host, false);
+                    }
+                }
             }
             Action::LowRamAll => {
                 // The open form would save its own copy over this: save it
@@ -1897,6 +1918,7 @@ impl QueenbeeApp {
             "stop-on-close" => Action::SetStopOnClose(arg == "1"),
             "start-all-macros" => Action::SetStartAllMacros(arg == "1"),
             "low-ram-all" => Action::LowRamAll,
+            "windows-in-taskbar" => Action::SetWindowsInTaskbar(arg == "1"),
             "warn-freeze" => Action::SetSessionWarning(arg == "1"),
             "quit" => Action::Quit,
             _ => return,
@@ -2391,6 +2413,7 @@ impl QueenbeeApp {
         });
         g.set_ask_close(!general.skip_close_confirm);
         g.set_stop_on_close(general.stop_bees_on_close);
+        g.set_windows_in_taskbar(general.session_windows_in_taskbar);
         g.set_warn_freeze(!general.skip_session_warning);
         // Only the last part fits; the whole path is in the tooltip.
         let path_texts = |path: &Option<PathBuf>| match path {
