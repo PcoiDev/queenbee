@@ -38,7 +38,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
@@ -51,7 +51,8 @@ use crate::rdpwrapkit::{self, InstallEvent};
 use crate::revolution::{self, Location, Parts, Summary};
 use crate::sessions::{self, Session, SessionState};
 use crate::shared::{self, AgentCommand, AgentStatus};
-use crate::{admin, credentials, jobs, natro, rdp, registry, shell};
+use crate::rdp::Show;
+use crate::{admin, credentials, jobs, live, natro, rdp, registry, shell};
 
 /// The window, compiled from `ui/app.slint` by `build.rs`.
 mod ui {
@@ -92,6 +93,8 @@ impl Page {
         self as usize
     }
 
+    /// Its name (`QUEENBEE_PAGE` previews only).
+    #[cfg(debug_assertions)]
     fn label(self) -> &'static str {
         match self {
             Page::Hive => "Hive",
@@ -201,6 +204,27 @@ pub struct QueenbeeApp {
     natro_reset: bool,
     /// The selected bee's Revolution settings, read again every few seconds.
     revolution_view: Option<RevolutionView>,
+    /// Bees whose macro is being prepared (copied…) before their session
+    /// opens, in the background so the window never freezes.
+    preparing: HashMap<String, Preparing>,
+    /// The bee shown in the Live tab.
+    live: Option<LiveView>,
+}
+
+/// A bee being prepared in a background thread.
+struct Preparing {
+    /// Start its macro too (Start all can open the sessions only).
+    with_macro: bool,
+    done: Receiver<Result<(), String>>,
+}
+
+/// The Live tab: which bee, and its last picture.
+struct LiveView {
+    user: String,
+    /// When the picture shown was taken.
+    taken: Option<SystemTime>,
+    /// When we last asked the agent for pictures.
+    asked: Option<Instant>,
 }
 
 /// What a Revolution bee's settings hold, as last read.
@@ -370,6 +394,8 @@ enum Action {
     StopAll,
     /// Show the session window (open the session if needed).
     OpenWindow(String),
+    /// Same, maximized: to use the bee with the mouse and keyboard.
+    FullScreen(String),
     Delete(String),
     Password(String),
     OpenFolder(PathBuf),
@@ -389,6 +415,8 @@ enum Action {
     SetTheme(ThemeChoice),
     SetConfirmClose(bool),
     SetStopOnClose(bool),
+    /// Start all also starts the macros (otherwise: the sessions only).
+    SetStartAllMacros(bool),
     /// Close the window (asks first if bees are on).
     Quit,
 }
@@ -426,6 +454,8 @@ impl QueenbeeApp {
             natro_visible: Vec::new(),
             natro_reset: false,
             revolution_view: None,
+            preparing: HashMap::new(),
+            live: None,
         };
         app.reload_config();
         app.selected = app.config.bees.first().map(|bee| key(&bee.windows_user));
@@ -564,7 +594,9 @@ impl QueenbeeApp {
     fn state(&self, bee: &Bee) -> BeeState {
         let user = key(&bee.windows_user);
         match self.sessions.get(&user).map(|session| session.state) {
-            None if self.mstsc_windows.contains_key(&user) => BeeState::Opening,
+            None if self.mstsc_windows.contains_key(&user) || self.preparing.contains_key(&user) => {
+                BeeState::Opening
+            }
             None => BeeState::Off,
             Some(SessionState::Disconnected) => BeeState::NoWindow,
             Some(SessionState::Connected) => match self.agent_status(&bee.windows_user) {
@@ -579,7 +611,9 @@ impl QueenbeeApp {
     fn activity(&self, bee: &Bee) -> (String, Tone) {
         let user = key(&bee.windows_user);
         if !self.sessions.contains_key(&user) {
-            return if self.mstsc_windows.contains_key(&user) {
+            return if self.preparing.contains_key(&user) {
+                ("Preparing its macro…".into(), Tone::Secondary)
+            } else if self.mstsc_windows.contains_key(&user) {
                 ("Opening the session…".into(), Tone::Secondary)
             } else {
                 ("Off".into(), Tone::Secondary)
@@ -623,7 +657,7 @@ impl QueenbeeApp {
             Action::StartAll => bees.iter().any(connects),
             Action::Stop(user) => self.bee(user).is_some_and(|bee| self.state(bee).is_on()),
             Action::StopAll => bees.iter().any(|bee| self.state(bee).is_on()),
-            Action::OpenWindow(user) => self.bee(user).is_some_and(|bee| {
+            Action::OpenWindow(user) | Action::FullScreen(user) => self.bee(user).is_some_and(|bee| {
                 let pid = self.mstsc_windows.get(&key(user)).map(Child::id);
                 !rdp::has_window(pid, bee.host)
             }),
@@ -712,7 +746,7 @@ impl QueenbeeApp {
                 self.flush_bee_edit();
                 self.page = page;
             }
-            Action::Start(user) => self.start(&user),
+            Action::Start(user) => self.start(&user, true),
             Action::Pause(user) => {
                 if self.agent_status(&user).is_some() {
                     match shared::send_command(&user, AgentCommand::StopMacro) {
@@ -734,11 +768,13 @@ impl QueenbeeApp {
                     .filter(|bee| self.state(bee) != BeeState::Running)
                     .map(|bee| bee.windows_user.clone())
                     .collect();
+                let with_macro = !self.config.general.start_all_without_macros;
                 for user in &users {
-                    self.start(user);
+                    self.start(user, with_macro);
                 }
                 if users.len() > 1 && !self.status.as_ref().is_some_and(|s| s.is_error) {
-                    self.set_status(format!("Starting {} bees…", users.len()), false);
+                    let what = if with_macro { "" } else { " (sessions only)" };
+                    self.set_status(format!("Starting {} bees{what}…", users.len()), false);
                 }
             }
             Action::PauseAll => {
@@ -767,14 +803,8 @@ impl QueenbeeApp {
                     self.stop(user);
                 }
             }
-            Action::OpenWindow(user) => {
-                if let Some(bee) = self.bee(&user).cloned() {
-                    let pid = self.mstsc_windows.get(&key(&user)).map(Child::id);
-                    if !rdp::show(pid, bee.host) {
-                        self.open_window(&bee, false);
-                    }
-                }
-            }
+            Action::OpenWindow(user) => self.show_window(&user, Show::Normal),
+            Action::FullScreen(user) => self.show_window(&user, Show::Maximized),
             Action::Delete(user) => {
                 if let Some(bee) = self.bee(&user) {
                     self.dialog = Some(Dialog::Delete {
@@ -853,6 +883,10 @@ impl QueenbeeApp {
                 self.config.general.stop_bees_on_close = stop;
                 self.save_config();
             }
+            Action::SetStartAllMacros(on) => {
+                self.config.general.start_all_without_macros = !on;
+                self.save_config();
+            }
             Action::Quit => self.close_now = self.close_requested(),
         }
     }
@@ -887,13 +921,17 @@ impl QueenbeeApp {
         self.form_changed = true;
     }
 
-    /// Turns a bee on: prepares its macro, opens its session and asks its
-    /// agent to start the macro.
-    fn start(&mut self, user: &str) {
+    /// Turns a bee on: prepares its macro (in the background: copying a
+    /// macro takes a moment), then opens its session and, if `with_macro`,
+    /// asks its agent to start the macro (see `finish_start`).
+    fn start(&mut self, user: &str, with_macro: bool) {
         self.flush_bee_edit();
-        let Some(bee) = self.bee(user).cloned() else {
+        let Some(mut bee) = self.bee(user).cloned() else {
             return;
         };
+        if self.preparing.contains_key(&key(user)) {
+            return; // already on its way
+        }
         if !self.has_password(&bee) {
             self.set_status(
                 format!(
@@ -905,12 +943,54 @@ impl QueenbeeApp {
             self.handle(Action::Password(bee.windows_user));
             return;
         }
-        if let Err(e) = shared::prepare_bee(&bee, &self.config.general) {
-            self.set_status(format!("Cannot start {}: {e:#}", bee.windows_user), true);
-            return;
+        if !with_macro {
+            // Its plan must not start the macro at logon either.
+            bee.start_macro = false;
         }
+        let general = self.config.general.clone();
+        let (sender, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = shared::prepare_bee(&bee, &general).map_err(|e| format!("{e:#}"));
+            let _ = sender.send(result);
+        });
+        self.preparing
+            .insert(key(user), Preparing { with_macro, done });
+        self.last_poll = None;
+    }
+
+    /// Bees whose preparation finished: open their session.
+    fn poll_preparing(&mut self) {
+        let finished: Vec<(String, bool, Result<(), String>)> = self
+            .preparing
+            .iter()
+            .filter_map(|(user, preparing)| match preparing.done.try_recv() {
+                Ok(result) => Some((user.clone(), preparing.with_macro, result)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some((
+                    user.clone(),
+                    preparing.with_macro,
+                    Err("the preparation stopped unexpectedly".into()),
+                )),
+            })
+            .collect();
+        for (user, with_macro, result) in finished {
+            self.preparing.remove(&user);
+            match result {
+                Ok(()) => self.finish_start(&user, with_macro),
+                Err(e) => self.set_status(format!("Cannot start {user}: {e}"), true),
+            }
+        }
+    }
+
+    /// Second half of `start`, once the bee's macro is ready.
+    fn finish_start(&mut self, user: &str, with_macro: bool) {
+        let Some(bee) = self.bee(user).cloned() else {
+            return;
+        };
         // Picked up by the agent within 2 seconds, or right after logon.
-        if let Err(e) = shared::send_command(&bee.windows_user, AgentCommand::StartMacro) {
+        if with_macro
+            && let Err(e) = shared::send_command(&bee.windows_user, AgentCommand::StartMacro)
+        {
             self.set_status(format!("{e:#}"), true);
             return;
         }
@@ -921,10 +1001,20 @@ impl QueenbeeApp {
             self.state(&bee),
             BeeState::Starting | BeeState::Idle | BeeState::Running
         );
-        if connected || self.open_window(&bee, true) {
+        if connected || self.open_window(&bee, Show::Minimized) {
             self.set_status(format!("Starting {}…", bee.windows_user), false);
         }
         self.last_poll = None;
+    }
+
+    /// Shows the bee's session window (opens the session if it has none).
+    fn show_window(&mut self, user: &str, how: Show) {
+        if let Some(bee) = self.bee(user).cloned() {
+            let pid = self.mstsc_windows.get(&key(user)).map(Child::id);
+            if !rdp::show(pid, bee.host, how) {
+                self.open_window(&bee, how);
+            }
+        }
     }
 
     /// Turns a bee off: the agent stops the macro and signs the session out.
@@ -966,9 +1056,9 @@ impl QueenbeeApp {
         self.last_poll = None;
     }
 
-    /// Opens the bee's session in an mstsc window, minimized without taking
-    /// the focus if `minimized`. Returns `false` on error.
-    fn open_window(&mut self, bee: &Bee, minimized: bool) -> bool {
+    /// Opens the bee's session in an mstsc window, shown `how` (minimized:
+    /// without taking the focus). Returns `false` on error.
+    fn open_window(&mut self, bee: &Bee, how: Show) -> bool {
         if !self.rdpwrapkit.is_installed() {
             self.set_status("Install RDPWrapKit first (System tab).", true);
             return false;
@@ -991,7 +1081,7 @@ impl QueenbeeApp {
             &rdp_dir,
         ) {
             Ok(child) => {
-                if minimized {
+                if how == Show::Minimized {
                     rdp::keep_minimized(child.id(), bee.host);
                 } else {
                     // The .rdp file opens it minimized: bring it up.
@@ -999,7 +1089,7 @@ impl QueenbeeApp {
                     std::thread::spawn(move || {
                         for _ in 0..50 {
                             std::thread::sleep(Duration::from_millis(200));
-                            if rdp::show(Some(pid), host) {
+                            if rdp::show(Some(pid), host, how) {
                                 break;
                             }
                         }
@@ -1515,6 +1605,63 @@ impl QueenbeeApp {
         }
     }
 
+    /// The Live tab: while it shows a bee that is on, asks its agent for
+    /// pictures of its screen and shows the newest one.
+    fn sync_live(&mut self, ui: &AppWindow, selected: Option<&Bee>) {
+        let g = ui.global::<App>();
+        let shown = self.page == Page::Hive && g.get_hive_open() && g.get_bee_section() == 3;
+        let Some(bee) = selected.filter(|_| shown) else {
+            if self.live.take().is_some() {
+                g.set_live_frame(slint::Image::default());
+                g.set_live_has_frame(false);
+            }
+            return;
+        };
+        let user = key(&bee.windows_user);
+        if self.live.as_ref().is_none_or(|live| live.user != user) {
+            self.live = Some(LiveView {
+                user: user.clone(),
+                taken: None,
+                asked: None,
+            });
+            g.set_live_frame(slint::Image::default());
+            g.set_live_has_frame(false);
+        }
+        let agent = self.agent_status(&bee.windows_user).is_some();
+        let on = self.state(bee).is_on();
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        if agent && live.asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            live::request(&user);
+            live.asked = Some(Instant::now());
+        }
+        if let Some(frame) = live::read_frame(&user, live.taken) {
+            let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                &frame.pixels,
+                frame.width,
+                frame.height,
+            );
+            g.set_live_frame(slint::Image::from_rgba8(buffer));
+            g.set_live_has_frame(true);
+            live.taken = Some(frame.taken);
+        }
+        let age = live
+            .taken
+            .and_then(|taken| taken.elapsed().ok())
+            .map(|age| age.as_secs());
+        g.set_live_text(
+            match (on, agent, age) {
+                (false, _, _) => "Start this bee to see it live.".to_owned(),
+                (true, false, _) => "Waiting for the session to be ready…".to_owned(),
+                (true, true, Some(age)) if age < 3 => "Live".to_owned(),
+                (true, true, Some(age)) => format!("Last picture {age} s ago"),
+                (true, true, None) => "Waiting for the first picture…".to_owned(),
+            }
+            .into(),
+        );
+    }
+
     /// Reads the selected Revolution bee's settings again if they are a few
     /// seconds old (the bee may have changed them).
     fn refresh_revolution_view(&mut self) {
@@ -1639,6 +1786,7 @@ impl QueenbeeApp {
         self.mstsc_windows
             .retain(|_, child| matches!(child.try_wait(), Ok(None)));
         self.poll_install();
+        self.poll_preparing();
         self.poll_task();
         self.poll_states();
         self.autosave_bee_edit();
@@ -1674,6 +1822,7 @@ impl QueenbeeApp {
             "pause-all" => Action::PauseAll,
             "stop-all" => Action::StopAll,
             "open-window" => Action::OpenWindow(user),
+            "fullscreen" => Action::FullScreen(user),
             "delete" => Action::Delete(user),
             "password" => Action::Password(user),
             "open-natro" => Action::OpenFolder(shared::natro_dir(&user)),
@@ -1729,6 +1878,7 @@ impl QueenbeeApp {
             ),
             "ask-close" => Action::SetConfirmClose(arg == "1"),
             "stop-on-close" => Action::SetStopOnClose(arg == "1"),
+            "start-all-macros" => Action::SetStartAllMacros(arg == "1"),
             "warn-freeze" => Action::SetSessionWarning(arg == "1"),
             "quit" => Action::Quit,
             _ => return,
@@ -2015,6 +2165,7 @@ impl QueenbeeApp {
             .into(),
         );
         g.set_can_start(states.iter().any(|s| *s != BeeState::Running));
+        g.set_start_macros(!self.config.general.start_all_without_macros);
         g.set_can_pause(running > 0);
         g.set_can_stop(states.iter().any(|s| s.is_on()));
 
@@ -2104,6 +2255,9 @@ impl QueenbeeApp {
             g.set_b_res(res.map_or(-1, |i| i as i32));
             g.set_b_memory(b.memory_limit_mb as i32);
         }
+
+        // ----- Live view of the selected bee -----
+        self.sync_live(ui, selected.as_ref());
 
         // ----- Revolution settings of the selected bee -----
         self.refresh_revolution_view();

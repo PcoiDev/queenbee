@@ -58,6 +58,9 @@ pub struct General {
     /// Stop every bee (macros and sessions) when Queenbee closes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_bees_on_close: bool,
+    /// Start all opens the sessions without starting the macros.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_all_without_macros: bool,
 }
 
 /// Look of the window.

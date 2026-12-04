@@ -38,6 +38,7 @@ mod credentials;
 mod ini;
 mod jobs;
 mod light;
+mod live;
 mod natro;
 mod rdp;
 mod rdpwrapkit;

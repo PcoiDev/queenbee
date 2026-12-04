@@ -206,18 +206,38 @@ pub fn keep_minimized(pid: u32, host: Ipv4Addr) {
     });
 }
 
-/// Brings the window showing the bee at `host` back on screen, in front.
-/// Returns `false` if there is none.
-pub fn show(pid: Option<u32>, host: Ipv4Addr) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindow};
+/// How to show a session window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Show {
+    /// In the taskbar only, without taking the focus.
+    Minimized,
+    /// At its size, in front.
+    Normal,
+    /// Filling the screen, in front: the session's picture is scaled to it
+    /// ("smart sizing"), and you use the bee with your mouse and keyboard.
+    /// Minimize it to give it back.
+    Maximized,
+}
+
+/// Brings the window showing the bee at `host` back on screen, in front
+/// (`Show::Minimized` does nothing). Returns `false` if there is none.
+pub fn show(pid: Option<u32>, host: Ipv4Addr, how: Show) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SW_MAXIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
     let mut windows = session_windows(pid, host);
     if windows.is_empty() && pid.is_some() {
         windows = session_windows(None, host);
     }
+    let command = match how {
+        Show::Minimized => return !windows.is_empty(),
+        Show::Normal => SW_RESTORE,
+        Show::Maximized => SW_MAXIMIZE,
+    };
     for window in &windows {
         // SAFETY: plain calls on a window handle.
         unsafe {
-            let _ = ShowWindow(*window, SW_RESTORE);
+            let _ = ShowWindow(*window, command);
             let _ = SetForegroundWindow(*window);
         }
     }

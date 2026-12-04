@@ -85,6 +85,8 @@ export global App {
     in property <bool> can-start;
     in property <bool> can-pause;
     in property <bool> can-stop;
+    /// Start all also starts the macros.
+    in property <bool> start-macros: true;
     // Info bars ("" = not shown).
     in property <string> task-text;
     in property <string> install-step;
@@ -136,6 +138,11 @@ export global App {
     in property <string> r-profiles;
     /// Settings sent while the bee was off, applied when it starts.
     in property <bool> r-pending;
+
+    // ----- Live view of the selected bee -----
+    in property <image> live-frame;
+    in property <bool> live-has-frame;
+    in property <string> live-text;
 
     // ----- Natro settings -----
     in property <bool> n-loaded;
@@ -452,6 +459,67 @@ component BeeRowView inherits Rectangle {
     }
 }
 
+/// The bee's screen, live and small (pictures taken by its agent). To use
+/// it, its Remote Desktop window opens maximized.
+component LiveView {
+    VerticalLayout {
+        spacing: 6px;
+        screen := Rectangle {
+            height: 270px;
+            border-radius: 4px;
+            background: #000000;
+            clip: true;
+            if App.live-has-frame: Image {
+                width: 100%;
+                height: 100%;
+                source: App.live-frame;
+                image-fit: contain;
+                image-rendering: smooth;
+            }
+            if !App.live-has-frame: Text {
+                text: App.live-text;
+                color: #FFFFFFB0;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            // Double click: full screen.
+            TouchArea {
+                mouse-cursor: App.sel.on ? MouseCursor.pointer : MouseCursor.default;
+                double-clicked => {
+                    if App.sel.on { App.act("fullscreen", App.sel.user); }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            if App.live-has-frame: VerticalLayout {
+                alignment: center;
+                Badge {
+                    text: App.live-text;
+                    tone: App.live-text == "Live" ? Tone.success : Tone.secondary;
+                }
+            }
+            Note {
+                text: App.sel.on ? "Double-click or Full screen to use it with your mouse and keyboard; minimize it to give it back." : "";
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            Btn {
+                text: "Window";
+                enabled: App.sel.on;
+                clicked => { App.act("open-window", App.sel.user); }
+            }
+            Btn {
+                text: "Full screen";
+                glyph: "\u{E740}";
+                primary: true;
+                enabled: App.sel.on;
+                clicked => { App.act("fullscreen", App.sel.user); }
+            }
+        }
+    }
+}
+
 /// The selected bee's settings, opened under its row in the Hive. Saved as
 /// you change them.
 component BeeEditor inherits Rectangle {
@@ -465,7 +533,7 @@ component BeeEditor inherits Rectangle {
         HorizontalLayout {
             alignment: start;
             SelectorBar {
-                items: ["Account", "Macro", "Session"];
+                items: ["Account", "Macro", "Session", "Live"];
                 current <=> App.bee-section;
             }
         }
@@ -640,6 +708,7 @@ component BeeEditor inherits Rectangle {
                 }
             }
         }
+        if App.bee-section == 3: LiveView { }
     }
 }
 
@@ -1667,7 +1736,7 @@ export component AppWindow inherits Window {
                         text: "Start all";
                         key: "F1";
                         enabled: App.can-start;
-                        tooltip: "Open every bee's session and start its macro";
+                        tooltip: App.start-macros ? "Open every bee's session and start its macro" : "Open every bee's session (macros stay off)";
                         clicked => { App.act("start-all", ""); }
                     }
                     BarButton {
@@ -1685,6 +1754,15 @@ export component AppWindow inherits Window {
                         enabled: App.can-stop;
                         tooltip: "Stop the macros and close the sessions";
                         clicked => { App.act("stop-all", ""); }
+                    }
+                    CheckLine {
+                        width: 130px;
+                        text: "Start macros";
+                        checked: App.start-macros;
+                        toggled(on) => { App.act("start-all-macros", on ? "1" : "0"); }
+                        Tooltip {
+                            text: @markdown("Start all also starts the macros. Off: it only opens the sessions.");
+                        }
                     }
                     Text {
                         horizontal-stretch: 1;

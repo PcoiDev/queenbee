@@ -10,7 +10,8 @@
 //! 6. writes its status every 2 seconds so Queenbee can show it;
 //! 7. keeps the session light: only Roblox and the macro (`light.rs`);
 //! 8. applies the Revolution Macro settings Queenbee sends, and shows it
-//!    this bee's movement profiles (`revolution.rs`).
+//!    this bee's movement profiles (`revolution.rs`);
+//! 9. takes pictures of its screen while Queenbee shows it live (`live.rs`).
 
 use std::path::Path;
 use std::thread::JoinHandle;
@@ -27,13 +28,15 @@ use windows::core::w;
 
 use crate::jobs::{self, BeeJob, MacroJob};
 use crate::shared::{self, AgentCommand, AgentStatus, Plan};
-use crate::{light, revolution};
+use crate::{light, live, revolution};
 
 /// Bee Swarm Simulator, opened through the Roblox protocol.
 const BEE_SWARM_LINK: &str = "roblox://experiences/start?placeId=1537690962";
 /// Programs like OneDrive start a little after logon: lighten the session
 /// again this long after it opened.
 const LIGHTEN_AGAIN_AFTER: Duration = Duration::from_secs(60);
+/// How often the agent wakes up.
+const BEAT: Duration = Duration::from_millis(250);
 /// Official Roblox installer (installs for the current account only).
 const ROBLOX_INSTALLER_URL: &str = "https://www.roblox.com/download/client?os=win";
 
@@ -65,26 +68,33 @@ pub fn run() -> anyhow::Result<()> {
     agent.on_session_start();
     let started = Instant::now();
     let mut lightened_again = false;
-    let mut turns: u32 = 0;
+    // One beat every 250 ms: the usual work every 8 beats (2 seconds), a
+    // picture of the screen every 2 beats while Queenbee shows it live.
+    let mut beats: u32 = 0;
 
     loop {
-        // About once a minute: Queenbee can read this bee's profiles.
-        if turns.is_multiple_of(30) {
-            revolution::mirror_profiles(&agent.user, &appdata());
+        if beats.is_multiple_of(8) {
+            // About once a minute: Queenbee can read this bee's profiles.
+            if beats.is_multiple_of(8 * 30) {
+                revolution::mirror_profiles(&agent.user, &appdata());
+            }
+            agent.watch_install();
+            if !lightened_again && started.elapsed() >= LIGHTEN_AGAIN_AFTER {
+                lightened_again = true;
+                agent.lighten();
+            }
+            agent.apply_plan_limit();
+            if let Some(command) = shared::take_command(&agent.user) {
+                agent.obey(command);
+            }
+            agent.watch_crash();
+            agent.report();
         }
-        turns = turns.wrapping_add(1);
-        agent.watch_install();
-        if !lightened_again && started.elapsed() >= LIGHTEN_AGAIN_AFTER {
-            lightened_again = true;
-            agent.lighten();
+        if beats.is_multiple_of(2) && live::wanted(&agent.user) {
+            let _ = live::write_frame(&agent.user);
         }
-        agent.apply_plan_limit();
-        if let Some(command) = shared::take_command(&agent.user) {
-            agent.obey(command);
-        }
-        agent.watch_crash();
-        agent.report();
-        std::thread::sleep(Duration::from_secs(2));
+        beats = beats.wrapping_add(1);
+        std::thread::sleep(BEAT);
     }
 }
 
