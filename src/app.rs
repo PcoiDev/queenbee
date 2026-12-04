@@ -209,6 +209,9 @@ pub struct QueenbeeApp {
     preparing: HashMap<String, Preparing>,
     /// The bee shown in the Live tab.
     live: Option<LiveView>,
+    /// This PC opens the bees' .rdp files without the April 2026 warning
+    /// (see `rdp::rdp_files_allowed`).
+    rdp_files_allowed: bool,
     /// Macro switches being prepared in the background.
     saves: Vec<Receiver<Result<String, String>>>,
 }
@@ -367,6 +370,8 @@ struct TaskResult {
 /// What to change in the configuration once a task is done.
 enum Effect {
     None,
+    /// The Remote Desktop warning no longer stops the bees.
+    RdpFilesAllowed,
     AddBee(Box<Bee>),
     RemoveBee(String),
     /// The bee `old` is now `new`; ask its password again if `ask_password`.
@@ -389,6 +394,8 @@ struct StatusMessage {
 enum Action {
     Refresh,
     InstallRdpWrapKit,
+    /// Bring back the Remote Desktop warning of before (admin rights).
+    AllowRdpFiles,
     NewBee,
     BrowseNatro,
     BrowseRevolution,
@@ -473,6 +480,7 @@ impl QueenbeeApp {
             revolution_view: None,
             preparing: HashMap::new(),
             live: None,
+            rdp_files_allowed: rdp::rdp_files_allowed(),
             saves: Vec::new(),
         };
         app.reload_config();
@@ -720,6 +728,7 @@ impl QueenbeeApp {
     fn perform(&mut self, action: Action) {
         match action {
             Action::Refresh => {
+                self.rdp_files_allowed = rdp::rdp_files_allowed();
                 self.reload_config();
                 self.rdpwrapkit = rdpwrapkit::check();
                 self.last_poll = None;
@@ -728,6 +737,21 @@ impl QueenbeeApp {
                     self.set_status("Refreshed.", false);
                 }
             }
+            Action::AllowRdpFiles => self.run_task(
+                "Changing the Remote Desktop warning".into(),
+                || match admin::allow_rdp_files() {
+                    Ok(()) => TaskResult {
+                        effect: Effect::RdpFilesAllowed,
+                        message: "Done: the bees' sessions open without a click.".into(),
+                        is_error: false,
+                    },
+                    Err(e) => TaskResult {
+                        effect: Effect::None,
+                        message: format!("Cannot change the Remote Desktop warning: {e:#}"),
+                        is_error: true,
+                    },
+                },
+            ),
             Action::InstallRdpWrapKit => {
                 if matches!(self.install, Install::Idle) {
                     self.install = Install::Confirming;
@@ -1148,7 +1172,18 @@ impl QueenbeeApp {
                     });
                 }
                 self.mstsc_windows.insert(user, child);
-                self.set_status(format!("Opening {}…", bee.windows_user), false);
+                if self.rdp_files_allowed {
+                    self.set_status(format!("Opening {}…", bee.windows_user), false);
+                } else {
+                    self.set_status(
+                        format!(
+                            "Opening {}… If Windows asks \"Unknown remote connection\", \
+                             see System > Remote Desktop.",
+                            bee.windows_user
+                        ),
+                        true,
+                    );
+                }
                 true
             }
             Err(e) => {
@@ -1219,6 +1254,7 @@ impl QueenbeeApp {
                     self.perform(Action::Password(new));
                 }
             }
+            Effect::RdpFilesAllowed => self.rdp_files_allowed = true,
             Effect::RemoveBee(user) => {
                 self.config
                     .bees
@@ -1982,6 +2018,7 @@ impl QueenbeeApp {
         let action = match kind {
             "refresh" => Action::Refresh,
             "install-rdp" => Action::InstallRdpWrapKit,
+            "allow-rdp-files" => Action::AllowRdpFiles,
             "new-bee" => Action::NewBee,
             "browse-natro" => Action::BrowseNatro,
             "browse-revolution" => Action::BrowseRevolution,
@@ -2587,6 +2624,7 @@ impl QueenbeeApp {
         g.set_rdp_installed(self.rdpwrapkit.is_installed());
         g.set_rdp_details(self.rdpwrapkit.details().into());
         g.set_rdp_port(self.rdpwrapkit.rdp_port.to_string().into());
+        g.set_rdp_files_allowed(self.rdp_files_allowed);
         g.set_has_app_dir(config::app_dir().is_ok());
         if self.page == Page::System {
             // Each Natro bee's own copy (Folders section).

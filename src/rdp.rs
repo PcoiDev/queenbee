@@ -114,11 +114,74 @@ fn mstsc_path(general: &General) -> PathBuf {
         .join("mstsc.exe")
 }
 
+// ---------------------------------------------------------------------------
+// The "Unknown remote connection" warning
+// ---------------------------------------------------------------------------
+//
+// Since the April 2026 Windows update, mstsc shows a security warning every
+// time it opens a .rdp file that isn't signed, and waits for a click: the
+// bees never start on their own. Typing an address in mstsc doesn't show it,
+// but then none of the settings above (minimized window, no sound, fixed
+// resolution…) can be given. Signing the file doesn't help: signed files get
+// a dialog too.
+//
+// Windows has one setting that brings back the warning of before (a machine
+// policy, so admin rights: see `admin::allow_rdp_files`). That older warning
+// has "Don't ask me again for connections to this computer", remembered per
+// address under `LOCAL_DEVICES_KEY`; Queenbee fills that in itself for its
+// bees (see `remember_bee_address`).
+
+/// Machine policy of the Remote Desktop client.
+pub const CLIENT_POLICY_KEY: &str =
+    r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services\Client";
+/// 1 = the warning of before April 2026; absent or 0 = the new one.
+pub const WARNING_VERSION_VALUE: &str = "RedirectionWarningDialogVersion";
+/// Per user: the addresses ticked "Don't ask me again", with the resources
+/// that were allowed.
+const LOCAL_DEVICES_KEY: &str = r"Software\Microsoft\Terminal Server Client\LocalDevices";
+/// What the old warning writes when you tick "Don't ask me again" for a
+/// Queenbee .rdp file (read on a real PC).
+const REMEMBERED_DEVICES: u32 = 76;
+/// Per user: the one-time "I understand and allow RDP files to open on this
+/// device" notice was accepted.
+const CLIENT_KEY: &str = r"Software\Microsoft\Terminal Server Client";
+const CONSENT_VALUE: &str = "RdpLaunchConsentAccepted";
+
+/// `true` if this PC shows the warning of before (the bees start alone).
+pub fn rdp_files_allowed() -> bool {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    crate::registry::read_dword(HKEY_LOCAL_MACHINE, CLIENT_POLICY_KEY, WARNING_VERSION_VALUE)
+        == Some(1)
+}
+
+/// Your part of `admin::allow_rdp_files` (no admin rights needed): the
+/// one-time notice counts as accepted.
+pub fn accept_rdp_files_notice() {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+    let _ = crate::registry::write_dword(HKEY_CURRENT_USER, CLIENT_KEY, CONSENT_VALUE, 1);
+}
+
+/// "Don't ask me again for connections to this computer" for the bee's
+/// address, as if you had ticked it. Leaves an existing choice alone.
+fn remember_bee_address(host: Ipv4Addr) {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+    let address = host.to_string();
+    if crate::registry::read_dword(HKEY_CURRENT_USER, LOCAL_DEVICES_KEY, &address).is_none() {
+        let _ = crate::registry::write_dword(
+            HKEY_CURRENT_USER,
+            LOCAL_DEVICES_KEY,
+            &address,
+            REMEMBERED_DEVICES,
+        );
+    }
+}
+
 /// Generates the `.rdp` file then launches mstsc. `port` is the RDP port of
 /// this machine (see `rdpwrapkit::Status::rdp_port`). The returned `Child` lets
 /// the caller know when the mstsc window gets closed.
 pub fn launch(bee: &Bee, port: u16, general: &General, rdp_dir: &Path) -> anyhow::Result<Child> {
     let rdp_file = write_rdp_file(bee, port, rdp_dir)?;
+    remember_bee_address(bee.host);
     let exe = mstsc_path(general);
     Command::new(&exe)
         .arg(&rdp_file)

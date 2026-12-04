@@ -167,6 +167,7 @@ export global App {
     in property <bool> rdp-installed;
     in property <string> rdp-details;
     in property <string> rdp-port;
+    in property <bool> rdp-files-allowed;
     in property <[NatroCopy]> natro-copies;
     in property <bool> has-app-dir;
 
@@ -1160,6 +1161,20 @@ component SystemPage {
                             text: App.rdp-installed ? "Repair" : "Install";
                             primary: true;
                             clicked => { App.act("install-rdp", ""); }
+                        }
+                    }
+                    SettingCard {
+                        title: "Sessions open without a click";
+                        description: App.rdp-files-allowed ? "Windows no longer stops the bees" : "Windows asks before each session";
+                        more: "Since April 2026, Windows shows \"Unknown remote connection\" each time a session opens, and the bee waits for your click. Fix brings back the warning of before on this PC (admin rights): Queenbee answers it for its bees. Other .rdp files you open get that older warning too.";
+                        if App.rdp-files-allowed: Badge {
+                            text: "On";
+                            tone: Tone.success;
+                        }
+                        if !App.rdp-files-allowed: Btn {
+                            text: "Fix";
+                            primary: true;
+                            clicked => { App.act("allow-rdp-files", ""); }
                         }
                     }
                     SettingCard {
