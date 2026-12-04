@@ -159,6 +159,17 @@ pub fn prepare_bee(bee: &Bee, general: &General) -> anyhow::Result<()> {
         }
     }
 
+    write_plan(bee)
+}
+
+/// Writes only the bee's plan: what its agent reads for its memory limit,
+/// low RAM mode… (instant, unlike `prepare_bee`, which may copy a macro).
+/// Does nothing if the bee never started (its folder doesn't exist yet:
+/// `prepare_bee` writes the plan then).
+pub fn write_plan(bee: &Bee) -> anyhow::Result<()> {
+    if !bee_dir(&bee.windows_user).exists() {
+        return Ok(());
+    }
     let plan = Plan {
         macro_command: Some(macro_command(bee)),
         start_macro: bee.start_macro,
@@ -167,7 +178,7 @@ pub fn prepare_bee(bee: &Bee, general: &General) -> anyhow::Result<()> {
         light_session: bee.managed,
         low_ram: bee.low_ram,
     };
-    std::fs::write(plan_path(user), toml::to_string_pretty(&plan)?)
+    std::fs::write(plan_path(&bee.windows_user), toml::to_string_pretty(&plan)?)
         .context("cannot write the bee's plan")?;
     Ok(())
 }
