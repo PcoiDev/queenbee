@@ -300,6 +300,16 @@ fn copy_dir(source: &Path, target: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Moves the bee's shared folder to its new name (after a rename).
+pub fn rename_bee(old: &str, new: &str) -> anyhow::Result<()> {
+    let (from, to) = (bee_dir(old), bee_dir(new));
+    if from == to || !from.exists() {
+        return Ok(());
+    }
+    std::fs::rename(&from, &to)
+        .with_context(|| format!("cannot rename {} (close what uses it)", from.display()))
+}
+
 /// Deletes the bee's shared folder (its Natro copy, backups…).
 pub fn remove_bee(user: &str) -> anyhow::Result<()> {
     let dir = bee_dir(user);

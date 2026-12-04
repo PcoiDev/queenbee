@@ -298,6 +298,11 @@ enum Dialog {
     },
     /// Copy Revolution Macro settings.
     Copy(Box<CopyForm>),
+    /// Rename a bee and its Windows account.
+    Rename {
+        user: String,
+        error: Option<String>,
+    },
 }
 
 struct NewBeeForm {
@@ -364,6 +369,12 @@ enum Effect {
     None,
     AddBee(Box<Bee>),
     RemoveBee(String),
+    /// The bee `old` is now `new`; ask its password again if `ask_password`.
+    RenameBee {
+        old: String,
+        new: String,
+        ask_password: bool,
+    },
 }
 
 struct StatusMessage {
@@ -1181,6 +1192,33 @@ impl QueenbeeApp {
                 self.config.bees.push(*bee);
                 self.save_config();
             }
+            Effect::RenameBee {
+                old,
+                new,
+                ask_password,
+            } => {
+                if let Some(bee) = self
+                    .config
+                    .bees
+                    .iter_mut()
+                    .find(|bee| key(&bee.windows_user) == key(&old))
+                {
+                    bee.windows_user = new.clone();
+                }
+                self.save_config();
+                if let Some(dir) = &self.rdp_dir {
+                    let _ = std::fs::remove_file(dir.join(format!("{old}.rdp")));
+                }
+                self.selected = Some(key(&new));
+                self.bee_edit = None;
+                self.natro = None;
+                self.revolution_view = None;
+                self.live = None;
+                self.natro_checks.clear();
+                if ask_password {
+                    self.perform(Action::Password(new));
+                }
+            }
             Effect::RemoveBee(user) => {
                 self.config
                     .bees
@@ -1310,6 +1348,74 @@ impl QueenbeeApp {
                 is_error,
             }
         });
+    }
+
+    /// Opens the Rename dialog (the bee must be off).
+    fn open_rename(&mut self, user: &str) {
+        let Some(bee) = self.bee(user).cloned() else {
+            return;
+        };
+        if self.state(&bee).is_on() {
+            self.set_status(format!("Stop {} first: it can't be renamed while on.", bee.windows_user), true);
+            return;
+        }
+        self.dialog = Some(Dialog::Rename {
+            user: bee.windows_user,
+            error: None,
+        });
+        self.form_changed = true;
+    }
+
+    /// Checks the new name and starts the admin task. `Err` = what's wrong
+    /// (the dialog stays open).
+    fn rename_bee(&mut self, user: &str, new: &str) -> Result<(), String> {
+        let new = new.trim().to_owned();
+        config::validate_user_name(&new).map_err(|e| format!("{e}"))?;
+        let Some(bee) = self.bee(user).cloned() else {
+            return Err("This bee doesn't exist anymore.".into());
+        };
+        if new == bee.windows_user {
+            return Err("That's already its name.".into());
+        }
+        if key(&new) != key(user) && self.bee(&new).is_some() {
+            return Err(format!("{new} is already a bee."));
+        }
+        if self.state(&bee).is_on() {
+            return Err("Stop this bee first.".into());
+        }
+        self.flush_bee_edit();
+        if let Some(mut child) = self.mstsc_windows.remove(&key(user)) {
+            let _ = child.kill();
+        }
+        let old = bee.windows_user.clone();
+        let managed = bee.managed;
+        self.run_task(format!("Renaming {old} to {new}"), move || {
+            if let Err(e) = admin::rename_account(&old, &new, bee.host, managed) {
+                return TaskResult {
+                    effect: Effect::None,
+                    message: format!("Cannot rename {old}: {e:#}"),
+                    is_error: true,
+                };
+            }
+            let (message, is_error) = match shared::rename_bee(&old, &new) {
+                Ok(()) if managed => (format!("{old} is now {new}."), false),
+                Ok(()) => (
+                    format!("{old} is now {new}: enter its Windows password again."),
+                    false,
+                ),
+                Err(e) => (format!("{old} is now {new}, but {e:#}"), true),
+            };
+            TaskResult {
+                effect: Effect::RenameBee {
+                    old,
+                    new,
+                    ask_password: !managed,
+                },
+                message,
+                is_error,
+            }
+        });
+        Ok(())
     }
 
     // ----- Bee settings, saved automatically -----
@@ -1901,6 +2007,7 @@ impl QueenbeeApp {
             "fullscreen" => Action::FullScreen(user),
             "delete" => Action::Delete(user),
             "password" => Action::Password(user),
+            "rename" => return self.open_rename(&user),
             "open-natro" => Action::OpenFolder(shared::natro_dir(&user)),
             "open-backups" => Action::OpenFolder(shared::backups_dir(&user)),
             "open-drop" => Action::OpenFolder(shared::drop_dir()),
@@ -2069,6 +2176,15 @@ impl QueenbeeApp {
                 form.export_name = g.get_rc_export_name().into();
                 if !self.copy_revolution(&mut form) {
                     self.dialog = Some(Dialog::Copy(form));
+                }
+            }
+            ("rename", Some(Dialog::Rename { user, .. })) => {
+                let new: String = g.get_rn_name().into();
+                if let Err(error) = self.rename_bee(&user, &new) {
+                    self.dialog = Some(Dialog::Rename {
+                        user,
+                        error: Some(error),
+                    });
                 }
             }
             ("quit", Some(Dialog::Quit { .. })) => {
@@ -2498,6 +2614,7 @@ impl QueenbeeApp {
             Some(Dialog::SessionWarning { .. }) => "warn",
             Some(Dialog::Quit { .. }) => "quit",
             Some(Dialog::Copy(_)) => "copy",
+            Some(Dialog::Rename { .. }) => "rename",
         }));
         g.set_password_open(self.password_dialog.is_some());
         g.set_install_open(matches!(self.install, Install::Confirming));
@@ -2529,6 +2646,7 @@ impl QueenbeeApp {
                     g.set_quit_stop(*stop);
                     g.set_quit_dont_ask(*dont_ask);
                 }
+                Some(Dialog::Rename { user, .. }) => g.set_rn_name(s(user)),
                 Some(Dialog::Copy(form)) => {
                     g.set_rc_source(form.source as i32);
                     g.set_rc_export_name(s(&form.export_name));
@@ -2560,6 +2678,11 @@ impl QueenbeeApp {
                 )
                 .into(),
             ),
+            Some(Dialog::Rename { user, error }) => {
+                g.set_rn_user(s(user));
+                g.set_rn_managed(self.bee(user).is_some_and(|bee| bee.managed));
+                g.set_rn_error(s(error.as_deref().unwrap_or("")));
+            }
             Some(Dialog::Copy(form)) => {
                 update_model(
                     &models.sources,
@@ -2867,6 +2990,11 @@ pub fn run() -> Result<(), slint::PlatformError> {
             }
             Page::System => g.set_system_section(section),
             _ => {}
+        }
+        if name == "rename"
+            && let Some(user) = app.config.bees.first().map(|bee| bee.windows_user.clone())
+        {
+            app.open_rename(&user);
         }
         if name == "copy" {
             let first = app.revolution_bees().into_iter().next();
