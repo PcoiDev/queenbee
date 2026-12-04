@@ -267,7 +267,7 @@ export component SettingCard inherits Rectangle {
     /// Details shown under the mouse, on an (i) after the title.
     in property <string> more;
     in property <bool> strong;
-    min-height: 46px;
+    min-height: 60px;
     clip: true;
     border-radius: 4px;
     background: Theme.card;
@@ -275,16 +275,16 @@ export component SettingCard inherits Rectangle {
     border-color: Theme.card-stroke;
 
     HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 10px;
-        padding-top: 6px;
-        padding-bottom: 6px;
+        padding-left: 16px;
+        padding-right: 12px;
+        padding-top: 11px;
+        padding-bottom: 11px;
         spacing: 12px;
 
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 1;
-            spacing: 1px;
+            spacing: 3px;
             HorizontalLayout {
                 spacing: 6px;
                 Text {

@@ -334,7 +334,8 @@ component NatroFolderCard inherits SettingCard {
     in property <string> user;
     in property <int> check;
     title: user + "'s Natro";
-    description: "Each bee runs its own copy of Natro, changed so it only closes its own Roblox (never the other bees' or yours). Update copies your Natro folder again, keeping this bee's settings.";
+    description: "Its own copy, which only closes its own Roblox";
+    more: "Each bee runs its own copy of Natro, changed so it only closes its own Roblox (never the other bees' or yours). Update copies your Natro folder again, keeping this bee's settings.";
 
     if root.check != 3: LinkButton {
         text: "Update";
@@ -559,7 +560,7 @@ component BeeEditor inherits Rectangle {
                     Badge { text: App.b-managed ? "Made by Queenbee" : "Existing"; }
                 }
                 Btn {
-                    text: "Rename…";
+                    text: "Rename";
                     enabled: !App.sel.on;
                     clicked => { App.act("rename", App.sel.user); }
                 }
@@ -575,7 +576,7 @@ component BeeEditor inherits Rectangle {
                     }
                 }
                 Btn {
-                    text: "Change…";
+                    text: "Change";
                     clicked => { App.act("password", App.sel.user); }
                 }
             }
@@ -593,7 +594,7 @@ component BeeEditor inherits Rectangle {
                 title: "Delete this bee";
                 description: "Asks for administrator rights";
                 Btn {
-                    text: "Delete…";
+                    text: "Delete";
                     danger: true;
                     clicked => { App.act("delete", App.sel.user); }
                 }
@@ -619,7 +620,7 @@ component BeeEditor inherits Rectangle {
                     clicked => { App.act("macro-settings", App.sel.user); }
                 }
                 Btn {
-                    text: "Import…";
+                    text: "Import";
                     glyph: "\u{E8B5}";
                     clicked => { App.act("rev-copy-to", App.sel.user); }
                 }
@@ -768,6 +769,8 @@ component HivePage {
         width: 100%;
         height: 100%;
         VerticalLayout {
+            // Room for the scroll bar, right of the cards.
+            padding-right: 14px;
             alignment: start;
             spacing: 3px;
             // At a glance: the whole hive, apart from the list of bees.
@@ -847,6 +850,8 @@ component RevolutionPage {
         ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
+                // Room for the scroll bar, right of the cards.
+                padding-right: 14px;
                 alignment: start;
                 spacing: 3px;
                 SettingCard {
@@ -871,15 +876,16 @@ component RevolutionPage {
                 }
                 SettingCard {
                     title: "Import and export";
-                    description: "Presets with their AI and hive color, app settings, hotbar, movement profiles. From or to your PC, another bee, or a saved export.";
+                    description: "Presets with their AI, hotbar, profiles…";
+                    more: "Presets with their AI and hive color, app settings, hotbar, movement profiles. From or to your PC, another bee, or a saved export.";
                     Btn {
-                        text: "Export…";
+                        text: "Export";
                         glyph: "\u{EDE1}";
                         enabled: App.r-has-settings;
                         clicked => { App.act("rev-copy-from", App.sel.user); }
                     }
                     Btn {
-                        text: "Import…";
+                        text: "Import";
                         glyph: "\u{E8B5}";
                         primary: true;
                         clicked => { App.act("rev-copy-to", App.sel.user); }
@@ -989,6 +995,8 @@ component NatroPage {
         ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
+                // Room for the scroll bar, right of the cards.
+                padding-right: 14px;
                 alignment: start;
                 spacing: 3px;
                 if !App.n-loaded: NatroFolderCard {
@@ -1053,6 +1061,8 @@ component SystemPage {
         ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
+                // Room for the scroll bar, right of the cards.
+                padding-right: 14px;
                 alignment: start;
                 spacing: 3px;
                 if App.system-section == 0: VerticalLayout {
@@ -1076,7 +1086,8 @@ component SystemPage {
                     }
                     SettingCard {
                         title: "Stop the bees when closing";
-                        description: "Closes the bees' sessions when Queenbee closes. Off: they keep running.";
+                        description: "Closes their sessions when Queenbee closes";
+                        more: "Off: the bees keep running without Queenbee.";
                         ToggleSwitch {
                             on: App.stop-on-close;
                             toggled(on) => { App.act("stop-on-close", on ? "1" : "0"); }
@@ -1095,7 +1106,8 @@ component SystemPage {
                     spacing: 3px;
                     SettingCard {
                         title: "Natro Macro";
-                        description: "The folder you extracted from Natro's zip (it contains START.bat). Each bee gets its own copy.";
+                        description: "The folder from Natro's zip (with START.bat)";
+                        more: "The folder you extracted from Natro's zip (it contains START.bat). Each bee gets its own copy.";
                         PathLabel {
                             short: App.natro-path;
                             full: App.natro-path-full;
@@ -1105,7 +1117,7 @@ component SystemPage {
                             clicked => { App.act("natro-download", ""); }
                         }
                         Btn {
-                            text: "Browse…";
+                            text: "Browse";
                             clicked => { App.act("browse-natro", ""); }
                         }
                     }
@@ -1117,13 +1129,14 @@ component SystemPage {
                             full: App.rev-path-full;
                         }
                         Btn {
-                            text: "Browse…";
+                            text: "Browse";
                             clicked => { App.act("browse-revolution", ""); }
                         }
                     }
                     SettingCard {
                         title: "Warn before a freeze";
-                        description: "Asks first when opening or closing a session while your Roblox or Discord runs";
+                        description: "When your Roblox or Discord runs";
+                        more: "Asks first when opening or closing a session while your Roblox or Discord runs: the PC freezes for about a second.";
                         ToggleSwitch {
                             on: App.warn-freeze;
                             toggled(on) => { App.act("warn-freeze", on ? "1" : "0"); }
@@ -1159,7 +1172,8 @@ component SystemPage {
                     }
                     SettingCard {
                         title: "Windows open minimized";
-                        description: "They never take the focus from your game, and keep drawing so the macros still see";
+                        description: "Never take the focus from your game";
+                        more: "They never take the focus from your game, and keep drawing so the macros still see.";
                         Badge {
                             text: "On";
                             tone: Tone.success;
@@ -1167,7 +1181,8 @@ component SystemPage {
                     }
                     SettingCard {
                         title: "Show them in the taskbar";
-                        description: "Off: minimized \"Remote Desktop Connection\" windows stay out of the taskbar. Open one from its bee: Live tab, or right-click > Show session window.";
+                        description: "Off: minimized session windows stay hidden";
+                        more: "Off: minimized \"Remote Desktop Connection\" windows stay out of the taskbar. Open one from its bee: Live tab, or right-click > Show session window.";
                         ToggleSwitch {
                             on: App.windows-in-taskbar;
                             toggled(on) => { App.act("windows-in-taskbar", on ? "1" : "0"); }
@@ -1345,6 +1360,8 @@ component CopyDialog inherits DialogFrame {
                 background: Theme.inset;
                 ScrollView {
                     VerticalLayout {
+                        // Room for the scroll bar, right of the cards.
+                        padding-right: 14px;
                         padding: 8px;
                         spacing: 5px;
                         alignment: start;
@@ -1424,6 +1441,8 @@ component CopyDialog inherits DialogFrame {
                 vertical-stretch: 1;
                 min-height: 120px;
                 VerticalLayout {
+                    // Room for the scroll bar, right of the cards.
+                    padding-right: 14px;
                     alignment: start;
                     for target[i] in App.rc-targets: CheckLine {
                         text: target.label;
@@ -1920,23 +1939,23 @@ export component AppWindow inherits Window {
             }
             MenuSeparator { }
             MenuEntry {
-                text: "Bee settings…";
+                text: "Bee settings";
                 glyph: "\u{E77B}";
                 clicked => { App.act("bee-settings", root.menu-bee.user); }
             }
             MenuEntry {
-                text: "Macro settings…";
+                text: "Macro settings";
                 glyph: "\u{E945}";
                 clicked => { App.act("macro-settings", root.menu-bee.user); }
             }
             MenuSeparator { }
             if root.menu-bee.revolution: MenuEntry {
-                text: "Import Revolution settings…";
+                text: "Import Revolution settings";
                 glyph: "\u{E8B5}";
                 clicked => { App.act("rev-copy-to", root.menu-bee.user); }
             }
             if root.menu-bee.revolution: MenuEntry {
-                text: "Export Revolution settings…";
+                text: "Export Revolution settings";
                 glyph: "\u{EDE1}";
                 clicked => { App.act("rev-copy-from", root.menu-bee.user); }
             }
@@ -1956,19 +1975,19 @@ export component AppWindow inherits Window {
                 clicked => { App.act("open-drop", ""); }
             }
             MenuEntry {
-                text: "Rename…";
+                text: "Rename";
                 glyph: "\u{E8AC}";
                 enabled: !root.menu-bee.on;
                 clicked => { App.act("rename", root.menu-bee.user); }
             }
             MenuEntry {
-                text: "Change Windows password…";
+                text: "Change Windows password";
                 glyph: "\u{E8D7}";
                 clicked => { App.act("password", root.menu-bee.user); }
             }
             MenuSeparator { }
             MenuEntry {
-                text: "Delete bee…";
+                text: "Delete bee";
                 glyph: "\u{E74D}";
                 danger: true;
                 clicked => { App.act("delete", root.menu-bee.user); }
@@ -1983,7 +2002,7 @@ export component AppWindow inherits Window {
         y: min(root.menu-y, root.height - self.height - 4px);
         MenuFrame {
             MenuEntry {
-                text: "New bee…";
+                text: "New bee";
                 glyph: "\u{E710}";
                 clicked => { App.act("new-bee", ""); }
             }
