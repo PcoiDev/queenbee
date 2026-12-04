@@ -19,7 +19,8 @@ use windows::Win32::Foundation::{ERROR_ALIAS_EXISTS, ERROR_SUCCESS, HLOCAL, Loca
 use windows::Win32::NetworkManagement::NetManagement::{
     LOCALGROUP_INFO_1, LOCALGROUP_MEMBERS_INFO_3, NERR_GroupExists, NERR_Success, NetApiBufferFree,
     NetLocalGroupAdd, NetLocalGroupAddMembers, NetUserAdd, NetUserDel, NetUserGetInfo,
-    UF_DONT_EXPIRE_PASSWD, UF_SCRIPT, USER_INFO_1, USER_PRIV_USER,
+    NetUserSetInfo, UF_DONT_EXPIRE_PASSWD, UF_SCRIPT, USER_INFO_0, USER_INFO_1, USER_INFO_1003,
+    USER_PRIV_USER,
 };
 use windows::Win32::Security::Authentication::Identity::{
     LSA_HANDLE, LSA_OBJECT_ATTRIBUTES, LSA_UNICODE_STRING, LsaAddAccountRights, LsaClose,
@@ -89,6 +90,26 @@ pub fn delete_account(user: &str) -> anyhow::Result<()> {
 pub fn release_account(user: &str) -> anyhow::Result<()> {
     config::validate_user_name(user)?;
     run_task(&["release", user])
+}
+
+/// Renames a bee's Windows account `old` to `new`. A random new password
+/// too if `new_password` (accounts Queenbee made: nobody knows theirs), saved
+/// in the Credential Manager for the new name.
+pub fn rename_account(
+    old: &str,
+    new: &str,
+    host: Ipv4Addr,
+    new_password: bool,
+) -> anyhow::Result<()> {
+    config::validate_user_name(new)?;
+    run_task(&[
+        "rename",
+        old,
+        new,
+        &host.to_string(),
+        &current_user(),
+        if new_password { "1" } else { "0" },
+    ])
 }
 
 /// Signs a session out (used when its agent doesn't answer).
@@ -183,6 +204,22 @@ fn run_admin_task(task: &[String]) -> anyhow::Result<()> {
             remove_agent_task(user);
             set_hidden(user, false)
         }
+        "rename" => {
+            let (old, new) = (arg(1)?, arg(2)?);
+            let host: Ipv4Addr = arg(3)?.parse()?;
+            config::validate_user_name(old)?;
+            config::validate_user_name(new)?;
+            // Same reason as "create": the password goes to your Credential
+            // Manager.
+            if !current_user().eq_ignore_ascii_case(arg(4)?) {
+                bail!(
+                    "the admin prompt was approved with another account ({}); \
+                     log into Windows with an administrator account and retry",
+                    current_user()
+                );
+            }
+            rename(old, new, host, arg(5)? == "1")
+        }
         "sign-out" => {
             let id: u32 = arg(1)?.parse()?;
             // SAFETY: plain call; signs out one session (not a shutdown).
@@ -234,6 +271,73 @@ fn create(user: &str, host: Ipv4Addr) -> anyhow::Result<()> {
     }
     credentials::save(host, user, &password)
         .context("account created, but the password could not be saved")?;
+    Ok(())
+}
+
+/// Renames the account. Its identity (SID) doesn't change, so its groups,
+/// rights, files and folder permissions all stay; what refers to it by name
+/// is updated: the login screen list and the logon task. Its profile folder
+/// (`C:\Users\<old>`) keeps its name: Windows never renames it.
+fn rename(old: &str, new: &str, host: Ipv4Addr, new_password: bool) -> anyhow::Result<()> {
+    if !account_exists(old) {
+        bail!("there is no Windows account named {old}");
+    }
+    if !old.eq_ignore_ascii_case(new) && account_exists(new) {
+        bail!("a Windows account named {new} already exists");
+    }
+    if sessions::list().contains_key(&old.to_lowercase()) {
+        bail!("{old} is still signed in: stop it first");
+    }
+
+    // 1. The account.
+    let mut name: Vec<u16> = new.encode_utf16().chain([0]).collect();
+    let info = USER_INFO_0 {
+        usri0_name: PWSTR(name.as_mut_ptr()),
+    };
+    // SAFETY: `info` points to a buffer alive during the call.
+    let status = unsafe {
+        NetUserSetInfo(
+            PCWSTR::null(),
+            &HSTRING::from(old),
+            0,
+            (&info as *const USER_INFO_0).cast(),
+            None,
+        )
+    };
+    if status != NERR_Success {
+        bail!("cannot rename the account {old} (error {status})");
+    }
+
+    // 2. What knows it by name.
+    let _ = set_hidden(old, false);
+    set_hidden(new, true)?;
+    remove_agent_task(old);
+    register_agent_task(new)?;
+
+    // 3. A new password, saved for the new name.
+    if new_password {
+        let password = random_password()?;
+        let mut secret: Zeroizing<Vec<u16>> =
+            Zeroizing::new(password.encode_utf16().chain([0]).collect());
+        let info = USER_INFO_1003 {
+            usri1003_password: PWSTR(secret.as_mut_ptr()),
+        };
+        // SAFETY: `info` points to a buffer alive during the call.
+        let status = unsafe {
+            NetUserSetInfo(
+                PCWSTR::null(),
+                &HSTRING::from(new),
+                1003,
+                (&info as *const USER_INFO_1003).cast(),
+                None,
+            )
+        };
+        if status != NERR_Success {
+            bail!("renamed, but cannot set its new password (error {status})");
+        }
+        credentials::save(host, new, &password)
+            .context("renamed, but the new password could not be saved")?;
+    }
     Ok(())
 }
 

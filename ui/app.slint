@@ -193,6 +193,11 @@ export global App {
     in property <string> pw-user;
     in property <string> pw-target;
     in-out property <string> pw-text;
+    // Rename a bee.
+    in property <string> rn-user;
+    in-out property <string> rn-name;
+    in property <bool> rn-managed;
+    in property <string> rn-error;
     // Copy Revolution settings.
     in property <[string]> rc-sources;
     in-out property <int> rc-source;
@@ -552,6 +557,11 @@ component BeeEditor inherits Rectangle {
                 VerticalLayout {
                     alignment: center;
                     Badge { text: App.b-managed ? "Made by Queenbee" : "Existing"; }
+                }
+                Btn {
+                    text: "Rename…";
+                    enabled: !App.sel.on;
+                    clicked => { App.act("rename", App.sel.user); }
                 }
             }
             SettingCard {
@@ -1439,6 +1449,40 @@ component CopyDialog inherits DialogFrame {
     }
 }
 
+component RenameDialog inherits DialogFrame {
+    title: "Rename " + App.rn-user;
+    dialog-width: 440px;
+    ok-text: "Rename";
+    ok-enabled: App.rn-name != "" && App.rn-name != App.rn-user;
+    ok => { App.dialog-ok("rename"); }
+    cancel => { App.dialog-cancel("rename"); }
+
+    Text {
+        text: "The bee and its Windows account get the new name. Its settings, macro and files stay.";
+        color: Theme.text;
+        wrap: word-wrap;
+    }
+    LineEdit {
+        placeholder-text: "New name";
+        text <=> App.rn-name;
+        accepted => {
+            if App.rn-name != "" && App.rn-name != App.rn-user { App.dialog-ok("rename"); }
+        }
+        init => { self.focus(); }
+    }
+    Note {
+        text: App.rn-managed
+            ? "Windows asks for administrator rights. The account also gets a new random password, saved for you."
+            : "Windows asks for administrator rights. Then enter its Windows password again (it is saved under the name).";
+    }
+    Note { text: "Its folder in C:\\Users keeps the old name: Windows never renames it."; }
+    if App.rn-error != "": Text {
+        text: App.rn-error;
+        color: Theme.error;
+        wrap: word-wrap;
+    }
+}
+
 component DeleteDialog inherits DialogFrame {
     title: "Delete " + App.del-user + "?";
     dialog-width: 460px;
@@ -1837,6 +1881,7 @@ export component AppWindow inherits Window {
         if App.dialog == "warn": WarnDialog { width: 100%; height: 100%; }
         if App.dialog == "quit": QuitDialog { width: 100%; height: 100%; }
         if App.dialog == "copy": CopyDialog { width: 100%; height: 100%; }
+        if App.dialog == "rename": RenameDialog { width: 100%; height: 100%; }
         if App.install-open: InstallDialog { width: 100%; height: 100%; }
         if App.password-open: PasswordDialog { width: 100%; height: 100%; }
     }
@@ -1909,6 +1954,12 @@ export component AppWindow inherits Window {
                 text: "Open Drop folder";
                 glyph: "\u{E8B7}";
                 clicked => { App.act("open-drop", ""); }
+            }
+            MenuEntry {
+                text: "Rename…";
+                glyph: "\u{E8AC}";
+                enabled: !root.menu-bee.on;
+                clicked => { App.act("rename", root.menu-bee.user); }
             }
             MenuEntry {
                 text: "Change Windows password…";
