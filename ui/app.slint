@@ -129,6 +129,7 @@ export global App {
     in property <[string]> resolutions;
     in property <int> b-memory;
     in property <int> b-natro-check;
+    in property <bool> b-low-ram;
 
     // ----- The selected bee's Revolution Macro settings -----
     in property <[PresetRow]> r-presets;
@@ -592,6 +593,7 @@ component BeeEditor inherits Rectangle {
                 description: "Asks for administrator rights";
                 Btn {
                     text: "Delete…";
+                    danger: true;
                     clicked => { App.act("delete", App.sel.user); }
                 }
             }
@@ -697,6 +699,19 @@ component BeeEditor inherits Rectangle {
                     max-mb: App.mem-max;
                     default-mb: App.mem-default;
                     changed(mb) => { App.bee-changed("memory", mb); }
+                }
+            }
+            SettingCard {
+                title: "Low RAM mode";
+                description: "Roblox at its lowest graphics and textures, and the bee's programs give back unused memory every minute. Graphics change the next time the session opens. If the macro misses things, turn it off.";
+                LinkButton {
+                    text: "All bees";
+                    clicked => { App.act("low-ram-all", ""); }
+                    Tooltip { text: @markdown("Turn it on for every bee"); }
+                }
+                ToggleSwitch {
+                    on: App.b-low-ram;
+                    toggled(on) => { App.bee-changed("low-ram", on ? "1" : "0"); }
                 }
             }
             SettingCard {
@@ -1068,6 +1083,7 @@ component SystemPage {
                         title: "Close Queenbee";
                         Btn {
                             text: "Close";
+                            danger: true;
                             clicked => { App.act("quit", ""); }
                         }
                     }
@@ -1426,6 +1442,7 @@ component DeleteDialog inherits DialogFrame {
     title: "Delete " + App.del-user + "?";
     dialog-width: 460px;
     ok-text: "Delete";
+    ok-danger: true;
     ok => { App.dialog-ok("delete"); }
     cancel => { App.dialog-cancel("delete"); }
 
@@ -1467,6 +1484,7 @@ component QuitDialog inherits DialogFrame {
     title: "Close Queenbee?";
     dialog-width: 440px;
     ok-text: "Close";
+    ok-danger: true;
     ok => { App.dialog-ok("quit"); }
     cancel => { App.dialog-cancel("quit"); }
 

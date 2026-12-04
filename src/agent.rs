@@ -11,7 +11,9 @@
 //! 7. keeps the session light: only Roblox and the macro (`light.rs`);
 //! 8. applies the Revolution Macro settings Queenbee sends, and shows it
 //!    this bee's movement profiles (`revolution.rs`);
-//! 9. takes pictures of its screen while Queenbee shows it live (`live.rs`).
+//! 9. takes pictures of its screen while Queenbee shows it live (`live.rs`);
+//! 10. in low RAM mode, sets Roblox to its lowest graphics and makes the
+//!     bee's programs give back unused memory every minute (`lowram.rs`).
 
 use std::path::Path;
 use std::thread::JoinHandle;
@@ -28,7 +30,7 @@ use windows::core::w;
 
 use crate::jobs::{self, BeeJob, MacroJob};
 use crate::shared::{self, AgentCommand, AgentStatus, Plan};
-use crate::{light, live, revolution};
+use crate::{light, live, lowram, revolution};
 
 /// Bee Swarm Simulator, opened through the Roblox protocol.
 const BEE_SWARM_LINK: &str = "roblox://experiences/start?placeId=1537690962";
@@ -77,6 +79,9 @@ pub fn run() -> anyhow::Result<()> {
             // About once a minute: Queenbee can read this bee's profiles.
             if beats.is_multiple_of(8 * 30) {
                 revolution::mirror_profiles(&agent.user, &appdata());
+                if Plan::read(&agent.user).is_ok_and(|plan| plan.low_ram) {
+                    agent.bee_job.trim_memory();
+                }
             }
             agent.watch_install();
             if !lightened_again && started.elapsed() >= LIGHTEN_AGAIN_AFTER {
@@ -164,6 +169,11 @@ impl Agent {
         // Settings sent while the bee was off: before the macro starts.
         self.apply_revolution_settings();
         let Some(plan) = self.plan() else { return };
+        // Roblox isn't running yet: its graphics settings can be changed.
+        let summary = lowram::apply(plan.low_ram);
+        if !summary.is_empty() {
+            self.message = summary;
+        }
         if (plan.start_macro || plan.open_roblox) && !roblox_installed() {
             // Takes a minute or two: done in the background, the rest waits.
             self.message = "Installing Roblox for this account (1-2 minutes)…".into();

@@ -92,6 +92,9 @@ pub struct Plan {
     /// Only for accounts Queenbee created.
     #[serde(default)]
     pub light_session: bool,
+    /// Low RAM mode (see `lowram.rs`).
+    #[serde(default)]
+    pub low_ram: bool,
 }
 
 impl Plan {
@@ -162,6 +165,7 @@ pub fn prepare_bee(bee: &Bee, general: &General) -> anyhow::Result<()> {
         open_roblox: bee.open_roblox,
         memory_limit_mb: bee.memory_limit_mb,
         light_session: bee.managed,
+        low_ram: bee.low_ram,
     };
     std::fs::write(plan_path(user), toml::to_string_pretty(&plan)?)
         .context("cannot write the bee's plan")?;

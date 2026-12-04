@@ -29,7 +29,7 @@ use windows::Win32::System::JobObjects::{
     TerminateJobObject,
 };
 use windows::Win32::System::ProcessStatus::{
-    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
@@ -175,6 +175,23 @@ impl BeeJob {
             .map(private_bytes)
             .sum::<u64>()
             / MB
+    }
+
+    /// Asks every program of the bee to give back the memory it isn't using
+    /// right now (Windows moves it out of RAM; what they need again comes
+    /// back by itself). Low RAM mode, see `lowram.rs`.
+    pub fn trim_memory(&self) {
+        for pid in job_process_ids(self.job) {
+            // SAFETY: plain calls; the handle is closed right after.
+            unsafe {
+                if let Ok(process) =
+                    OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                {
+                    let _ = EmptyWorkingSet(process);
+                    let _ = CloseHandle(process);
+                }
+            }
+        }
     }
 
     /// Is a program named `exe_name` running in this job?
