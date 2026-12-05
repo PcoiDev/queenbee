@@ -28,7 +28,7 @@ Windows asks for admin rights only when you create a bee account or install RDPW
 
 ## Optimizing your PC for bees
 
-These tips come from a [community guide on Discord](https://discord.com/channels/1265864190883532872/1567704055491338380). If you run into problems, ask in the Discord's support forums (Macro help).
+These tips come from a [community guide on Discord](https://discord.gg/revolutionmacro). If you run into problems, ask in the Discord's support forums (Macro help).
 
 ### What Queenbee does for you
 
