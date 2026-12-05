@@ -125,8 +125,8 @@ pub fn press(hotkey: &Hotkey) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    /// parses_both_macro_formats reads the start keys as Revolution and
     /// AutoHotkey write them. A wrong reading would press the wrong key in the
-    /// Natro write them. A wrong reading would press the wrong key in the
     /// bee's session, so each form and each rejection is checked.
     #[test]
     fn parses_both_macro_formats() {
