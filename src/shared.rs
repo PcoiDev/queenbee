@@ -117,6 +117,9 @@ pub struct Plan {
     /// Low RAM mode (see `lowram.rs`).
     #[serde(default)]
     pub low_ram: bool,
+    /// Most frames per second for Roblox (0 = Roblox's own setting).
+    #[serde(default)]
+    pub fps_cap: u32,
 }
 
 impl Plan {
@@ -218,6 +221,7 @@ pub fn write_plan(bee: &Bee) -> anyhow::Result<()> {
         // brought may be one you also use yourself.
         light_session: bee.managed,
         low_ram: bee.low_ram,
+        fps_cap: bee.fps_cap,
     };
     std::fs::write(plan_path(&bee.windows_user), toml::to_string_pretty(&plan)?)
         .context("cannot write the bee's plan")?;
@@ -491,6 +495,14 @@ pub fn write_status(user: &str, status: &AgentStatus) {
     if let Ok(text) = toml::to_string(status) {
         let _ = std::fs::write(status_path(user), text);
     }
+}
+
+/// Deletes the bee's status file, so a status left by a session that ended
+/// is not read as the new session's. A missing file is fine, and a file
+/// that can't be deleted stays: Queenbee then shows the agent as not
+/// answering until the new agent writes its first status.
+pub fn clear_status(user: &str) {
+    let _ = std::fs::remove_file(status_path(user));
 }
 
 /// Reads the bee's last status, or `None` when the agent never wrote one

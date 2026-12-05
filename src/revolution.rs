@@ -174,6 +174,65 @@ fn incoming_dir(user: &str) -> PathBuf {
     bee_folder(user).join("incoming")
 }
 
+/// start_hotkey returns the key that starts the bee's Revolution
+/// (`hotkeys.start` in its settings.yaml, "F1" by default). A missing or
+/// unreadable file, or an empty key, gives the default.
+pub fn start_hotkey(user: &str) -> String {
+    read_yaml(&bee_location(user).settings.join(SETTINGS))
+        .ok()
+        .flatten()
+        .and_then(|settings| {
+            let key = settings.get("hotkeys")?.get("start")?.as_str()?.trim();
+            (!key.is_empty()).then(|| key.to_owned())
+        })
+        .unwrap_or_else(|| "F1".to_owned())
+}
+
+/// set_roblox_fps sets Revolution's own Roblox frame rate
+/// (`graphics.robloxFPS` in the bee's settings.yaml) to `fps`, so Revolution
+/// does not raise Roblox above the bee's FPS cap. Revolution must be closed,
+/// or it writes its settings back. A bee without settings yet is left
+/// alone; it returns whether the file was changed, and fails only when the
+/// file can't be read or written.
+pub fn set_roblox_fps(user: &str, fps: u32) -> anyhow::Result<bool> {
+    let path = bee_location(user).settings.join(SETTINGS);
+    let Some(mut settings) = read_yaml(&path)? else {
+        return Ok(false);
+    };
+    let current = settings
+        .get("graphics")
+        .and_then(|graphics| graphics.get("robloxFPS"))
+        .and_then(Value::as_u64);
+    if current == Some(u64::from(fps)) {
+        return Ok(false);
+    }
+    set(
+        child(&mut settings, "graphics"),
+        "robloxFPS",
+        Value::from(fps),
+    );
+    write_yaml(&path, &settings)?;
+    Ok(true)
+}
+
+/// latest_log returns the text of the newest log the bee's Revolution
+/// wrote, if that log was changed after `since`. Revolution starts a new
+/// log file each time it starts, in `logs` next to its exe, so a log
+/// changed after a restart belongs to the new run. Unreadable bytes are
+/// replaced, and a missing folder or file gives `None`.
+pub fn latest_log(user: &str, since: std::time::SystemTime) -> Option<String> {
+    let newest = std::fs::read_dir(bee_folder(user).join("logs"))
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let changed = entry.metadata().ok()?.modified().ok()?;
+            (changed >= since).then(|| (changed, entry.path()))
+        })
+        .max_by_key(|(changed, _)| *changed)?;
+    let bytes = std::fs::read(newest.1).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Reports whether a complete package waits for the bee: settings were
 /// sent while it was off, or its agent could not apply them yet.
 pub fn pending(user: &str) -> bool {

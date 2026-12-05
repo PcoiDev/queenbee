@@ -43,7 +43,7 @@ use windows::core::w;
 
 use crate::jobs::{self, BeeJob, MacroJob};
 use crate::shared::{self, AgentCommand, AgentStatus, Plan};
-use crate::{light, live, lowram, revolution};
+use crate::{hotkey, light, live, lowram, natro, revolution};
 
 /// Bee Swarm Simulator, opened through the Roblox protocol when the plan asks
 /// the agent to open Roblox.
@@ -87,6 +87,7 @@ pub fn run() -> anyhow::Result<()> {
         message: "Agent started.".into(),
         roblox_install: None,
         after_install: AfterInstall::default(),
+        resume: None,
     };
     agent.apply_plan_limit();
     agent.on_session_start();
@@ -115,6 +116,7 @@ pub fn run() -> anyhow::Result<()> {
                 agent.obey(command);
             }
             agent.watch_crash();
+            agent.watch_resume();
             agent.report();
         }
         if live::wanted(&agent.user) {
@@ -150,7 +152,31 @@ struct Agent {
     roblox_install: Option<JoinHandle<anyhow::Result<()>>>,
     /// What to do once that install is done.
     after_install: AfterInstall,
+    /// A macro restarted after it closed on its own, waiting to be set
+    /// running again (see `watch_resume`).
+    resume: Option<Resume>,
 }
+
+/// Resume follows a macro that `watch_crash` restarted until it runs again.
+/// A restarted macro opens idle: Revolution resumes by itself only when it
+/// knows it crashed, and Natro never does, so without this the bee would
+/// stand still until someone pressed Start.
+struct Resume {
+    started: Instant,                  // when the macro was restarted
+    started_at: std::time::SystemTime, // the same moment, to compare file dates
+    loaded: Option<Instant>,           // when Revolution's log first said "Macro Loaded"
+}
+
+/// How long `watch_resume` waits for a restarted macro before it presses
+/// Start anyway. Revolution loads in about 10 seconds; a busy PC may take
+/// several times longer.
+const RESUME_GIVE_UP: Duration = Duration::from_secs(120);
+/// How long after "Macro Loaded" Revolution gets to resume by itself before
+/// Start is pressed. Its own crash recovery starts within 2 seconds.
+const REVOLUTION_GRACE: Duration = Duration::from_secs(6);
+/// How long after a restart Natro gets to open its window before Start is
+/// pressed. Natro writes no log to watch, so this is a fixed wait.
+const NATRO_LOAD_TIME: Duration = Duration::from_secs(15);
 
 /// What waits for Roblox to be installed. The default, both `false`, means
 /// nothing waits.
@@ -198,7 +224,8 @@ impl Agent {
 
     /// Does what a newly opened session needs, in order: lighten it, put the
     /// Drop shortcut on the desktop, start removing apps, apply waiting
-    /// Revolution settings and low RAM settings, then open Roblox and start
+    /// Revolution settings, low RAM settings and the FPS cap, then open
+    /// Roblox and start
     /// the macro as the plan asks. Settings come first because the macro and
     /// Roblox read them when they start.
     ///
@@ -219,6 +246,17 @@ impl Agent {
         let summary = lowram::apply(plan.low_ram);
         if !summary.is_empty() {
             self.message = summary;
+        }
+        let summary = lowram::cap_fps(plan.fps_cap);
+        if !summary.is_empty() {
+            self.message = summary;
+        }
+        // Revolution sets Roblox's frame rate itself, from its own setting:
+        // it gets the same cap. It isn't running yet, so the file can change.
+        if plan.fps_cap > 0
+            && let Err(e) = revolution::set_roblox_fps(&self.user, plan.fps_cap)
+        {
+            self.message = format!("Cannot set Revolution's FPS: {e:#}");
         }
         if (plan.start_macro || plan.open_roblox) && !roblox_installed() {
             // Takes a minute or two: done in the background, the rest waits.
@@ -385,14 +423,93 @@ impl Agent {
     }
 
     /// Restarts the macro if it closed on its own (crash), at most once
-    /// every 30 seconds.
+    /// every 30 seconds, then hands it to `watch_resume` so it runs again.
+    /// A macro that hits the bee's memory limit is refused memory by
+    /// Windows and usually closes this way, so the message says so.
     fn watch_crash(&mut self) {
         let recently_started = self
             .last_start
             .is_some_and(|at| at.elapsed() < Duration::from_secs(30));
         if self.wanted && !self.macro_running() && !recently_started {
-            self.message = "The macro closed: restarting it.".into();
             self.start_macro();
+            if self.macro_running() {
+                self.message = "The macro closed (often: it reached the bee's memory limit).                                 Restarted it."
+                    .into();
+                self.resume = Some(Resume {
+                    started: Instant::now(),
+                    started_at: std::time::SystemTime::now(),
+                    loaded: None,
+                });
+            }
+        }
+    }
+
+    /// Presses the macro's Start key once a restarted macro is ready, unless
+    /// it started running by itself. Called every two seconds; it does
+    /// nothing when no restart is being followed.
+    ///
+    /// Revolution writes a new log at each start. Once that log says "Macro
+    /// Loaded", Revolution gets `REVOLUTION_GRACE` to resume on its own
+    /// ("Starting Macro" in the log), which it does after a crash it noticed;
+    /// otherwise Start is pressed. Natro has no log, so Start is pressed
+    /// `NATRO_LOAD_TIME` after the restart; pressing Start while Natro
+    /// already runs does nothing. After `RESUME_GIVE_UP`, Start is pressed
+    /// whatever the log says.
+    ///
+    /// The follow-up ends when the macro is stopped or closes again (then
+    /// `watch_crash` starts a new one), or once Start was pressed. A refused
+    /// key press is retried at the next call until the give-up time.
+    fn watch_resume(&mut self) {
+        if !self.wanted || !self.macro_running() {
+            self.resume = None;
+            return;
+        }
+        let Some(resume) = &mut self.resume else {
+            return;
+        };
+        let revolution = Plan::read(&self.user).is_ok_and(|plan| {
+            plan.macro_command.is_some_and(|command| {
+                command
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(revolution::EXE_NAME))
+            })
+        });
+        let give_up = resume.started.elapsed() >= RESUME_GIVE_UP;
+        let key = if revolution {
+            let log = revolution::latest_log(&self.user, resume.started_at).unwrap_or_default();
+            if log.contains("Starting Macro") {
+                self.message = "The macro restarted and resumed by itself.".into();
+                self.resume = None;
+                return;
+            }
+            if log.contains("Macro Loaded") && resume.loaded.is_none() {
+                resume.loaded = Some(Instant::now());
+            }
+            let ready = resume
+                .loaded
+                .is_some_and(|at| at.elapsed() >= REVOLUTION_GRACE);
+            if !ready && !give_up {
+                return;
+            }
+            revolution::start_hotkey(&self.user)
+        } else {
+            if resume.started.elapsed() < NATRO_LOAD_TIME {
+                return;
+            }
+            natro::start_hotkey(&self.user)
+        };
+        let pressed = hotkey::parse(&key).and_then(|key| hotkey::press(&key));
+        match pressed {
+            Ok(()) => {
+                self.message = format!("The macro restarted: pressed {key} to start it again.");
+                self.resume = None;
+            }
+            Err(e) if give_up => {
+                self.message = format!("The macro restarted but could not be started: {e:#}");
+                self.resume = None;
+            }
+            // Tried again at the next check.
+            Err(_) => {}
         }
     }
 
