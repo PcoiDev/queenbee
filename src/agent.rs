@@ -1,5 +1,6 @@
-//! The agent: `queenbee.exe --agent`, started automatically in each bee
-//! session when it opens (scheduled task "at log on", see `admin.rs`).
+//! agent.rs runs the agent, `queenbee.exe --agent`, which starts
+//! automatically in each bee session when it opens (scheduled task "at log
+//! on", see `admin.rs`) and drives that session until it closes.
 //!
 //! It runs invisibly in the bee's session and:
 //! 1. installs Roblox for this account if it is missing;
@@ -14,6 +15,18 @@
 //! 9. takes pictures of its screen while Queenbee shows it live (`live.rs`);
 //! 10. in low RAM mode, sets Roblox to its lowest graphics and makes the
 //!     bee's programs give back unused memory every minute (`lowram.rs`).
+//!
+//! Queenbee and the agent never talk directly. Queenbee writes the bee's
+//! plan and leaves orders as files in the shared folder; the agent reads them
+//! on its next check and writes its status back (`shared.rs`). One loop does
+//! all of this, so the agent's state is only changed from that loop.
+//!
+//! Installing Roblox is the one slow job, so it runs on its own thread while
+//! the loop keeps reporting and obeying. What should happen after the install
+//! is kept in `AfterInstall`, and orders received meanwhile change it instead
+//! of acting at once: a "start" during the install is remembered, and a
+//! "stop" cancels a start that was waiting. The loop checks the thread every
+//! two seconds and runs what is left when it finishes.
 
 use std::path::Path;
 use std::thread::JoinHandle;
@@ -32,17 +45,26 @@ use crate::jobs::{self, BeeJob, MacroJob};
 use crate::shared::{self, AgentCommand, AgentStatus, Plan};
 use crate::{light, live, lowram, revolution};
 
-/// Bee Swarm Simulator, opened through the Roblox protocol.
+/// Bee Swarm Simulator, opened through the Roblox protocol when the plan asks
+/// the agent to open Roblox.
 const BEE_SWARM_LINK: &str = "roblox://experiences/start?placeId=1537690962";
 /// Programs like OneDrive start a little after logon: lighten the session
 /// again this long after it opened.
 const LIGHTEN_AGAIN_AFTER: Duration = Duration::from_secs(60);
-/// How often the agent wakes up.
+/// How often the agent wakes up. The loop in `run` counts these beats to
+/// space out its other work.
 const BEAT: Duration = Duration::from_millis(250);
-/// Official Roblox installer (installs for the current account only).
+/// Official Roblox installer (installs for the current account only),
+/// downloaded by `install_roblox` when Roblox is missing.
 const ROBLOX_INSTALLER_URL: &str = "https://www.roblox.com/download/client?os=win";
 
-/// Entry point of `queenbee.exe --agent`.
+/// Entry point of `queenbee.exe --agent`. Returns `Ok(())` right away when
+/// another agent already runs in this session. Otherwise it never returns
+/// once the loop starts: the agent lives until the session closes or Windows
+/// ends it.
+///
+/// It fails before the loop when the single-agent mutex, `USERNAME` or the
+/// bee's job object cannot be obtained; `main.rs` prints that error.
 pub fn run() -> anyhow::Result<()> {
     // Debug builds have a console window: hide it, the agent is invisible.
     // SAFETY: plain call, failing is harmless (no console attached).
@@ -71,7 +93,7 @@ pub fn run() -> anyhow::Result<()> {
     let started = Instant::now();
     let mut lightened_again = false;
     // One beat every 250 ms: the usual work every 8 beats (2 seconds), a
-    // picture of the screen every 2 beats while Queenbee shows it live.
+    // picture of the screen at every beat while Queenbee shows it live.
     let mut beats: u32 = 0;
 
     loop {
@@ -95,16 +117,23 @@ pub fn run() -> anyhow::Result<()> {
             agent.watch_crash();
             agent.report();
         }
-        if beats.is_multiple_of(2) && live::wanted(&agent.user) {
+        if live::wanted(&agent.user) {
+            // A missed picture only leaves the previous one on screen for a
+            // quarter of a second more, so the error is dropped and the next
+            // beat retries.
             let _ = live::write_frame(&agent.user);
         }
+        // Wrapping back to 0 after about 34 years of beats is harmless: the
+        // counter only decides which work runs on this beat.
         beats = beats.wrapping_add(1);
         std::thread::sleep(BEAT);
     }
 }
 
+/// State of the agent between two beats. Only `run`'s loop and the methods
+/// it calls touch it, on the agent's main thread.
 struct Agent {
-    user: String,
+    user: String, // Windows account name of this bee, from `USERNAME`
     /// Every program of this bee, under its memory limit.
     bee_job: BeeJob,
     /// The running macro, if any.
@@ -113,6 +142,8 @@ struct Agent {
     wanted: bool,
     /// When the macro was last started, to avoid restarting it in a loop.
     last_start: Option<Instant>,
+    /// Last message worth showing in Queenbee; each step overwrites it and
+    /// `report` sends the current one with the status.
     message: String,
     /// Roblox being installed for this account, in a background thread so
     /// the agent keeps reporting and obeying meanwhile.
@@ -121,14 +152,17 @@ struct Agent {
     after_install: AfterInstall,
 }
 
-/// What waits for Roblox to be installed.
+/// What waits for Roblox to be installed. The default, both `false`, means
+/// nothing waits.
 #[derive(Default)]
 struct AfterInstall {
-    open_roblox: bool,
-    start_macro: bool,
+    open_roblox: bool, // open Bee Swarm Simulator after the install
+    start_macro: bool, // start the macro after the install
 }
 
 impl Agent {
+    /// Reads this bee's plan. Returns `None` and puts the error in the status
+    /// message when the plan cannot be read or parsed.
     fn plan(&mut self) -> Option<Plan> {
         match Plan::read(&self.user) {
             Ok(plan) => Some(plan),
@@ -141,6 +175,8 @@ impl Agent {
 
     /// Applies the memory limit from the plan, if it changed (Queenbee
     /// rewrites the plan when you change the bee's settings: live change).
+    /// A missing plan changes nothing; a refused limit goes to the status
+    /// message and is tried again on the next check.
     fn apply_plan_limit(&mut self) {
         let Ok(plan) = Plan::read(&self.user) else {
             return;
@@ -152,13 +188,23 @@ impl Agent {
         }
     }
 
-    /// Strips the session down, if the plan asks for it.
+    /// Strips the session down, if the plan asks for it (accounts Queenbee
+    /// created). The summary of `light::lighten_session` becomes the message.
     fn lighten(&mut self) {
         if Plan::read(&self.user).is_ok_and(|plan| plan.light_session) {
             self.message = light::lighten_session();
         }
     }
 
+    /// Does what a newly opened session needs, in order: lighten it, put the
+    /// Drop shortcut on the desktop, start removing apps, apply waiting
+    /// Revolution settings and low RAM settings, then open Roblox and start
+    /// the macro as the plan asks. Settings come first because the macro and
+    /// Roblox read them when they start.
+    ///
+    /// When Roblox is missing and something needs it, the install starts on
+    /// its own thread and the rest waits in `after_install`. Without a
+    /// readable plan it stops after the Revolution settings.
     fn on_session_start(&mut self) {
         self.lighten();
         light::drop_shortcut();
@@ -192,11 +238,22 @@ impl Agent {
         }
     }
 
+    /// Reports whether the Roblox install thread is still owned by the agent.
     fn installing_roblox(&self) -> bool {
         self.roblox_install.is_some()
     }
 
     /// When the Roblox install finishes: does what was waiting for it.
+    /// Called every two seconds; it does nothing while the thread still runs
+    /// or when no install was started.
+    ///
+    /// The thread is joined only once it has finished, so the loop never
+    /// blocks. `after_install` is taken and reset at that point, which means
+    /// orders received after this call act directly instead of waiting.
+    ///
+    /// A failed install, or a panic in the install thread, ends in a status
+    /// message and drops what was waiting: Roblox and the macro stay closed
+    /// until the next order or session.
     fn watch_install(&mut self) {
         if !self
             .roblox_install
@@ -224,12 +281,20 @@ impl Agent {
         }
     }
 
+    /// Opens Bee Swarm Simulator inside the bee's job, so Roblox counts
+    /// against the memory limit. An error goes to the status message.
     fn open_bee_swarm(&mut self) {
         if let Err(e) = self.bee_job.open_url(BEE_SWARM_LINK) {
             self.message = format!("Cannot open Bee Swarm Simulator: {e:#}");
         }
     }
 
+    /// Carries out one order from Queenbee. While Roblox is being installed,
+    /// "start" and "restart" only mark the macro to start after the install,
+    /// and "stop" cancels that mark as well as stopping a running macro.
+    ///
+    /// "Sign out" writes a last status before signing the session out, so
+    /// Queenbee sees the reason before the agent ends with the session.
     fn obey(&mut self, command: AgentCommand) {
         match command {
             AgentCommand::StartMacro | AgentCommand::RestartMacro if self.installing_roblox() => {
@@ -281,6 +346,13 @@ impl Agent {
         }
     }
 
+    /// Starts the macro command from the plan in a new nested job. It marks
+    /// the macro as wanted and records the start time before trying, so a
+    /// failed start is retried by `watch_crash` 30 seconds later.
+    ///
+    /// Does nothing but set the message when the plan cannot be read or has
+    /// no macro. It does not check for a macro already running; callers stop
+    /// it first or check `macro_running`.
     fn start_macro(&mut self) {
         let Some(plan) = self.plan() else { return };
         let Some(command) = plan.macro_command else {
@@ -298,6 +370,8 @@ impl Agent {
         }
     }
 
+    /// Closes the macro and everything it started, and marks it as not
+    /// wanted so `watch_crash` leaves it closed.
     fn stop_macro(&mut self) {
         self.wanted = false;
         if let Some(job) = self.macro_job.take() {
@@ -305,6 +379,7 @@ impl Agent {
         }
     }
 
+    /// Reports whether the macro started by this agent still runs.
     fn macro_running(&self) -> bool {
         self.macro_job.as_ref().is_some_and(MacroJob::is_running)
     }
@@ -322,7 +397,8 @@ impl Agent {
     }
 
     /// Catches Roblox if it was opened outside the macro, and writes the
-    /// status Queenbee shows.
+    /// status Queenbee shows. Queenbee treats a status older than 10 seconds
+    /// as a dead agent, so this runs every two seconds.
     fn report(&mut self) {
         let outside = self.bee_job.adopt(jobs::ROBLOX_PLAYER);
         if outside > 0 {
@@ -343,13 +419,15 @@ impl Agent {
     }
 }
 
-/// `%APPDATA%` of this account.
+/// `%APPDATA%` of this account, or an empty path when it is not set.
 fn appdata() -> std::path::PathBuf {
     std::env::var_os("APPDATA").unwrap_or_default().into()
 }
 
 /// Roblox installs per account: download and run the official installer
 /// for this account (no admin rights needed). Blocking: run it in a thread.
+/// Success means Roblox is found afterwards, whatever code the installer
+/// returned; the installer file is deleted in both cases.
 fn install_roblox() -> anyhow::Result<()> {
     let installer = std::env::temp_dir().join("RobloxPlayerInstaller.exe");
     let mut response = crate::rdpwrapkit::http_agent()
@@ -360,10 +438,14 @@ fn install_roblox() -> anyhow::Result<()> {
     let mut reader = response
         .body_mut()
         .with_config()
+        // Stop reading after 200 MB, so a wrong or endless download cannot
+        // fill the disk; the download then ends with an error.
         .limit(200 * 1024 * 1024)
         .reader();
     let mut file = std::fs::File::create(&installer)?;
     std::io::copy(&mut reader, &mut file)?;
+    // Close the file before running it, so every byte is written and no
+    // handle of the agent keeps the installer open while it runs.
     drop(file);
 
     let status = std::process::Command::new(&installer).status()?;
@@ -375,7 +457,8 @@ fn install_roblox() -> anyhow::Result<()> {
 }
 
 /// Roblox is installed for this account when a version folder contains
-/// RobloxPlayerBeta.exe.
+/// RobloxPlayerBeta.exe. A missing `LOCALAPPDATA` or `Roblox\Versions` folder
+/// means not installed.
 fn roblox_installed() -> bool {
     let Some(local) = std::env::var_os("LOCALAPPDATA") else {
         return false;

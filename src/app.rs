@@ -1,10 +1,9 @@
-//! Queenbee user interface: the logic behind the window drawn by Slint
-//! (`ui/app.slint`, Windows 11 Fluent style).
-//!
-//! `QueenbeeApp` holds the whole state and does everything; the window only
-//! shows what `sync` pushes into the `App` global and sends clicks back
-//! through its callbacks (`act`, `bee-changed`, `natro-set`, `dialog-ok`…).
-//! A 250 ms timer reads the sessions, tasks and installs and syncs again.
+//! app.rs runs the Queenbee window: it keeps the whole application state in
+//! `QueenbeeApp`, turns clicks in the Slint window (`ui/app.slint`, Windows
+//! 11 Fluent style) into actions, and pushes the state back into the window.
+//! The window has no logic of its own. It shows what `sync` writes into the
+//! `App` global and sends clicks back through the `act`, `bee-changed`,
+//! `natro-set`, `dialog-ok` and `dialog-cancel` callbacks.
 //!
 //! Layout (a fixed-size window):
 //! ```text
@@ -17,19 +16,40 @@
 //! ```
 //! - Hive: running bees and memory at a glance, then every bee with an
 //!   on/off switch; click one to open its settings right under it (saved
-//!   as you change them);
+//!   as you change them), in four sections: Account, Macro, Session and
+//!   Live (a picture of the bee's screen);
 //! - Macro: the selected bee's Natro settings (applied live), or its
 //!   Revolution presets and the copy window;
-//! - System: macro locations, RDPWrapKit, folders.
+//! - System: General, Macros (where your Natro and Revolution are),
+//!   Remote Desktop (RDPWrapKit, the Remote Desktop warning, session
+//!   windows), Folders.
+//!
+//! Everything here runs on the window's thread, so a slow job would freeze
+//! the window. Admin tasks (with their UAC prompt), copying a bee's macro
+//! before its session opens, switching a bee's macro and installing
+//! RDPWrapKit each run in a background thread that sends its result through
+//! an `mpsc` channel. Every 250 ms (`TICK`) a timer calls `tick`, which
+//! checks those channels with `try_recv`, reads the sessions and the agents'
+//! statuses again every 2 seconds and saves bee settings that stopped
+//! changing; then `sync` updates the window. A channel that closes without a
+//! result means its thread ended early (a panic): the job counts as failed
+//! instead of staying "in progress" forever.
+//!
+//! Queenbee never talks to a bee's agent directly. It leaves orders in a
+//! file (`shared::send_command`) and reads the status file the agent writes
+//! every 2 seconds; a status older than 10 seconds means the agent doesn't
+//! answer. The state shown for a bee combines that status with the open
+//! Windows sessions, the mstsc windows Queenbee launched and the bees still
+//! being prepared (see `QueenbeeApp::state`).
 //!
 //! Opening or closing a session freezes the PC for about a second (Windows
 //! adds or removes a virtual screen). So bees are meant to be started once,
 //! before you play, and left on; their windows open minimized. Queenbee
 //! warns first if your own Roblox or Discord runs.
 //!
-//! Dialogs: New bee, delete confirmation, freeze warning, Windows password,
-//! RDPWrapKit, close confirmation, copy Revolution settings. Right-click menus on the bees and on the
-//! empty part of a page.
+//! Dialogs: New bee, delete confirmation, rename, freeze warning, Windows
+//! password, RDPWrapKit, close confirmation, copy Revolution settings.
+//! Right-click menus on the bees and on the empty part of a page.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -54,46 +74,62 @@ use crate::shared::{self, AgentCommand, AgentStatus};
 use crate::rdp::Show;
 use crate::{admin, credentials, jobs, live, natro, rdp, registry, shell};
 
-/// The window, compiled from `ui/app.slint` by `build.rs`.
+/// The window's Rust types (`AppWindow`, the `App` global, the row structs),
+/// generated from `ui/app.slint` by `build.rs`.
 mod ui {
     slint::include_modules!();
 }
 use ui::{App, AppWindow, BeeRow, CopyTarget, NatroCopy, PresetRow, Tone};
 
+/// Natro Macro's releases page, opened in the browser by the "natro-download"
+/// click so you can get Natro before choosing its folder.
 const NATRO_DOWNLOAD_URL: &str = "https://github.com/NatroTeam/NatroMacro/releases";
-/// How often session and macro states are read again.
+/// How often `poll_states` reads the sessions, the agents' statuses and the
+/// Windows theme again. Setting `last_poll` to `None` skips the wait once.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// Bee settings are saved this long after the last change.
+/// How long a bee's settings must stay unchanged before `autosave_bee_edit`
+/// saves them, so dragging a slider writes the file once instead of at
+/// every step.
 const SAVE_DELAY: Duration = Duration::from_millis(600);
-/// How often the window is brought up to date.
+/// How often the timer in `run` calls `tick` (background results, polling,
+/// autosave) and then `sync` to bring the window up to date.
 const TICK: Duration = Duration::from_millis(250);
-/// Your programs that suffer when a session opens or closes, and their names.
+/// Your programs that suffer when a session opens or closes: process name,
+/// then the name `freeze_risk` shows in the freeze warning.
 const SENSITIVE_APPS: [(&str, &str); 2] =
     [(jobs::ROBLOX_PLAYER, "Roblox"), ("Discord.exe", "Discord")];
 
-/// Bees are identified by their Windows account name in lowercase
-/// (Windows names are case-insensitive).
+/// Returns the key that identifies a bee in Queenbee's maps: its Windows
+/// account name in lowercase, because Windows account names are
+/// case-insensitive: `Bot1` and `bot1` are the same account.
 fn key(user: &str) -> String {
     user.to_lowercase()
 }
 
-/// Tabs at the top.
+/// The tabs at the top of the window, in the order the window shows them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
+    /// The bees, their switches and their settings.
     Hive,
+    /// The selected bee's Natro settings or Revolution presets.
     Macro,
+    /// Queenbee's own settings, macro locations, Remote Desktop, folders.
     System,
 }
 
 impl Page {
+    /// Every tab, in tab order: the window's `show` click and its `page`
+    /// property use the position in this array.
     const ALL: [Page; 3] = [Page::Hive, Page::Macro, Page::System];
 
-    /// Position in `ALL` (and of its tab).
+    /// Returns the page's position in `ALL`, which is also its tab's index
+    /// in the window.
     fn index(self) -> usize {
         self as usize
     }
 
-    /// Its name (`QUEENBEE_PAGE` previews only).
+    /// Returns the tab's name, matched against `QUEENBEE_PAGE` in debug
+    /// previews only.
     #[cfg(debug_assertions)]
     fn label(self) -> &'static str {
         match self {
@@ -104,10 +140,14 @@ impl Page {
     }
 }
 
-/// What a bee is doing, as shown by badges and dots.
+/// What a bee is doing, as shown by badges and dots. `QueenbeeApp::state`
+/// works it out from the sessions, the mstsc windows and the agent's status.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BeeState {
+    /// No session, no mstsc window, nothing being prepared.
     Off,
+    /// Its macro is being prepared or its mstsc window is opening, and no
+    /// session exists yet.
     Opening,
     /// Session open but no window shows it: the macro can't see the game.
     NoWindow,
@@ -115,10 +155,12 @@ enum BeeState {
     Starting,
     /// Session open, macro stopped.
     Idle,
+    /// Session open and the agent reports the macro running.
     Running,
 }
 
 impl BeeState {
+    /// Returns the word shown in the bee's badge.
     fn label(self) -> &'static str {
         match self {
             BeeState::Off => "Off",
@@ -130,6 +172,8 @@ impl BeeState {
         }
     }
 
+    /// Returns the color of the bee's badge and dot: gray when off, accent
+    /// while on its way or idle, warning without a window, green when running.
     fn tone(self) -> Tone {
         match self {
             BeeState::Off => Tone::Secondary,
@@ -139,20 +183,24 @@ impl BeeState {
         }
     }
 
-    /// The session exists (or is being opened): the switch is "on".
+    /// Reports whether the session exists or is being opened, which is when
+    /// the bee's switch shows "on".
     fn is_on(self) -> bool {
         self != BeeState::Off
     }
 }
 
-/// Whole application state.
+/// The whole application state: the configuration, what was last read about
+/// the sessions and agents, the background jobs, and what the window shows.
+/// Maps keyed by bee use `key` (the lowercase account name).
 pub struct QueenbeeApp {
     /// Path of the TOML file (`None` if APPDATA could not be found).
     config_path: Option<PathBuf>,
     /// Folder where `.rdp` files are generated.
     rdp_dir: Option<PathBuf>,
+    /// The bees and general settings, as last loaded or saved.
     config: Config,
-    /// Error from the last load.
+    /// Error from the last load, shown in an info bar.
     config_error: Option<String>,
     /// Is a password saved for each address? (`Err` = could not check)
     credential_state: HashMap<Ipv4Addr, Result<bool, String>>,
@@ -160,17 +208,23 @@ pub struct QueenbeeApp {
     rdpwrapkit: rdpwrapkit::Status,
     /// Where we are in the RDPWrapKit installation.
     install: Install,
-    /// mstsc windows opened by Queenbee, by bee.
+    /// mstsc windows opened by Queenbee, by bee. `tick` forgets a window once
+    /// its process ends; while a bee has one and no session yet, it shows as
+    /// `Opening`.
     mstsc_windows: HashMap<String, Child>,
     /// Open Windows sessions, by bee.
     sessions: HashMap<String, Session>,
-    /// Last status written by each bee's agent.
+    /// Last status written by each bee's agent, fresh or not.
     statuses: HashMap<String, AgentStatus>,
+    /// When `poll_states` last read the sessions and statuses. Actions that
+    /// change a bee set it to `None` so the next tick reads them at once
+    /// instead of up to `POLL_INTERVAL` later.
     last_poll: Option<Instant>,
     /// Physical memory of this PC, in MB.
     total_ram_mb: u64,
-    /// Selected bee.
+    /// Selected bee, as a `key`.
     selected: Option<String>,
+    /// Tab shown at the top.
     page: Page,
     /// The selected bee's settings being edited (saved automatically).
     bee_edit: Option<BeeEdit>,
@@ -183,7 +237,8 @@ pub struct QueenbeeApp {
     dialog: Option<Dialog>,
     /// Password dialog (can open on top of another one).
     password_dialog: Option<PasswordDialog>,
-    /// Admin task running in the background (account creation…).
+    /// Admin task running in the background (account creation…). Only one
+    /// runs at a time: `run_task` refuses another while this is `Some`.
     task: Option<Task>,
     /// Message shown in the corner for a few seconds.
     status: Option<StatusMessage>,
@@ -191,6 +246,8 @@ pub struct QueenbeeApp {
     system_dark: bool,
     /// Theme the window and its title bar were last painted for.
     dark: Option<bool>,
+    /// Ticks since start, saturating; `sync` repaints the title bar during
+    /// the first 8.
     ticks: u32,
     /// The close was confirmed (or needs no confirmation): let it happen.
     quitting: bool,
@@ -198,21 +255,24 @@ pub struct QueenbeeApp {
     close_now: bool,
     /// A dialog just opened: its fields must be filled in the window.
     form_changed: bool,
-    /// Natro settings shown (indexes in `natro.rows`), and "show them
-    /// again from scratch" (text boxes typed in keep their own text).
-    natro_visible: Vec<usize>,
-    natro_reset: bool,
+    /// `natro_visible` and `natro_reset` decide when `sync` rebuilds the
+    /// Natro rows instead of updating them in place. Rebuilding gives new
+    /// text boxes, which drops text typed in the old ones, so it happens only
+    /// when the shown rows change or after a load or undo sets `natro_reset`.
+    natro_visible: Vec<usize>, // indexes in `natro.rows` shown last time
+    natro_reset: bool, // show the rows again from scratch at the next sync
     /// The selected bee's Revolution settings, read again every few seconds.
     revolution_view: Option<RevolutionView>,
     /// Bees whose macro is being prepared (copied…) before their session
     /// opens, in the background so the window never freezes.
     preparing: HashMap<String, Preparing>,
-    /// The bee shown in the Live tab.
+    /// The bee shown in the Live section of the Hive, if that section is open.
     live: Option<LiveView>,
     /// This PC opens the bees' .rdp files without the April 2026 warning
     /// (see `rdp::rdp_files_allowed`).
     rdp_files_allowed: bool,
-    /// Macro switches being prepared in the background.
+    /// Macro switches being prepared in the background, each with the
+    /// message `poll_saves` shows when it ends.
     saves: Vec<Receiver<Result<String, String>>>,
 }
 
@@ -220,11 +280,13 @@ pub struct QueenbeeApp {
 struct Preparing {
     /// Start its macro too (Start all can open the sessions only).
     with_macro: bool,
+    /// Receives `shared::prepare_bee`'s result once the thread ends.
     done: Receiver<Result<(), String>>,
 }
 
-/// The Live tab: which bee, and its last picture.
+/// The Live section of a bee's settings: which bee, and its last picture.
 struct LiveView {
+    /// The bee shown, as a `key`.
     user: String,
     /// When the picture shown was taken.
     taken: Option<SystemTime>,
@@ -234,8 +296,11 @@ struct LiveView {
 
 /// What a Revolution bee's settings hold, as last read.
 struct RevolutionView {
+    /// The bee read, as a `key`.
     user: String,
+    /// When it was read; `refresh_revolution_view` reads again after 3 seconds.
     read_at: Instant,
+    /// The bee's presets and profiles (`None`: no settings file yet).
     summary: Option<Summary>,
     /// Settings sent while the bee was off.
     pending: bool,
@@ -246,6 +311,7 @@ struct RevolutionView {
 enum Spot {
     /// Your own Revolution Macro.
     Pc,
+    /// A Revolution bee, by account name.
     Bee(String),
     /// A saved export, by name.
     Export(String),
@@ -253,87 +319,129 @@ enum Spot {
     NewExport,
 }
 
-/// The copy window.
+/// The state of the copy window for Revolution settings.
 struct CopyForm {
+    /// Every place to copy from, in the order of the window's list.
     sources: Vec<Spot>,
+    /// Index of the chosen source in `sources`.
     source: usize,
     /// Where it can go, ticked or not, with a word about each.
     targets: Vec<CopyChoice>,
     /// What the source holds, or why it can't be read.
     summary: Result<Summary, String>,
+    /// Which parts of the settings to copy (ticked in the window).
     parts: Parts,
+    /// Name typed for a new export.
     export_name: String,
+    /// Why the last copy failed, shown in the window.
     error: Option<String>,
 }
 
+/// One place the copy window can copy to.
 struct CopyChoice {
+    /// The place itself.
     spot: Spot,
+    /// Ticked in the window.
     on: bool,
+    /// Short text shown next to it (on, off, waiting…).
     note: String,
 }
 
 /// RDPWrapKit installation steps.
 enum Install {
+    /// Nothing happening.
     Idle,
+    /// The confirmation dialog is open.
     Confirming,
+    /// The installer thread is working.
     Running {
+        /// Steps and the final result, sent by `rdpwrapkit::download_and_install`.
         events: Receiver<InstallEvent>,
+        /// Last step, shown in an info bar.
         step: String,
     },
 }
 
+/// The dialog open over the page (the password dialog is separate, see
+/// `QueenbeeApp::password_dialog`).
 enum Dialog {
+    /// Add a bee: a new account or one that already exists.
     NewBee(NewBeeForm),
+    /// Confirm deleting `user`; `delete_account` also deletes its Windows
+    /// account (ticked by default for accounts Queenbee made).
     Delete {
         user: String,
         delete_account: bool,
     },
     /// Your Roblox / Discord runs and `action` opens or closes sessions.
+    /// `apps` names the programs found; `dont_ask` is the "don't ask again"
+    /// box, which turns the warning off when ticked.
     SessionWarning {
         action: Action,
         apps: Vec<String>,
         dont_ask: bool,
     },
-    /// Closing Queenbee while bees are on.
+    /// Closing Queenbee while bees are on. `stop` signs the bees out on the
+    /// way out; `dont_ask` skips this dialog next time. `stop` starts from
+    /// the saved setting, `dont_ask` unticked; OK saves both.
     Quit {
         stop: bool,
         dont_ask: bool,
     },
     /// Copy Revolution Macro settings.
     Copy(Box<CopyForm>),
-    /// Rename a bee and its Windows account.
+    /// Rename the bee `user` and its Windows account; `error` says why the
+    /// last try was refused.
     Rename {
         user: String,
         error: Option<String>,
     },
 }
 
+/// The New bee dialog's fields, as last read from the window or as first
+/// suggested by `open_new_bee`.
 struct NewBeeForm {
     /// `true` = use an account that already exists.
     existing: bool,
+    /// Windows account name typed.
     user: String,
     /// Only for an existing account (a new one gets a random password).
     password: Zeroizing<String>,
+    /// Roblox username (may stay empty).
     roblox: String,
+    /// Natro or Revolution.
     macro_kind: MacroKind,
+    /// Session width in pixels.
     width: u32,
+    /// Session height in pixels.
     height: u32,
+    /// Memory limit, in MB.
     memory_limit_mb: u32,
+    /// Why the form was refused, shown in the dialog.
     error: Option<String>,
 }
 
+/// The selected bee's settings as the window edits them, before they are
+/// saved into `QueenbeeApp::config`.
 struct BeeEdit {
+    /// The bee edited, as a `key`.
     user: String,
+    /// The edited copy of its settings.
     bee: Bee,
-    /// Changed and not saved yet, since…
+    /// When the first unsaved change was made (`None`: nothing to save).
+    /// `autosave_bee_edit` saves once `SAVE_DELAY` has passed since then.
     dirty_since: Option<Instant>,
 }
 
+/// The selected Natro bee's settings file, as the Macro page edits it.
 struct NatroEditor {
+    /// The bee whose file this is, as a `key`.
     user: String,
+    /// Every setting, or why the file could not be read.
     rows: Result<Vec<NatroRow>, String>,
     /// Sections of the file, in order.
     sections: Vec<String>,
+    /// Index of the section shown in `sections`.
     section: usize,
     /// Search text (empty = show the selected section).
     search: String,
@@ -341,14 +449,19 @@ struct NatroEditor {
 
 /// A Natro setting being edited, and its value in the file.
 struct NatroRow {
+    /// Section, key and the value being edited.
     setting: Setting,
+    /// Value in the file when it was loaded (a row differs = changed).
     original: String,
     /// An on/off setting (shown as a switch).
     switch: bool,
 }
 
+/// The dialog that saves a bee's Windows password in the Credential Manager.
 struct PasswordDialog {
+    /// The bee's address: the password is saved for it.
     host: Ipv4Addr,
+    /// The bee's account name.
     user: String,
     /// Wiped from memory when the dialog closes.
     password: Zeroizing<String>,
@@ -357,22 +470,31 @@ struct PasswordDialog {
 /// A blocking job (usually an admin task with its UAC prompt) running in
 /// a background thread so the window stays responsive.
 struct Task {
+    /// What it does, shown in the info bar while it runs.
     label: String,
+    /// Receives the job's result once its thread ends.
     result: Receiver<TaskResult>,
 }
 
+/// What a background task reports once it ends, applied by `poll_task`.
 struct TaskResult {
+    /// Change to make in the configuration.
     effect: Effect,
+    /// Text for the corner message.
     message: String,
+    /// Show the message as an error.
     is_error: bool,
 }
 
 /// What to change in the configuration once a task is done.
 enum Effect {
+    /// Nothing (the task failed or changed nothing Queenbee keeps).
     None,
     /// The Remote Desktop warning no longer stops the bees.
     RdpFilesAllowed,
+    /// Add this new bee and select it.
     AddBee(Box<Bee>),
+    /// Forget the bee with this account name.
     RemoveBee(String),
     /// The bee `old` is now `new`; ask its password again if `ask_password`.
     RenameBee {
@@ -382,9 +504,13 @@ enum Effect {
     },
 }
 
+/// The message shown in the corner of the window (the "toast").
 struct StatusMessage {
+    /// Text shown.
     text: String,
+    /// Shown in red, and longer (8 seconds instead of 3.5).
     is_error: bool,
+    /// When it was set; `sync` hides it once it is old enough.
     at: Instant,
 }
 
@@ -392,14 +518,21 @@ struct StatusMessage {
 /// into one, see `QueenbeeApp::act`).
 #[derive(Clone)]
 enum Action {
+    /// Read the settings, RDPWrapKit and the sessions again.
     Refresh,
+    /// Open the RDPWrapKit confirmation dialog.
     InstallRdpWrapKit,
     /// Bring back the Remote Desktop warning of before (admin rights).
     AllowRdpFiles,
+    /// Open the New bee dialog.
     NewBee,
+    /// Choose your Natro Macro folder.
     BrowseNatro,
+    /// Choose your RevolutionMacro.exe.
     BrowseRevolution,
+    /// Select this bee.
     Select(String),
+    /// Show this tab.
     Show(Page),
     /// Select a bee and show one of its pages.
     OpenPage(String, Page),
@@ -409,15 +542,21 @@ enum Action {
     Pause(String),
     /// Stop the macro and sign the session out.
     Stop(String),
+    /// Start every bee that isn't running (macros too, unless set otherwise).
     StartAll,
+    /// Stop every running macro, keep the sessions.
     PauseAll,
+    /// Turn every bee that is on off.
     StopAll,
     /// Show the session window (open the session if needed).
     OpenWindow(String),
     /// Same, maximized: to use the bee with the mouse and keyboard.
     FullScreen(String),
+    /// Ask before deleting this bee.
     Delete(String),
+    /// Open the password dialog for this bee.
     Password(String),
+    /// Open this folder in Explorer (created first if missing).
     OpenFolder(PathBuf),
     /// Open the copy window for Revolution settings: from this bee
     /// (`from`), or to this bee (`to`).
@@ -425,15 +564,21 @@ enum Action {
         from: Option<String>,
         to: Option<String>,
     },
+    /// Save the changed Natro settings of the selected bee.
     ApplyNatro,
+    /// Put the Natro settings back to their values in the file.
     UndoNatro,
     /// Copy your Natro folder again into the bee's own copy.
     UpdateNatro(String),
     /// Fix the bee's Natro copy so it only closes its own Roblox.
     FixNatro(String),
+    /// Warn before opening or closing a session while Roblox or Discord runs.
     SetSessionWarning(bool),
+    /// Follow Windows, or always light or dark.
     SetTheme(ThemeChoice),
+    /// Ask before closing Queenbee while bees are on.
     SetConfirmClose(bool),
+    /// Sign the bees out when Queenbee closes.
     SetStopOnClose(bool),
     /// Start all also starts the macros (otherwise: the sessions only).
     SetStartAllMacros(bool),
@@ -446,6 +591,9 @@ enum Action {
 }
 
 impl QueenbeeApp {
+    /// Builds the starting state: loads the settings, checks RDPWrapKit, the
+    /// Remote Desktop warning and the saved passwords, and selects the first
+    /// bee. Sessions and statuses are read at the first `tick`.
     fn new() -> Self {
         let mut app = Self {
             config_path: config::config_path().ok(),
@@ -490,6 +638,10 @@ impl QueenbeeApp {
 
     // ----- Configuration -----
 
+    /// Loads the settings file again. On failure the previous settings stay
+    /// in memory and `config_error` holds the reason for the info bar. Either
+    /// way the bee being edited is dropped without saving, and the saved
+    /// passwords and Natro checks are read again.
     fn reload_config(&mut self) {
         let Some(path) = &self.config_path else {
             self.config_error = Some("%APPDATA% folder not found".into());
@@ -505,9 +657,15 @@ impl QueenbeeApp {
         }
         self.bee_edit = None;
         self.refresh_credentials();
+        // The checks read each bee's Natro scripts; after a reload they may
+        // be stale, and `natro_check` reads them again when next shown.
         self.natro_checks.clear();
     }
 
+    /// Writes `config` to the settings file and reports whether it worked.
+    /// A write error is shown in the corner; without an APPDATA folder it
+    /// returns `false` silently (the info bar already says so). Callers that
+    /// changed `config` first decide whether to keep the change.
     fn save_config(&mut self) -> bool {
         let Some(path) = &self.config_path else {
             return false;
@@ -521,6 +679,8 @@ impl QueenbeeApp {
         }
     }
 
+    /// Asks the Credential Manager again whether each bee's address has a
+    /// saved password, without reading the passwords.
     fn refresh_credentials(&mut self) {
         self.credential_state = self
             .config
@@ -535,10 +695,14 @@ impl QueenbeeApp {
             .collect();
     }
 
+    /// Reports whether a password is known to be saved for the bee, as of
+    /// the last `refresh_credentials`. A failed check counts as no password.
     fn has_password(&self, bee: &Bee) -> bool {
         self.credential_state.get(&bee.host) == Some(&Ok(true))
     }
 
+    /// Shows `text` in the corner, replacing the previous message, in red
+    /// when `is_error`.
     fn set_status(&mut self, text: impl Into<String>, is_error: bool) {
         self.status = Some(StatusMessage {
             text: text.into(),
@@ -547,17 +711,22 @@ impl QueenbeeApp {
         });
     }
 
+    /// Returns the bee using the Windows account `user`, in any letter case.
     fn bee(&self, user: &str) -> Option<&Bee> {
         self.config.bee(user)
     }
 
+    /// Returns the selected bee, if one is selected and still exists.
     fn selected_bee(&self) -> Option<&Bee> {
         self.selected.as_deref().and_then(|user| self.bee(user))
     }
 
     // ----- Live state -----
 
-    /// Reads the sessions and the agents' statuses (every 2 seconds).
+    /// Reads the sessions, the agents' statuses and the Windows theme again,
+    /// at most once per `POLL_INTERVAL` unless `last_poll` was cleared. It
+    /// also takes the taskbar buttons of the bees' minimized windows away
+    /// again when they should stay out of the taskbar.
     fn poll_states(&mut self) {
         if self
             .last_poll
@@ -568,7 +737,8 @@ impl QueenbeeApp {
         self.last_poll = Some(Instant::now());
         self.system_dark = system_dark();
         self.sessions = sessions::list();
-        // Minimized session windows stay out of the taskbar.
+        // Minimized session windows stay out of the taskbar. Windows may put
+        // a button back (Explorer restarting…), so this runs at every poll.
         if !self.config.general.session_windows_in_taskbar {
             for bee in &self.config.bees {
                 if self.sessions.contains_key(&key(&bee.windows_user)) {
@@ -619,13 +789,29 @@ impl QueenbeeApp {
         }
     }
 
-    /// The bee's agent answered in the last seconds (its session is open).
+    /// Returns the agent's status when the bee's session is open and the
+    /// agent wrote it in the last 10 seconds (`AgentStatus::is_fresh`).
+    /// `None` means there is no agent to give orders to right now, so
+    /// callers fall back (an admin sign-out, applying settings later).
     fn agent_status(&self, user: &str) -> Option<&AgentStatus> {
         let user = key(user);
         self.sessions.contains_key(&user).then_some(())?;
         self.statuses.get(&user).filter(|status| status.is_fresh())
     }
 
+    /// Works out what the bee is doing from three sources that change on
+    /// their own: the Windows sessions, the mstsc windows and preparation
+    /// threads Queenbee started, and the agent's status file.
+    ///
+    /// Without a session, a bee still being prepared or whose mstsc window
+    /// is opening counts as `Opening`, so its switch stays on during the
+    /// seconds before Windows lists the session. A session that no window
+    /// shows is `NoWindow` whatever the agent says, because the macro can't
+    /// see the game then.
+    ///
+    /// A connected session is `Running` or `Idle` only while the agent's
+    /// status is fresh; a stale or missing status shows as `Starting`, the
+    /// state of a session whose agent hasn't started yet.
     fn state(&self, bee: &Bee) -> BeeState {
         let user = key(&bee.windows_user);
         match self.sessions.get(&user).map(|session| session.state) {
@@ -642,7 +828,15 @@ impl QueenbeeApp {
         }
     }
 
-    /// One line about what the bee is doing, and its color.
+    /// Returns one line about what the bee is doing, and its color, for the
+    /// bee's row while it is on.
+    ///
+    /// Without a session the line says which step is under way: preparing
+    /// the macro, then opening the session. With one, a fresh status gives
+    /// the agent's own message, and a status that isn't fresh says the agent
+    /// doesn't answer, in red. Status files are never deleted, so that also
+    /// shows while a bee signs in again after an earlier session. No status
+    /// file at all means the agent never ran, as at a bee's first sign-in.
     fn activity(&self, bee: &Bee) -> (String, Tone) {
         let user = key(&bee.windows_user);
         if !self.sessions.contains_key(&user) {
@@ -679,7 +873,10 @@ impl QueenbeeApp {
     // ----- Actions -----
 
     /// Does `action` open or close a session while your Roblox or Discord
-    /// runs? Then it returns their names, to warn you first.
+    /// runs? Then it returns their names, to warn you first. Returns `None`
+    /// when the warning is turned off, when the action connects or signs out
+    /// nothing (showing a window that already exists, pausing…), or when
+    /// neither program runs in your session.
     fn freeze_risk(&self, action: &Action) -> Option<Vec<String>> {
         if self.config.general.skip_session_warning {
             return None;
@@ -711,7 +908,9 @@ impl QueenbeeApp {
         (!apps.is_empty()).then_some(apps)
     }
 
-    /// Handles a click, after a warning if it would freeze your game.
+    /// Handles a click, after a warning if it would freeze your game. When
+    /// `freeze_risk` finds a risk, the action waits in the warning dialog
+    /// and runs only if you press OK there (see `dialog_ok`).
     fn handle(&mut self, action: Action) {
         if let Some(apps) = self.freeze_risk(&action) {
             self.dialog = Some(Dialog::SessionWarning {
@@ -725,12 +924,18 @@ impl QueenbeeApp {
         self.perform(action);
     }
 
+    /// Does what `action` asks, without the freeze warning: `handle` calls
+    /// it once the warning is settled, and `dialog_ok` calls it after the
+    /// warning's OK. Errors end up in the corner message; long or blocking
+    /// work goes to a background thread.
     fn perform(&mut self, action: Action) {
         match action {
             Action::Refresh => {
                 self.rdp_files_allowed = rdp::rdp_files_allowed();
                 self.reload_config();
                 self.rdpwrapkit = rdpwrapkit::check();
+                // Read the sessions at the next tick, and the Natro file
+                // when the Macro page shows it again.
                 self.last_poll = None;
                 self.natro = None;
                 if self.config_error.is_none() {
@@ -799,6 +1004,7 @@ impl QueenbeeApp {
             }
             Action::Start(user) => self.start(&user, true),
             Action::Pause(user) => {
+                // Without an agent nothing runs a macro to stop.
                 if self.agent_status(&user).is_some() {
                     match shared::send_command(&user, AgentCommand::StopMacro) {
                         Ok(()) => self.set_status(
@@ -807,6 +1013,8 @@ impl QueenbeeApp {
                         ),
                         Err(e) => self.set_status(format!("{e:#}"), true),
                     }
+                    // Poll at the next tick so the badge follows the agent
+                    // without waiting up to `POLL_INTERVAL`.
                     self.last_poll = None;
                 }
             }
@@ -823,6 +1031,8 @@ impl QueenbeeApp {
                 for user in &users {
                     self.start(user, with_macro);
                 }
+                // One summary line for several bees, unless a start already
+                // put an error in the corner: hiding it would lose the reason.
                 if users.len() > 1 && !self.status.as_ref().is_some_and(|s| s.is_error) {
                     let what = if with_macro { "" } else { " (sessions only)" };
                     self.set_status(format!("Starting {} bees{what}…", users.len()), false);
@@ -836,6 +1046,8 @@ impl QueenbeeApp {
                     .filter(|bee| self.state(bee) == BeeState::Running)
                     .map(|bee| bee.windows_user.clone())
                     .collect();
+                // A bee whose order can't be written keeps running and its
+                // badge still says so; one message covers all the bees.
                 for user in users {
                     let _ = shared::send_command(&user, AgentCommand::StopMacro);
                 }
@@ -876,6 +1088,9 @@ impl QueenbeeApp {
                 }
             }
             Action::OpenFolder(dir) => {
+                // A bee's folder may not exist before its first start: create
+                // it so Explorer opens it. Failures leave nothing to undo, and
+                // a missing window is the visible sign.
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = Command::new("explorer.exe").arg(dir).spawn();
             }
@@ -897,6 +1112,9 @@ impl QueenbeeApp {
                 match shared::recopy_natro(&user, &self.config.general) {
                     Ok(()) => {
                         let mut message = format!("{user}'s Natro copy updated.");
+                        // A running bee restarts its macro to use the new copy.
+                        // The copy is done either way, so a failed order only
+                        // means the old macro keeps running until the next start.
                         if self.agent_status(&user).is_some() {
                             let _ = shared::send_command(&user, AgentCommand::RestartMacro);
                             message.push_str(" Restarting the macro…");
@@ -905,6 +1123,8 @@ impl QueenbeeApp {
                     }
                     Err(e) => self.set_status(format!("Cannot update {user}'s Natro: {e:#}"), true),
                 }
+                // The scripts changed (even a failed copy may have written
+                // some): check them again when the window next shows them.
                 self.natro_checks.remove(&key(&user));
             }
             Action::FixNatro(user) => {
@@ -915,6 +1135,8 @@ impl QueenbeeApp {
                     ),
                     Err(e) => self.set_status(format!("{e:#}"), true),
                 }
+                // The patch rewrote the scripts: drop the cached check so the
+                // badge shows the new result.
                 self.natro_checks.remove(&key(&user));
             }
             Action::SetSessionWarning(warn) => {
@@ -937,6 +1159,8 @@ impl QueenbeeApp {
             Action::SetWindowsInTaskbar(on) => {
                 self.config.general.session_windows_in_taskbar = on;
                 self.save_config();
+                // Put the buttons back now; hiding them again is left to
+                // `poll_states`, which does it at every poll while this is off.
                 if on {
                     for bee in &self.config.bees {
                         let pid = self.mstsc_windows.get(&key(&bee.windows_user)).map(Child::id);
@@ -967,7 +1191,9 @@ impl QueenbeeApp {
         }
     }
 
-    /// Is the bee's Natro copy fixed? (cached: the scripts are big)
+    /// Is the bee's Natro copy fixed? (cached: the scripts are big). The
+    /// first call reads the scripts; later calls return the cached result
+    /// until a reload, a start, a rename or a Natro update or fix removes it.
     fn natro_check(&mut self, user: &str) -> OwnerCheck {
         *self
             .natro_checks
@@ -975,6 +1201,8 @@ impl QueenbeeApp {
             .or_insert_with(|| natro::owner_check(&shared::natro_dir(user)))
     }
 
+    /// Opens the New bee dialog with suggested values: the next free "botN"
+    /// name, the first resolution and the default memory limit.
     fn open_new_bee(&mut self) {
         let general = &self.config.general;
         // Suggest the macro that is set up.
@@ -1000,6 +1228,15 @@ impl QueenbeeApp {
     /// Turns a bee on: prepares its macro (in the background: copying a
     /// macro takes a moment), then opens its session and, if `with_macro`,
     /// asks its agent to start the macro (see `finish_start`).
+    ///
+    /// Pending bee settings are saved first, so the thread prepares the bee
+    /// from the settings you see. Without a saved password nothing starts
+    /// and the password dialog opens instead. A bee already being prepared
+    /// is left alone, so pressing Start twice copies its macro once.
+    ///
+    /// The thread works on a copy of the bee and the general settings and
+    /// sends its result through `preparing`; `poll_preparing` picks it up at
+    /// a later tick, and the bee shows as `Opening` meanwhile.
     fn start(&mut self, user: &str, with_macro: bool) {
         self.flush_bee_edit();
         let Some(mut bee) = self.bee(user).cloned() else {
@@ -1027,14 +1264,20 @@ impl QueenbeeApp {
         let (sender, done) = mpsc::channel();
         std::thread::spawn(move || {
             let result = shared::prepare_bee(&bee, &general).map_err(|e| format!("{e:#}"));
+            // Sending fails only once the receiver is gone (Queenbee is
+            // closing): nobody is left to tell.
             let _ = sender.send(result);
         });
         self.preparing
             .insert(key(user), Preparing { with_macro, done });
+        // Poll at the next tick so the row switches to `Opening` at once.
         self.last_poll = None;
     }
 
-    /// Bees whose preparation finished: open their session.
+    /// Opens the session of each bee whose preparation finished, or shows
+    /// why it failed. Called at every tick; it never waits for a thread.
+    /// A thread that ended without sending a result (a panic) counts as a
+    /// failure, so the bee leaves `Opening` instead of waiting forever.
     fn poll_preparing(&mut self) {
         let finished: Vec<(String, bool, Result<(), String>)> = self
             .preparing
@@ -1058,7 +1301,11 @@ impl QueenbeeApp {
         }
     }
 
-    /// Second half of `start`, once the bee's macro is ready.
+    /// Second half of `start`, once the bee's macro is ready: leaves the
+    /// "start the macro" order if `with_macro`, then opens a minimized
+    /// session window unless the session is already shown. If the order
+    /// can't be written, no window opens and the error is shown. A bee
+    /// deleted meanwhile is skipped.
     fn finish_start(&mut self, user: &str, with_macro: bool) {
         let Some(bee) = self.bee(user).cloned() else {
             return;
@@ -1070,6 +1317,8 @@ impl QueenbeeApp {
             self.set_status(format!("{e:#}"), true);
             return;
         }
+        // `prepare_bee` may have copied or patched the bee's Natro: check
+        // its scripts again.
         self.natro_checks.remove(&key(user));
         // A connected session just gets the order: opening a window again
         // would reconnect it, and freeze the PC for nothing.
@@ -1080,10 +1329,13 @@ impl QueenbeeApp {
         if connected || self.open_window(&bee, Show::Minimized) {
             self.set_status(format!("Starting {}…", bee.windows_user), false);
         }
+        // Poll at the next tick: the new mstsc window or order shows sooner.
         self.last_poll = None;
     }
 
-    /// Shows the bee's session window (opens the session if it has none).
+    /// Shows the bee's session window in front, as `how` says. When no
+    /// window shows the bee, it opens one, which connects the session and
+    /// may freeze the PC for a second (`handle` warns before that).
     fn show_window(&mut self, user: &str, how: Show) {
         if let Some(bee) = self.bee(user).cloned() {
             let pid = self.mstsc_windows.get(&key(user)).map(Child::id);
@@ -1094,13 +1346,18 @@ impl QueenbeeApp {
     }
 
     /// Turns a bee off: the agent stops the macro and signs the session out.
+    /// Without a session yet, it only closes the mstsc window being opened.
+    /// Without an agent that answers, it signs the session out through an
+    /// admin task instead (UAC prompt), which needs no agent.
     fn stop(&mut self, user: &str) {
         let Some(bee) = self.bee(user).cloned() else {
             return;
         };
         let name = bee.windows_user.clone();
         let Some(session) = self.sessions.get(&key(&name)).copied() else {
-            // Not open yet: just close the window being opened.
+            // Not open yet: just close the window being opened. The window
+            // is forgotten even if `kill` fails: there is no other way to
+            // close it from here.
             if let Some(mut child) = self.mstsc_windows.remove(&key(&name)) {
                 let _ = child.kill();
             }
@@ -1129,11 +1386,16 @@ impl QueenbeeApp {
                 },
             );
         }
+        // Poll at the next tick so the row follows the sign-out sooner.
         self.last_poll = None;
     }
 
     /// Opens the bee's session in an mstsc window, shown `how` (minimized:
-    /// without taking the focus). Returns `false` on error.
+    /// without taking the focus). Returns `false` on error, after showing
+    /// why in the corner or opening the password dialog when no password is
+    /// saved. Returns `true` without a second window when Queenbee already
+    /// has an mstsc window for the bee. Windows' "Unknown remote connection"
+    /// warning is answered by `rdp::launch`, so the session opens alone.
     fn open_window(&mut self, bee: &Bee, how: Show) -> bool {
         if !self.rdpwrapkit.is_installed() {
             self.set_status("Install RDPWrapKit first (System tab).", true);
@@ -1160,7 +1422,9 @@ impl QueenbeeApp {
                 if how == Show::Minimized {
                     rdp::keep_minimized(child.id(), bee.host);
                 } else {
-                    // The .rdp file opens it minimized: bring it up.
+                    // The .rdp file opens it minimized: bring it up. The
+                    // window appears some time after mstsc starts, so a
+                    // thread tries every 200 ms and gives up after 10 seconds.
                     let (pid, host) = (child.id(), bee.host);
                     std::thread::spawn(move || {
                         for _ in 0..50 {
@@ -1172,18 +1436,7 @@ impl QueenbeeApp {
                     });
                 }
                 self.mstsc_windows.insert(user, child);
-                if self.rdp_files_allowed {
-                    self.set_status(format!("Opening {}…", bee.windows_user), false);
-                } else {
-                    self.set_status(
-                        format!(
-                            "Opening {}… If Windows asks \"Unknown remote connection\", \
-                             see System > Remote Desktop.",
-                            bee.windows_user
-                        ),
-                        true,
-                    );
-                }
+                self.set_status(format!("Opening {}…", bee.windows_user), false);
                 true
             }
             Err(e) => {
@@ -1195,6 +1448,11 @@ impl QueenbeeApp {
 
     // ----- Background tasks -----
 
+    /// Runs `job` in a background thread and shows `label` in the info bar
+    /// until it ends. Only one task runs at a time: while one runs, the new
+    /// job is dropped without running and the corner says to wait. The job
+    /// must not touch `QueenbeeApp`; its `TaskResult` says what to change,
+    /// and `poll_task` applies it on the window's thread.
     fn run_task(&mut self, label: String, job: impl FnOnce() -> TaskResult + Send + 'static) {
         if self.task.is_some() {
             self.set_status("Wait for the current task to finish.", true);
@@ -1203,11 +1461,17 @@ impl QueenbeeApp {
         // The result is picked up by `poll_task` (every tick).
         let (sender, result) = mpsc::channel();
         std::thread::spawn(move || {
+            // Fails only once the receiver is gone, as Queenbee closes.
             let _ = sender.send(job());
         });
         self.task = Some(Task { label, result });
     }
 
+    /// Applies the result of the background task once it ends: changes the
+    /// configuration as its `Effect` says, saves it, and shows its message.
+    /// Called at every tick; does nothing while the task still runs. A task
+    /// thread that ended without a result (a panic) is reported as an error
+    /// and changes nothing.
     fn poll_task(&mut self) {
         let Some(task) = &self.task else { return };
         let result = match task.result.try_recv() {
@@ -1241,9 +1505,15 @@ impl QueenbeeApp {
                     bee.windows_user = new.clone();
                 }
                 self.save_config();
+                // The old name's .rdp file is useless now (the next launch
+                // writes one under the new name). If it can't be deleted it
+                // only takes a little disk space.
                 if let Some(dir) = &self.rdp_dir {
                     let _ = std::fs::remove_file(dir.join(format!("{old}.rdp")));
                 }
+                // Everything kept under the old name would show the wrong
+                // bee or read the old folder: drop it and let the next sync
+                // build it again for the new name.
                 self.selected = Some(key(&new));
                 self.bee_edit = None;
                 self.natro = None;
@@ -1265,12 +1535,29 @@ impl QueenbeeApp {
                 self.selected = self.config.bees.first().map(|bee| key(&bee.windows_user));
             }
         }
+        // Tasks add, remove or rename accounts and passwords: read the
+        // passwords and sessions again rather than guessing what changed.
         self.refresh_credentials();
         self.last_poll = None;
         self.set_status(result.message, result.is_error);
     }
 
-    /// Checks the "New bee" form and starts the admin task.
+    /// Checks the "New bee" form and starts the admin task. Returns `false`
+    /// with `form.error` set when the form is refused, so the dialog stays
+    /// open; `true` once the task is started. `true` also comes back when
+    /// `run_task` refuses the task because another one runs; the corner
+    /// says so, and an existing account's password stays saved then.
+    ///
+    /// For an existing account the password is saved in your own Credential
+    /// Manager before the task starts (no admin rights needed; the admin
+    /// task never receives it). If the task then fails to set up the
+    /// account, it deletes that password again so a failed attempt leaves
+    /// nothing behind.
+    ///
+    /// The bee is added to the configuration only through
+    /// `Effect::AddBee`, after the account exists. A failure while preparing
+    /// its macro still adds it, with an error message, because the account
+    /// is already there and Start prepares the macro again.
     fn create_bee(&mut self, form: &mut NewBeeForm) -> bool {
         let user = form.user.trim().to_owned();
         let error = if let Err(e) = config::validate_user_name(&user) {
@@ -1312,6 +1599,8 @@ impl QueenbeeApp {
                 admin::create_account(&user, host)
             };
             if let Err(e) = account {
+                // Undo the password saved above. If that fails too, the
+                // setup error below is still the one worth showing.
                 if existing {
                     let _ = credentials::delete(host);
                 }
@@ -1335,7 +1624,8 @@ impl QueenbeeApp {
         true
     }
 
-    /// Error to show if the chosen macro isn't set up yet.
+    /// Returns the error to show if the chosen macro isn't set up yet in the
+    /// System tab, or `None` when it is.
     fn missing_macro(&self, kind: MacroKind) -> Option<String> {
         let general = &self.config.general;
         match kind {
@@ -1349,11 +1639,18 @@ impl QueenbeeApp {
         }
     }
 
+    /// Deletes the bee in an admin task: its Windows account if
+    /// `delete_account`, otherwise only what made it a bee, then its saved
+    /// password and its shared folder. If the account step fails, nothing
+    /// else is removed and the bee stays. Once it succeeds the bee is removed
+    /// from the configuration (`Effect::RemoveBee`) even when some of its
+    /// files remain, and the message gives the error.
     fn delete_bee(&mut self, user: String, delete_account: bool) {
         let Some(bee) = self.bee(&user).cloned() else {
             return;
         };
-        // The session ends: forget its window.
+        // The session ends: forget its window. It is forgotten even if
+        // `kill` fails, since the bee is going away.
         if let Some(mut child) = self.mstsc_windows.remove(&key(&user)) {
             let _ = child.kill();
         }
@@ -1370,6 +1667,8 @@ impl QueenbeeApp {
                     is_error: true,
                 };
             }
+            // The account is gone or released: a password left behind can't
+            // block anything, and a new bee at this address saves its own.
             let _ = credentials::delete(bee.host);
             let (message, is_error) = match shared::remove_bee(&user) {
                 Ok(()) => (format!("{user} deleted."), false),
@@ -1386,7 +1685,8 @@ impl QueenbeeApp {
         });
     }
 
-    /// Opens the Rename dialog (the bee must be off).
+    /// Opens the Rename dialog (the bee must be off). For a bee that is on,
+    /// the corner says to stop it first and no dialog opens.
     fn open_rename(&mut self, user: &str) {
         let Some(bee) = self.bee(user).cloned() else {
             return;
@@ -1403,7 +1703,19 @@ impl QueenbeeApp {
     }
 
     /// Checks the new name and starts the admin task. `Err` = what's wrong
-    /// (the dialog stays open).
+    /// (the dialog stays open). A change of letter case alone is allowed.
+    ///
+    /// The bee must be off, because its account, folder and session window
+    /// all carry the name. Pending settings are saved and its mstsc window
+    /// is closed first. The task renames the Windows account, then the
+    /// bee's shared folder. A failed account rename stops there and changes
+    /// nothing; a failed folder rename still renames the bee, because the
+    /// account already has the new name.
+    ///
+    /// The configuration changes only through `Effect::RenameBee`, once the
+    /// task ends. Accounts Queenbee made get a new random password, saved
+    /// by the task; for your own accounts the password dialog opens so you
+    /// save the password again under the new name.
     fn rename_bee(&mut self, user: &str, new: &str) -> Result<(), String> {
         let new = new.trim().to_owned();
         config::validate_user_name(&new).map_err(|e| format!("{e}"))?;
@@ -1420,6 +1732,9 @@ impl QueenbeeApp {
             return Err("Stop this bee first.".into());
         }
         self.flush_bee_edit();
+        // Close any mstsc window still listed under the old name: after the
+        // rename nothing would look it up again. It is forgotten even if
+        // `kill` fails.
         if let Some(mut child) = self.mstsc_windows.remove(&key(user)) {
             let _ = child.kill();
         }
@@ -1456,7 +1771,8 @@ impl QueenbeeApp {
 
     // ----- Bee settings, saved automatically -----
 
-    /// Saves the edited bee if it changed and the delay has passed.
+    /// Saves the edited bee once `SAVE_DELAY` has passed since its first
+    /// unsaved change. Called at every tick.
     fn autosave_bee_edit(&mut self) {
         if self
             .bee_edit
@@ -1468,7 +1784,23 @@ impl QueenbeeApp {
         }
     }
 
-    /// Saves the edited bee now if it changed.
+    /// Saves the edited bee now if it changed. Actions that read the bee's
+    /// settings or move away from them (start, rename, selecting another
+    /// bee or tab) call this first so they never act on stale settings.
+    ///
+    /// The change is checked before anything is written. Switching to a
+    /// macro that isn't set up puts the old macro back in the form and
+    /// saves nothing. Otherwise the new settings replace the bee in
+    /// `config` and the file is written; if writing fails, the previous
+    /// settings go back into `config`, so memory and file stay the same.
+    /// The form keeps the unsaved values and is saved again only after the
+    /// next change.
+    ///
+    /// After a successful save the bee's files follow. A new macro must be
+    /// copied, which can take a while, so a background thread prepares the
+    /// bee and restarts a running macro, and `poll_saves` reports the
+    /// result. Other changes only rewrite the bee's plan, which the agent
+    /// reads by itself.
     fn flush_bee_edit(&mut self) {
         let Some(edit) = &mut self.bee_edit else {
             return;
@@ -1505,7 +1837,9 @@ impl QueenbeeApp {
         }
         if macro_changed {
             // The new macro must be copied first: in the background, the
-            // window stays responsive (see `poll_saves`).
+            // window stays responsive (see `poll_saves`). The Natro editor
+            // belonged to the old macro: drop it so the Macro page reads
+            // the bee's files again.
             self.natro = None;
             let restart = self.agent_status(&name).is_some();
             let general = self.config.general.clone();
@@ -1521,6 +1855,7 @@ impl QueenbeeApp {
                         Ok(format!("{name}: macro switched."))
                     })
                     .map_err(|e| format!("{name}: saved, but {e:#}"));
+                // Fails only once the receiver is gone, as Queenbee closes.
                 let _ = sender.send(result);
             });
             self.saves.push(done);
@@ -1534,7 +1869,9 @@ impl QueenbeeApp {
         }
     }
 
-    /// Macro switches finished in the background: say how it went.
+    /// Shows how each macro switch that finished in the background went, and
+    /// forgets it. Called at every tick. A switch thread that ended without
+    /// a result (a panic) is forgotten without a message.
     fn poll_saves(&mut self) {
         let mut results = Vec::new();
         self.saves.retain(|done| match done.try_recv() {
@@ -1555,6 +1892,11 @@ impl QueenbeeApp {
 
     // ----- Natro settings -----
 
+    /// Reads the bee's Natro settings file into `natro`, dropping unsaved
+    /// edits. A file that can't be read is kept as the error to show.
+    /// Reloading the same bee keeps the chosen section and search text;
+    /// another bee starts on the first section. The rows are rebuilt from
+    /// scratch at the next `sync`.
     fn load_natro(&mut self, user: &str) {
         let rows: Result<Vec<NatroRow>, String> = natro::load(user)
             .map(|ini| {
@@ -1590,6 +1932,10 @@ impl QueenbeeApp {
         self.natro_reset = true;
     }
 
+    /// Saves the Natro settings that differ from the file (after a backup,
+    /// see `natro::save`), restarts the bee's macro when its agent answers
+    /// so Natro reads them, and loads the file again. On failure the edits
+    /// stay in the window and the corner gives the error.
     fn apply_natro(&mut self) {
         let Some(editor) = &self.natro else { return };
         let Ok(rows) = &editor.rows else { return };
@@ -1602,6 +1948,8 @@ impl QueenbeeApp {
         match natro::save(&user, &changes) {
             Ok(count) => {
                 let mut message = format!("{count} Natro setting(s) saved (backup kept).");
+                // The file is saved either way: if the order can't be
+                // written, Natro reads the new values at its next start.
                 if self.agent_status(&user).is_some() {
                     let _ = shared::send_command(&user, AgentCommand::RestartMacro);
                     message.push_str(" Restarting the macro…");
@@ -1615,6 +1963,7 @@ impl QueenbeeApp {
 
     // ----- Revolution Macro settings -----
 
+    /// Returns the name the copy window shows for a place.
     fn spot_label(spot: &Spot) -> String {
         match spot {
             Spot::Pc => "Your PC".into(),
@@ -1640,6 +1989,7 @@ impl QueenbeeApp {
         }
     }
 
+    /// Returns the account names of the bees that use Revolution Macro.
     fn revolution_bees(&self) -> Vec<String> {
         self.config
             .bees
@@ -1650,6 +2000,10 @@ impl QueenbeeApp {
     }
 
     /// Opens the copy window: from `from` (a bee) or your PC, to `to`.
+    /// Sources are your PC (when RevolutionMacro.exe is chosen), the
+    /// Revolution bees, then the saved exports; without `from`, or when it
+    /// isn't among them, the first one is chosen. With no source at all,
+    /// the corner asks to choose RevolutionMacro.exe and nothing opens.
     fn open_copy(&mut self, from: Option<String>, to: Option<String>) {
         let mut sources = Vec::new();
         if self.config.general.revolution_exe.is_some() {
@@ -1717,6 +2071,9 @@ impl QueenbeeApp {
             .collect()
     }
 
+    /// Reads what the chosen source holds, or returns the sentence the copy
+    /// window shows instead: RevolutionMacro.exe isn't chosen, or the place
+    /// has no settings yet (any read error is shown that way).
     fn copy_summary(&self, form: &CopyForm) -> Result<Summary, String> {
         let spot = &form.sources[form.source];
         let location = self
@@ -1730,7 +2087,9 @@ impl QueenbeeApp {
         })
     }
 
-    /// Another source was picked in the copy window.
+    /// Another source was picked in the copy window: lists the targets for
+    /// it again, keeping the ones ticked, and reads what it holds. An index
+    /// out of range or the same source changes nothing.
     fn copy_source_changed(&mut self, index: usize) {
         let Some(Dialog::Copy(mut form)) = self.dialog.take() else {
             return;
@@ -1752,6 +2111,13 @@ impl QueenbeeApp {
 
     /// Does the copy. `false` = something failed: the window stays open
     /// and says what.
+    ///
+    /// Each ticked target is copied on its own and nothing is undone: when
+    /// one fails, the others keep their copy, the corner lists the places
+    /// that got it, and `form.error` lists the failures, one per line. Your
+    /// PC is skipped with an error while your Revolution Macro runs, because
+    /// it must be closed for its settings to change. A new export saves the
+    /// whole source, so it needs no part ticked; other targets do.
     fn copy_revolution(&mut self, form: &mut CopyForm) -> bool {
         let Some(from) = self.spot_location(&form.sources[form.source]) else {
             form.error = Some("Choose RevolutionMacro.exe in the System tab first.".into());
@@ -1776,6 +2142,8 @@ impl QueenbeeApp {
                 Spot::Pc if !jobs::running_here(&[revolution::EXE_NAME]).is_empty() => {
                     Err(anyhow::anyhow!("close your Revolution Macro first"))
                 }
+                // `copy_targets` lists your PC only when RevolutionMacro.exe
+                // is chosen, so a missing location is skipped silently.
                 Spot::Pc => match self.spot_location(&Spot::Pc) {
                     Some(to) => {
                         revolution::apply(&from, &to, form.parts).map(|()| "your PC".to_owned())
@@ -1786,6 +2154,8 @@ impl QueenbeeApp {
                     let name = revolution::clean_export_name(&form.export_name);
                     revolution::save_export(&from, &name).map(|()| format!("export \"{name}\""))
                 }
+                // Saved exports are sources only; `copy_targets` never
+                // offers one as a target.
                 Spot::Export(_) => continue,
             };
             match result {
@@ -1800,7 +2170,9 @@ impl QueenbeeApp {
             );
         }
         if errors.is_empty() {
-            self.revolution_view = None; // read again
+            // The selected bee may be a target: read its settings again so
+            // the Macro page shows the copy (or its "pending" mark).
+            self.revolution_view = None;
             true
         } else {
             form.error = Some(errors.join("\n"));
@@ -1809,6 +2181,9 @@ impl QueenbeeApp {
     }
 
     /// Sends settings to a bee; `Ok(true)` if it applies them now (on).
+    /// `Ok(false)` means the package waits in the bee's folder until its
+    /// agent applies it when the session next opens. A bee that never
+    /// started has no folder yet and gets an error instead.
     fn send_revolution(&self, from: &Location, user: &str, parts: Parts) -> anyhow::Result<bool> {
         if !shared::bee_dir(user).exists() {
             anyhow::bail!("start it once first");
@@ -1822,10 +2197,24 @@ impl QueenbeeApp {
         }
     }
 
-    /// The Live tab: while it shows a bee that is on, asks its agent for
-    /// pictures of its screen and shows the newest one.
+    /// The Live section of the Hive: while it shows a bee that is on, asks
+    /// its agent for pictures of its screen and shows the newest one.
+    /// Called by `sync` at every refresh.
+    ///
+    /// Queenbee and the agent only share files. Queenbee touches a "wanted"
+    /// file at most once a second while the section is open, and the agent
+    /// writes a picture every 250 ms for 3 seconds after each touch. So the
+    /// pictures stop by themselves soon after the section closes or
+    /// Queenbee quits, and nothing has to tell the agent to stop.
+    ///
+    /// Leaving the section, or switching to another bee, clears the picture
+    /// so an old bee's screen never shows under a new name. A picture is
+    /// read only when its file is newer than the one shown (at every
+    /// 250 ms tick), and the text under it says "Live" while the picture is
+    /// under 2 seconds old.
     fn sync_live(&mut self, ui: &AppWindow, selected: Option<&Bee>) {
         let g = ui.global::<App>();
+        // Section 3 of a bee's settings is "Live" (see `ui/app.slint`).
         let shown = self.page == Page::Hive && g.get_hive_open() && g.get_bee_section() == 3;
         let Some(bee) = selected.filter(|_| shown) else {
             if self.live.take().is_some() {
@@ -1849,6 +2238,8 @@ impl QueenbeeApp {
         let Some(live) = self.live.as_mut() else {
             return;
         };
+        // Asking once a second keeps the agent's 3-second window open
+        // without writing the file at every 250 ms refresh.
         if agent && live.asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
             live::request(&user);
             live.asked = Some(Instant::now());
@@ -1871,7 +2262,7 @@ impl QueenbeeApp {
             match (on, agent, age) {
                 (false, _, _) => "Start this bee to see it live.".to_owned(),
                 (true, false, _) => "Waiting for the session to be ready…".to_owned(),
-                (true, true, Some(age)) if age < 3 => "Live".to_owned(),
+                (true, true, Some(age)) if age < 2 => "Live".to_owned(),
                 (true, true, Some(age)) => format!("Last picture {age} s ago"),
                 (true, true, None) => "Waiting for the first picture…".to_owned(),
             }
@@ -1879,8 +2270,13 @@ impl QueenbeeApp {
         );
     }
 
-    /// Reads the selected Revolution bee's settings again if they are a few
-    /// seconds old (the bee may have changed them).
+    /// Reads the selected Revolution bee's settings again when the copy
+    /// shown is more than 3 seconds old or belongs to another bee, because
+    /// the bee's macro may have changed them since. With no bee selected, or
+    /// a Natro bee, `revolution_view` is cleared instead.
+    ///
+    /// A failed read leaves `summary` empty, which the Macro page shows as
+    /// "no settings yet", so a bee that never ran Revolution shows no error.
     fn refresh_revolution_view(&mut self) {
         let Some(bee) = self.selected_bee() else {
             self.revolution_view = None;
@@ -1895,7 +2291,10 @@ impl QueenbeeApp {
             view.user == user && view.read_at.elapsed() < Duration::from_secs(3)
         });
         if !fresh {
-            // Settings from the time every bee shared one copy: now its own.
+            // A bee set up when every bee shared `bin\RevolutionMacro.exe`
+            // has no settings of its own yet: it gets a copy of the shared
+            // ones before they are read. A failed copy is ignored here; the
+            // page then shows the bee as having no settings yet.
             let _ = revolution::adopt_shared_settings(&user);
             self.revolution_view = Some(RevolutionView {
                 summary: revolution::summary(&revolution::bee_location(&user)).ok(),
@@ -1908,13 +2307,20 @@ impl QueenbeeApp {
 
     // ----- Closing Queenbee -----
 
+    /// Reports whether at least one bee counts as on (see `BeeState::is_on`),
+    /// which decides whether closing Queenbee asks first.
     fn any_bee_on(&self) -> bool {
         self.config.bees.iter().any(|bee| self.state(bee).is_on())
     }
 
-    /// The window is asked to close (title bar or "Close Queenbee"): asks
-    /// first while bees are on (unless told not to), and stops them on the
-    /// way out if that is what Settings says. `true` = close now.
+    /// Answers a request to close the window (title bar or "Close
+    /// Queenbee") and returns `true` when the window may close now.
+    ///
+    /// While a bee is on and Settings does not skip the question, it opens
+    /// the Quit dialog and returns `false`; the dialog's OK then closes the
+    /// window through `close_now`. A second request while the dialog is
+    /// open changes nothing. Once `quitting` is set, every later request is
+    /// accepted, so the close the dialog triggers is not asked again.
     fn close_requested(&mut self) -> bool {
         if self.quitting {
             return true;
@@ -1935,6 +2341,11 @@ impl QueenbeeApp {
         }
     }
 
+    /// Asks every bee that is on to sign out when Settings says to stop the
+    /// bees on close. It only leaves the order in each bee's command file
+    /// and returns at once: the agents sign out after Queenbee has gone. A
+    /// bee whose order cannot be written stays on, and nothing reports it
+    /// because the window is closing.
     fn stop_bees_if_asked(&self) {
         if !self.config.general.stop_bees_on_close {
             return;
@@ -1951,11 +2362,16 @@ impl QueenbeeApp {
 
     // ----- RDPWrapKit -----
 
-    /// Starts the RDPWrapKit installation in a background thread.
+    /// Starts the RDPWrapKit download and installation in a background
+    /// thread and switches `install` to `Running`, whose events
+    /// `poll_install` reads at every tick. The thread blocks on the UAC
+    /// prompt and the installer, so it must not run on the window's thread.
     fn start_install(&mut self) {
         let (sender, events) = mpsc::channel();
         std::thread::spawn(move || {
             rdpwrapkit::download_and_install(|event| {
+                // A send fails only when Queenbee stopped listening (the
+                // window closed): the installer goes on without reporting.
                 let _ = sender.send(event);
             });
         });
@@ -1965,6 +2381,10 @@ impl QueenbeeApp {
         };
     }
 
+    /// Reads every step the installer thread sent since the last tick,
+    /// shows the newest one in the info bar and, once the thread finishes,
+    /// checks RDPWrapKit again and shows the result in the corner. It
+    /// never waits: an empty channel ends the reading until the next tick.
     fn poll_install(&mut self) {
         let Install::Running { events, step } = &mut self.install else {
             return;
@@ -1985,6 +2405,9 @@ impl QueenbeeApp {
                 }
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
+                    // The thread ended without its `Finished` event (a
+                    // panic): back to idle so the info bar does not show
+                    // the last step forever.
                     self.install = Install::Idle;
                     return;
                 }
@@ -1996,7 +2419,10 @@ impl QueenbeeApp {
     // The window: what it asks for
     // =====================================================================
 
-    /// Every tick: background work and live states.
+    /// Runs the background work of one timer tick (every `TICK`): results
+    /// of background threads, the sessions and agents' statuses (every
+    /// `POLL_INTERVAL`) and the autosave of the edited bee. `sync` then
+    /// shows the result; `refresh` calls both in that order.
     fn tick(&mut self) {
         // Forget mstsc windows that were closed
         // (`try_wait` returns `Ok(None)` while the process is still running).
@@ -2011,7 +2437,15 @@ impl QueenbeeApp {
         self.ticks = self.ticks.saturating_add(1);
     }
 
-    /// A click in the window: `kind` says what, `arg` is usually a bee.
+    /// Turns the window's `act` callback into an `Action` and hands it to
+    /// `handle`. `kind` names the click; `arg` is usually a bee's account
+    /// name, and for some clicks a number (a list index, or "1"/"0" for a
+    /// switch). An unknown `kind` is ignored.
+    ///
+    /// Clicks that only change what the window shows (the copy window's
+    /// ticks, the Natro section and search, links to web pages) are done
+    /// here and never reach `handle`, so they never show the freeze
+    /// warning.
     fn act(&mut self, kind: &str, arg: &str, ui: &AppWindow) {
         let user = arg.to_owned();
         let number = arg.parse::<usize>().unwrap_or(0);
@@ -2108,8 +2542,13 @@ impl QueenbeeApp {
         self.handle(action);
     }
 
-    /// The selected bee's settings follow it; the Natro settings are read
-    /// when the Macro page shows them.
+    /// Points the editors at the selected bee: `bee_edit` is replaced by a
+    /// fresh copy of its settings when another bee is selected, and its
+    /// Natro file is read when the Macro page shows a Natro bee that is not
+    /// loaded yet. With no bee selected, `bee_edit` is cleared.
+    ///
+    /// A replaced `bee_edit` is dropped without saving, so callers that
+    /// change the selection save it first with `flush_bee_edit`.
     fn ensure_editors(&mut self) {
         let Some(bee) = self.selected_bee().cloned() else {
             self.bee_edit = None;
@@ -2131,7 +2570,14 @@ impl QueenbeeApp {
         }
     }
 
-    /// A setting of the selected bee changed (saved a moment later).
+    /// Applies one change from the selected bee's settings to `bee_edit`
+    /// (the window's `bee-changed` callback). `field` names the setting;
+    /// `value` is text, "1"/"0" for a switch, or an index for a list.
+    ///
+    /// Nothing is written here: when the value really changed, `dirty_since`
+    /// starts the countdown and `autosave_bee_edit` saves once the settings
+    /// stop changing for `SAVE_DELAY`. An index out of range or an unknown
+    /// field leaves the settings as they were.
     fn bee_changed(&mut self, field: &str, value: &str) {
         self.ensure_editors();
         let Some(edit) = &mut self.bee_edit else {
@@ -2155,6 +2601,8 @@ impl QueenbeeApp {
                     (b.width, b.height) = (w, h);
                 }
             }
+            // 0 means no memory limit, so a value that is not a number
+            // (parsed as -1) turns the limit off.
             "memory" => b.memory_limit_mb = u32::try_from(number).unwrap_or(0),
             "low-ram" => b.low_ram = value == "1",
             _ => {}
@@ -2164,6 +2612,9 @@ impl QueenbeeApp {
         }
     }
 
+    /// Sets the value of the Natro setting at `index` in the editor's rows
+    /// (the window's `natro-set` callback). The file is not written: the
+    /// row only differs from `original`, and "Apply" writes the changes.
     fn natro_set(&mut self, index: usize, value: &str) {
         if let Some(NatroEditor { rows: Ok(rows), .. }) = &mut self.natro
             && let Some(row) = rows.get_mut(index)
@@ -2172,7 +2623,15 @@ impl QueenbeeApp {
         }
     }
 
-    /// The main button of a dialog.
+    /// Handles the main button of the dialog `name` (the window's
+    /// `dialog-ok` callback), reading the dialog's fields from the window.
+    ///
+    /// The dialog is taken out of `dialog` first. When its work fails (a
+    /// refused new bee, copy or rename), the form goes back into `dialog`
+    /// with its error, so the dialog stays open with what was typed. When
+    /// `name` does not match the open dialog, the dialog is put back
+    /// untouched and `name` may instead be the password or RDPWrapKit
+    /// dialog, which live outside `dialog`.
     fn dialog_ok(&mut self, name: &str, ui: &AppWindow) {
         let g = ui.global::<App>();
         match (name, self.dialog.take()) {
@@ -2245,13 +2704,20 @@ impl QueenbeeApp {
         }
     }
 
+    /// Saves the password typed in the password dialog to the Credential
+    /// Manager for the bee's address, then reports the result in the corner
+    /// and reads the saved-password states again.
+    ///
+    /// An empty password keeps the dialog open. The window's field is
+    /// emptied as soon as the text is read, and the copy held here is wiped
+    /// when the dialog is dropped, whether the save worked or not.
     fn save_password(&mut self, ui: &AppWindow) {
         let g = ui.global::<App>();
         let Some(mut dialog) = self.password_dialog.take() else {
             return;
         };
-        // shortcut: the window's own copy of the text can't be wiped, only
-        // emptied; ours is (`Zeroizing`).
+        // The window's own copy of the text can't be wiped, only emptied;
+        // ours is wiped on drop (`Zeroizing`).
         dialog.password = Zeroizing::new(g.get_pw_text().into());
         g.set_pw_text(SharedString::new());
         if dialog.password.is_empty() {
@@ -2269,7 +2735,10 @@ impl QueenbeeApp {
         self.refresh_credentials();
     }
 
-    /// Cancel (or Escape) in a dialog.
+    /// Closes the dialog `name` without doing its work (Cancel or Escape),
+    /// and empties the password fields so no typed password stays in the
+    /// window. Cancelling the RDPWrapKit dialog stops nothing once the
+    /// installation is running: only the confirmation can be cancelled.
     fn dialog_cancel(&mut self, name: &str, ui: &AppWindow) {
         let g = ui.global::<App>();
         match name {
@@ -2293,7 +2762,11 @@ impl QueenbeeApp {
     // The window: what it shows
     // =====================================================================
 
-    /// A bee as the Hive list and the selected bee's pages show it.
+    /// Builds the row the Hive list and the selected bee's pages show for
+    /// `bee`: its state, a detail line and its memory use. The detail is
+    /// the Roblox account and macro while the bee is off, and what the
+    /// agent reports while it is on; the memory stays empty without a
+    /// fresh agent status.
     fn bee_row(&self, bee: &Bee) -> BeeRow {
         let state = self.state(bee);
         let agent = self.agent_status(&bee.windows_user);
@@ -2315,6 +2788,8 @@ impl QueenbeeApp {
         let (memory, memory_tone) = match agent {
             Some(status) if status.memory_limit_mb > 0 => {
                 let fraction = status.memory_used_mb as f32 / status.memory_limit_mb as f32;
+                // Orange from 80 % of the limit, red from 95 %: Windows
+                // refuses the bee any memory above its limit.
                 let tone = if fraction < 0.8 {
                     Tone::Normal
                 } else if fraction < 0.95 {
@@ -2349,8 +2824,16 @@ impl QueenbeeApp {
         }
     }
 
-    /// Pushes the whole state into the window (unchanged values cost
-    /// nothing: Slint ignores them).
+    /// Pushes the whole state into the window's `App` global and lists,
+    /// after every tick and every click. Setting a value that did not change
+    /// costs almost nothing (Slint ignores it), and `update_model` touches
+    /// only the rows that changed, so pushing everything each time is cheap.
+    ///
+    /// Two kinds of window values are not overwritten every time, because
+    /// the window owns them while you type: a dialog's fields are filled
+    /// only once, when `form_changed` says the dialog just opened, and the
+    /// Natro rows are rebuilt only when the rows shown change (see
+    /// `natro_visible`). Everything else is shown as `QueenbeeApp` holds it.
     fn sync(&mut self, ui: &AppWindow, models: &Models) {
         self.ensure_editors();
         let g = ui.global::<App>();
@@ -2422,7 +2905,8 @@ impl QueenbeeApp {
         g.set_macro_missing(general.natro_folder.is_none() && general.revolution_exe.is_none());
         g.set_config_error(self.config_error.clone().unwrap_or_default().into());
 
-        // Toast: slides in, stays a few seconds, fades out.
+        // Toast: slides in, stays a few seconds, fades out. Errors stay
+        // 8 seconds instead of 3.5, long enough to read a longer reason.
         if let Some(status) = &self.status {
             let stay = if status.is_error { 8.0 } else { 3.5 };
             g.set_toast_text(s(&status.text));
@@ -2430,7 +2914,8 @@ impl QueenbeeApp {
             g.set_toast_shown(status.at.elapsed().as_secs_f32() < stay);
         }
 
-        // Memory limits.
+        // Memory limits. The slider goes up to this PC's memory, rounded
+        // down to whole GB and kept between 2 and 32 GB.
         let max_mb = (self.total_ram_mb / 1024).clamp(2, 32) as i32 * 1024;
         g.set_mem_min(config::MIN_MEMORY_LIMIT_MB as i32);
         g.set_mem_max(max_mb);
@@ -2438,6 +2923,7 @@ impl QueenbeeApp {
 
         // ----- Hive: memory of all the bees, against this PC's -----
         let allowed_mb: u64 = bees.iter().map(|bee| u64::from(bee.memory_limit_mb)).sum();
+        // At least 1 MB so the fractions below never divide by zero.
         let total = self.total_ram_mb.max(1) as f32;
         g.set_stat_running(format!("{running} of {}", bees.len()).into());
         g.set_stat_used(gigabytes(used_mb).into());
@@ -2449,6 +2935,8 @@ impl QueenbeeApp {
         });
         g.set_mem_used(used_mb as f32 / total);
         g.set_mem_allowed(allowed_mb as f32 / total);
+        // The limits together allow more than 90 % of this PC's memory;
+        // the Hive then says "More than this PC can spare".
         g.set_mem_warning(allowed_mb as f32 > total * 0.9);
         g.set_some_off(states.iter().any(|s| !s.is_on()));
 
@@ -2458,6 +2946,7 @@ impl QueenbeeApp {
             g.set_b_host(bee.host.to_string().into());
             g.set_b_managed(bee.managed);
             g.set_b_has_password(self.has_password(bee));
+            // The window's index for `OwnerCheck` (same in the Folders list).
             let check = match self.natro_check(&bee.windows_user) {
                 OwnerCheck::Patched => 0,
                 OwnerCheck::Unpatched => 1,
@@ -2580,7 +3069,9 @@ impl QueenbeeApp {
                 }
                 Err(error) => {
                     g.set_n_loaded(false);
-                    // Any other problem (unreadable file…) is worth showing.
+                    // A missing file only means Natro never ran for this
+                    // bee, which the page already explains; any other
+                    // problem (unreadable file…) is worth showing.
                     let shown = if error.contains("doesn't exist yet") {
                         ""
                     } else {
@@ -2657,7 +3148,9 @@ impl QueenbeeApp {
         g.set_password_open(self.password_dialog.is_some());
         g.set_install_open(matches!(self.install, Install::Confirming));
         if std::mem::take(&mut self.form_changed) {
-            // The window owns the fields while the dialog is open.
+            // The window owns the fields while the dialog is open, so they
+            // are filled once when it opens; refilling them at every tick
+            // would undo what you type. Password fields always start empty.
             match &self.dialog {
                 Some(Dialog::NewBee(form)) => {
                     g.set_nb_existing(form.existing);
@@ -2797,7 +3290,9 @@ impl QueenbeeApp {
             self.dark = Some(dark);
             color_title_bar(dark);
         } else if self.ticks < 8 {
-            // The first ticks too: the window may not be shown yet.
+            // During the first 2 seconds the window may not be shown yet,
+            // and a window that does not exist yet can't be colored, so the
+            // title bar is painted again at each of the first 8 ticks.
             color_title_bar(dark);
         }
     }
@@ -2805,22 +3300,27 @@ impl QueenbeeApp {
 
 // ----- Small helpers -----
 
-/// The lists the window shows, kept so rows are updated in place.
+/// Models holds the lists the window shows. The window keeps a handle to
+/// each one, so `sync` updates their rows in place and the window redraws
+/// only the rows that changed, keeping scroll positions and focus.
 struct Models {
-    bees: Rc<VecModel<BeeRow>>,
-    names: Rc<VecModel<SharedString>>,
-    sections: Rc<VecModel<SharedString>>,
-    natro: Rc<VecModel<ui::NatroRow>>,
-    copies: Rc<VecModel<NatroCopy>>,
-    /// The selected Revolution bee's presets.
-    presets: Rc<VecModel<PresetRow>>,
-    /// Copy window: sources, what the source holds, targets.
-    sources: Rc<VecModel<SharedString>>,
-    copy_presets: Rc<VecModel<PresetRow>>,
-    targets: Rc<VecModel<CopyTarget>>,
+    bees: Rc<VecModel<BeeRow>>,           // every bee, Hive list
+    names: Rc<VecModel<SharedString>>,    // bee names, Macro page picker
+    sections: Rc<VecModel<SharedString>>, // Natro file sections
+    natro: Rc<VecModel<ui::NatroRow>>,    // Natro settings shown
+    copies: Rc<VecModel<NatroCopy>>,      // each Natro bee's copy, Folders
+    presets: Rc<VecModel<PresetRow>>,     // selected Revolution bee's presets
+    // The copy window's lists: where to copy from (`sources`), the presets
+    // the chosen source holds (`copy_presets`) and where to copy to
+    // (`targets`), all rebuilt from the open `CopyForm`.
+    sources: Rc<VecModel<SharedString>>,   // places to copy from
+    copy_presets: Rc<VecModel<PresetRow>>, // presets of the source
+    targets: Rc<VecModel<CopyTarget>>,     // places to copy to, ticked or not
 }
 
 impl Models {
+    /// Creates the empty lists and hands each one to the window, plus the
+    /// fixed list of session resolutions. `sync` fills the lists.
     fn new(ui: &AppWindow) -> Self {
         let models = Self {
             bees: Rc::new(VecModel::default()),
@@ -2852,7 +3352,9 @@ impl Models {
     }
 }
 
-/// Replaces the rows that changed (all of them if the count changed).
+/// Replaces the rows of `model` that differ from `rows`. When the number of
+/// rows changed, the whole list is replaced instead, which also rebuilds
+/// every row's widgets in the window.
 fn update_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
     if model.row_count() != rows.len() {
         model.set_vec(rows);
@@ -2865,7 +3367,8 @@ fn update_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T
     }
 }
 
-/// Presets as the window lists them.
+/// Turns the presets of a Revolution summary into the window's rows,
+/// marking the default preset and naming presets without AI settings.
 fn preset_rows(summary: &Summary) -> Vec<PresetRow> {
     summary
         .presets
@@ -2882,8 +3385,10 @@ fn preset_rows(summary: &Summary) -> Vec<PresetRow> {
         .collect()
 }
 
-/// Natro on/off settings: value 0 or 1, and a name that reads like a check
-/// box ("…Check", "Enable…", "Always…").
+/// Reports whether a Natro setting is an on/off setting, shown as a switch:
+/// its value is 0 or 1 and its name reads like a check box ("…Check",
+/// "Enable…", "…Enabled", "Always…", "Auto…"). Natro's file has no types,
+/// so a number setting worth 0 or 1 with another name stays a text box.
 fn looks_like_switch(setting: &Setting) -> bool {
     let value = setting.value.trim();
     let key = setting.key.to_lowercase();
@@ -2895,7 +3400,8 @@ fn looks_like_switch(setting: &Setting) -> bool {
             || key.starts_with("auto"))
 }
 
-/// "1.5 GB", "4 GB".
+/// Formats a size in MB as GB for the window: "4 GB" when it is within
+/// 0.05 GB of a whole number, else one decimal ("1.5 GB").
 fn gigabytes(mb: u64) -> String {
     let gb = mb as f64 / 1024.0;
     if (gb - gb.round()).abs() < 0.05 {
@@ -2905,7 +3411,8 @@ fn gigabytes(mb: u64) -> String {
     }
 }
 
-/// Physical memory of this PC, in MB.
+/// Returns the physical memory of this PC, in MB. When Windows can't tell,
+/// it assumes 16 GB, so the memory slider and warnings still work.
 fn total_ram_mb() -> u64 {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut status = MEMORYSTATUSEX {
@@ -2919,7 +3426,9 @@ fn total_ram_mb() -> u64 {
     }
 }
 
-/// Are Windows apps dark? (Settings > Personalization > Colors)
+/// Reports whether Windows apps use the dark theme (Settings >
+/// Personalization > Colors). A missing value counts as light, Windows'
+/// default.
 fn system_dark() -> bool {
     registry::read_dword(
         HKEY_CURRENT_USER,
@@ -2928,8 +3437,9 @@ fn system_dark() -> bool {
     ) == Some(0)
 }
 
-/// Paints the Windows title bar of our window in the window's color
-/// (Windows 11; ignored on Windows 10), so it blends with the rest.
+/// Paints the title bar of every Queenbee window in the window's colors
+/// so it blends with the rest. Windows 10 ignores the request and keeps
+/// its own title bar; failures are ignored the same way.
 fn color_title_bar(dark: bool) {
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM};
     use windows::Win32::Graphics::Dwm::{
@@ -2939,7 +3449,9 @@ fn color_title_bar(dark: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId};
     use windows::core::BOOL;
 
-    /// Called for every top-level window: colors the ones of this process.
+    /// Colors one top-level window if it belongs to this process;
+    /// `EnumWindows` calls it for every window and goes on while it
+    /// returns true.
     unsafe extern "system" fn each(window: HWND, colors: LPARAM) -> BOOL {
         // SAFETY: `colors` points to the array below, alive during EnumWindows.
         unsafe {
@@ -2981,7 +3493,9 @@ fn color_title_bar(dark: bool) {
 // Running the window
 // =====================================================================
 
-/// Brings the window up to date, and closes it if that was decided.
+/// Brings the window up to date with `sync`, then closes the window and
+/// ends the event loop when an action set `close_now`. Every click
+/// callback and timer tick ends here.
 fn refresh(app: &RefCell<QueenbeeApp>, models: &Models, ui: &AppWindow) {
     // Busy: a file picker opened from a click runs its own message loop,
     // and the timer can fire inside it. The next tick catches up.
@@ -2995,7 +3509,16 @@ fn refresh(app: &RefCell<QueenbeeApp>, models: &Models, ui: &AppWindow) {
     }
 }
 
-/// Opens the window and runs until it closes.
+/// Opens the window and runs until it closes; `main` calls it when no
+/// command-line mode is given. It connects the window's callbacks to
+/// `QueenbeeApp`, starts the `TICK` timer and returns Slint's error if the
+/// window can't be created.
+///
+/// The state lives in one `RefCell` shared by every callback. A callback
+/// that finds it already borrowed skips its work: that happens when a file
+/// picker opened by a click runs its own message loop and a tick fires
+/// inside it. The skipped tick costs nothing because the next one catches
+/// up, but a click skipped that way is lost.
 pub fn run() -> Result<(), slint::PlatformError> {
     // Debug builds: `QUEENBEE_SNAPSHOT=C:\…\page.png` draws the window
     // off-screen (software renderer, no real window) into that file and
@@ -3133,22 +3656,29 @@ mod preview {
 
     use super::AppWindow;
 
+    /// Headless is the Slint platform for previews: every window is the
+    /// same off-screen window, drawn in software.
     struct Headless {
         window: Rc<MinimalSoftwareWindow>,
         start: Instant,
     }
 
     impl Platform for Headless {
+        /// Returns the off-screen window for the window Slint creates.
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
             Ok(self.window.clone())
         }
 
+        /// Returns the time since the platform was installed, which
+        /// drives the timers and animations.
         fn duration_since_start(&self) -> Duration {
             self.start.elapsed()
         }
     }
 
-    /// Replaces the real windows by an off-screen one (before any window).
+    /// Replaces the real windows by one off-screen window and returns it.
+    /// It must run before any window is created, and only once; a second
+    /// call panics.
     pub fn install() -> Rc<MinimalSoftwareWindow> {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         let platform = Headless {
@@ -3159,7 +3689,8 @@ mod preview {
         window
     }
 
-    /// Lets timers and animations run for `time`.
+    /// Lets timers and animations run for `time`, about every 16 ms
+    /// (60 frames a second), blocking the thread.
     fn wait(time: Duration) {
         let end = Instant::now() + time;
         while Instant::now() < end {
@@ -3221,7 +3752,9 @@ mod preview {
         ui.hide()
     }
 
-    /// A PNG file of RGB pixels (uncompressed deflate: debug previews only).
+    /// Encodes RGB pixels, row after row, as a PNG file. Deflate is used
+    /// without compression (stored blocks), so the file is large but needs
+    /// no compression crate: fine for debug previews only.
     fn png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
         let mut raw = Vec::with_capacity(rgb.len() + height as usize);
         for row in rgb.chunks(width as usize * 3) {
@@ -3229,6 +3762,8 @@ mod preview {
             raw.extend_from_slice(row);
         }
         let mut zlib = vec![0x78, 0x01];
+        // A stored deflate block holds at most 65535 bytes; the last one
+        // has its first byte set to 1.
         let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
         for (i, block) in blocks.iter().enumerate() {
             zlib.push(u8::from(i + 1 == blocks.len()));
@@ -3237,6 +3772,7 @@ mod preview {
             zlib.extend_from_slice(&(!len).to_le_bytes());
             zlib.extend_from_slice(block);
         }
+        // Adler-32 of the uncompressed data closes the zlib stream.
         let (mut a, mut b) = (1u32, 0u32);
         for byte in &raw {
             a = (a + u32::from(*byte)) % 65521;
@@ -3260,6 +3796,8 @@ mod preview {
         file
     }
 
+    /// Returns the CRC-32 that ends each PNG chunk (the standard
+    /// reflected polynomial, computed bit by bit).
     fn crc32(bytes: &[u8]) -> u32 {
         let mut crc = !0u32;
         for byte in bytes {
@@ -3275,6 +3813,9 @@ mod preview {
         !crc
     }
 
+    /// Checks `crc32` against the checksum every PNG file has for its
+    /// empty IEND chunk. A wrong checksum makes image viewers reject the
+    /// preview, so this protects every snapshot.
     #[test]
     fn crc32_of_iend() {
         // Every PNG ends with this chunk and checksum.

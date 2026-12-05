@@ -1,18 +1,26 @@
-//! Live view of a bee's screen, shown small inside Queenbee.
-//!
-//! The bee's session draws its screen even while its Remote Desktop window
-//! is minimized, so its agent (which runs inside that session) can take
-//! pictures of it:
+//! live.rs passes small pictures of a bee's screen from its agent to the
+//! Queenbee window, for the Live tab. Two processes in different Windows
+//! sessions take part, and they only share the bee's folder in
+//! `C:\ProgramData\Queenbee`. The bee's session draws its screen even while
+//! its Remote Desktop window is minimized, so its agent (which runs inside
+//! that session) can take pictures of it:
 //!
 //! 1. while the Live tab shows a bee, Queenbee touches
-//!    `bees\<user>\live-wanted` every second;
-//! 2. while that file is recent, the agent writes a small picture of its
-//!    screen into `bees\<user>\live.bin` twice a second;
-//! 3. Queenbee shows the latest picture.
+//!    `bees\<user>\live-wanted` once a second (`request`);
+//! 2. while that file is less than `WANTED_FOR` old, the agent writes a
+//!    small picture of its screen into `bees\<user>\live.bin` four times
+//!    a second (`wanted`, `write_frame`);
+//! 3. Queenbee reads the picture again only when its file date is newer
+//!    than the one it shows (`read_frame`).
 //!
-//! `live.bin` = width and height (two little-endian `u32`), then the
-//! pixels, 4 bytes each (red, green, blue, alpha), line after line.
-//! Nothing is kept: each picture replaces the previous one.
+//! The file date of `live-wanted` is the whole request: when the Live tab
+//! closes or Queenbee exits, nothing has to be cancelled, and the agent
+//! stops a few seconds later on its own. `live.bin` is written under
+//! another name and then renamed, so Queenbee never reads half a picture;
+//! a file of the wrong size is skipped anyway. Its format: width and height
+//! (two little-endian `u32`), then the pixels, 4 bytes each (red, green,
+//! blue, alpha), line after line. Nothing is kept: each picture replaces
+//! the previous one.
 //!
 //! To use the bee (mouse, keyboard), its Remote Desktop window is shown
 //! instead, maximized ("Full screen" in the Live tab).
@@ -22,37 +30,62 @@ use std::time::{Duration, SystemTime};
 
 use crate::shared;
 
-/// Width of the pictures (the height follows the screen's shape).
+/// Largest width of the pictures, in pixels; the height follows the
+/// screen's shape, and a narrower screen keeps its own width.
 const WIDTH: i32 = 640;
 /// The agent stops taking pictures this long after Queenbee last asked.
+/// It is three times Queenbee's one-second request interval, so one late
+/// request does not interrupt the pictures.
 const WANTED_FOR: Duration = Duration::from_secs(3);
 
+/// wanted_path returns the bee's `live-wanted` file, touched by Queenbee.
 fn wanted_path(user: &str) -> PathBuf {
     shared::bee_dir(user).join("live-wanted")
 }
 
+/// frame_path returns the bee's `live.bin` file, written by its agent.
 fn frame_path(user: &str) -> PathBuf {
     shared::bee_dir(user).join("live.bin")
 }
 
 // ----- Queenbee side -----
 
-/// Asks the bee's agent for pictures for the next few seconds.
+/// request asks the bee's agent for pictures for the next `WANTED_FOR`, by
+/// touching `live-wanted`. Call it again before that time runs out to keep
+/// the pictures coming. A failed write (the bee's folder does not exist yet)
+/// is ignored: no pictures arrive, and the Live tab shows none.
 pub fn request(user: &str) {
-    let _ = std::fs::write(wanted_path(user), "");
+    let _ = touch(&wanted_path(user));
 }
 
-/// A picture of a bee's screen.
+/// touch creates the file at `path` if needed and sets its modification
+/// date to now. The date is set by hand: rewriting an empty file leaves its
+/// date unchanged on Windows, so the agent would stop 3 seconds after the
+/// first request and the picture would freeze.
+fn touch(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?
+        .set_modified(SystemTime::now())
+}
+
+/// Frame is one picture of a bee's screen, as read from `live.bin`.
 pub struct Frame {
-    pub width: u32,
-    pub height: u32,
-    /// Red, green, blue, alpha for each pixel.
+    pub width: u32,  // in pixels
+    pub height: u32, // in pixels
+    /// Red, green, blue, alpha for each pixel, top line first.
     pub pixels: Vec<u8>,
-    /// When the agent took it.
+    /// When the agent took it: the modification date of `live.bin`. Pass it
+    /// back to `read_frame` as `after` to skip the same picture next time.
     pub taken: SystemTime,
 }
 
-/// The latest picture, if it is newer than `after`.
+/// read_frame returns the latest picture of the bee's screen, if its file is
+/// newer than `after` (`None` for `after` accepts any picture). It also
+/// returns `None` when there is no picture yet, or when the file cannot be
+/// read or has the wrong size; the caller keeps showing what it had.
 pub fn read_frame(user: &str, after: Option<SystemTime>) -> Option<Frame> {
     let path = frame_path(user);
     let taken = path.metadata().and_then(|m| m.modified()).ok()?;
@@ -77,7 +110,9 @@ pub fn read_frame(user: &str, after: Option<SystemTime>) -> Option<Frame> {
 
 // ----- Agent side -----
 
-/// Did Queenbee ask for pictures a moment ago?
+/// wanted reports whether Queenbee touched `live-wanted` less than
+/// `WANTED_FOR` ago. A missing file, or a date in the future, counts as not
+/// wanted, so the agent takes no pictures.
 pub fn wanted(user: &str) -> bool {
     wanted_path(user)
         .metadata()
@@ -87,7 +122,10 @@ pub fn wanted(user: &str) -> bool {
         .is_some_and(|age| age < WANTED_FOR)
 }
 
-/// Takes a picture of this session's screen and writes it for Queenbee.
+/// write_frame takes a picture of this session's screen and writes it to
+/// the bee's `live.bin`, replacing the previous one. It returns an error
+/// when the screen cannot be copied or the file cannot be written; the
+/// agent ignores it and tries again a quarter of a second later.
 pub fn write_frame(user: &str) -> anyhow::Result<()> {
     let (width, height, pixels) = capture_screen(WIDTH)?;
     let mut bytes = Vec::with_capacity(8 + pixels.len());
@@ -102,9 +140,10 @@ pub fn write_frame(user: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Copies this session's screen, shrunk to `max_width` pixels wide, with
-/// the classic Windows drawing functions (GDI). Returns width, height and
-/// the pixels (red, green, blue, alpha).
+/// capture_screen copies this session's screen, shrunk to at most
+/// `max_width` pixels wide, with the classic Windows drawing functions
+/// (GDI). Returns width, height and the pixels (red, green, blue, alpha),
+/// top line first. Fails when the session has no screen or the copy fails.
 fn capture_screen(max_width: i32) -> anyhow::Result<(u32, u32, Vec<u8>)> {
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -122,6 +161,7 @@ fn capture_screen(max_width: i32) -> anyhow::Result<(u32, u32, Vec<u8>)> {
             anyhow::bail!("this session has no screen");
         }
         let width = max_width.min(screen_width);
+        // Same shape as the screen; the division rounds the height down.
         let height = (i64::from(screen_height) * i64::from(width) / i64::from(screen_width)) as i32;
 
         let screen = GetDC(None);
@@ -170,6 +210,8 @@ fn capture_screen(max_width: i32) -> anyhow::Result<(u32, u32, Vec<u8>)> {
             DIB_RGB_COLORS,
         );
 
+        // Release the GDI objects before checking for errors, so a failed
+        // copy does not leak them four times a second.
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(memory);
         ReleaseDC(None, screen);
@@ -191,8 +233,26 @@ fn capture_screen(max_width: i32) -> anyhow::Result<(u32, u32, Vec<u8>)> {
 mod tests {
     use super::*;
 
-    /// Takes a picture of this PC's screen (nothing is written):
-    /// `cargo test live -- --ignored`.
+    /// touch_moves_the_date_forward touches the same empty file twice, a
+    /// second apart, and checks that its date moved. Without that, the
+    /// agent stops sending pictures 3 seconds after the Live tab opens.
+    #[test]
+    fn touch_moves_the_date_forward() {
+        let path = std::env::temp_dir().join(format!("queenbee-touch-{}", std::process::id()));
+        let date = |path: &std::path::Path| path.metadata().unwrap().modified().unwrap();
+        touch(&path).unwrap();
+        let first = date(&path);
+        std::thread::sleep(Duration::from_millis(1100));
+        touch(&path).unwrap();
+        let second = date(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(second.duration_since(first).unwrap() >= Duration::from_secs(1));
+    }
+
+    /// captures_this_screen takes a real picture of this PC's screen and
+    /// writes nothing. It checks the size limit, the buffer length, opaque
+    /// pixels and that the picture is not all black. It needs a screen, so
+    /// it only runs on request: `cargo test live -- --ignored`.
     #[test]
     #[ignore]
     fn captures_this_screen() {
