@@ -473,6 +473,17 @@ pub fn running_here(names: &[&str]) -> Vec<String> {
     found
 }
 
+/// Ids of the programs named `name` (ASCII case ignored) running in this
+/// session.
+pub fn pids_here(name: &str) -> Vec<u32> {
+    let session = current_session();
+    processes()
+        .into_iter()
+        .filter(|p| p.name.eq_ignore_ascii_case(name) && session_of(p.pid) == session)
+        .map(|p| p.pid)
+        .collect()
+}
+
 /// Closes the programs in `names` running in this session (never another
 /// session's ones). Returns how many were closed. The programs are ended at
 /// once, without a chance to save; one that cannot be opened is skipped.

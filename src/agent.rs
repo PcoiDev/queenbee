@@ -14,7 +14,9 @@
 //!    this bee's movement profiles (`revolution.rs`);
 //! 9. takes pictures of its screen while Queenbee shows it live (`live.rs`);
 //! 10. in low RAM mode, sets Roblox to its lowest graphics and makes the
-//!     bee's programs give back unused memory every minute (`lowram.rs`).
+//!     bee's programs give back unused memory every minute (`lowram.rs`);
+//! 11. shows Queenbee its Revolution Macro window and passes it your clicks
+//!     and keys, on a thread of its own (`macroview.rs`).
 //!
 //! Queenbee and the agent never talk directly. Queenbee writes the bee's
 //! plan and leaves orders as files in the shared folder; the agent reads them
@@ -43,7 +45,7 @@ use windows::core::w;
 
 use crate::jobs::{self, BeeJob, MacroJob};
 use crate::shared::{self, AgentCommand, AgentStatus, Plan};
-use crate::{hotkey, light, live, lowram, revolution};
+use crate::{hotkey, light, live, lowram, macroview, revolution};
 
 /// Bee Swarm Simulator, opened through the Roblox protocol when the plan asks
 /// the agent to open Roblox.
@@ -90,6 +92,10 @@ pub fn run() -> anyhow::Result<()> {
         resume: None,
     };
     agent.apply_plan_limit();
+    // Its own thread: it polls every 30 ms while Queenbee shows the view,
+    // and never touches the agent's state.
+    let view_user = agent.user.clone();
+    std::thread::spawn(move || macroview::serve(&view_user));
     agent.on_session_start();
     let started = Instant::now();
     let mut lightened_again = false;
@@ -514,6 +520,7 @@ impl Agent {
                 memory_used_mb: self.bee_job.memory_used_mb(),
                 memory_limit_mb: self.bee_job.limit_mb(),
                 message: self.message.clone(),
+                revolution_window: Some(macroview::window_open()),
             },
         );
     }

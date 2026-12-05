@@ -16,8 +16,9 @@
 //! ```
 //! - Hive: running bees and memory at a glance, then every bee with an
 //!   on/off switch; click one to open its settings right under it (saved
-//!   as you change them), in four sections: Account, Macro, Session and
-//!   Live (a picture of the bee's screen);
+//!   as you change them), in four sections: Account, Session, Macro (the
+//!   bee's Revolution Macro window, used from here) and Live (a picture of
+//!   the bee's screen);
 //! - Macro: the selected bee's Revolution presets and the copy window;
 //! - System: General, Macros (where RevolutionMacro.exe is),
 //!   Remote Desktop (RDPWrapKit, the Remote Desktop warning, session
@@ -69,7 +70,7 @@ use crate::revolution::{self, Location, Parts, Summary};
 use crate::sessions::{self, Session, SessionState};
 use crate::shared::{self, AgentCommand, AgentStatus};
 use crate::rdp::Show;
-use crate::{admin, credentials, jobs, live, rdp, registry, shell};
+use crate::{admin, credentials, jobs, live, macroview, rdp, registry, shell};
 
 /// The window's Rust types (`AppWindow`, the `App` global, the row structs),
 /// generated from `ui/app.slint` by `build.rs`.
@@ -251,6 +252,8 @@ pub struct QueenbeeApp {
     preparing: HashMap<String, Preparing>,
     /// The bee shown in the Live section of the Hive, if that section is open.
     live: Option<LiveView>,
+    /// The bee shown in the Macro section of the Hive, if that section is open.
+    macro_view: Option<MacroView>,
     /// This PC opens the bees' .rdp files without the April 2026 warning
     /// (see `rdp::rdp_files_allowed`).
     rdp_files_allowed: bool,
@@ -273,6 +276,24 @@ struct LiveView {
     /// When we last asked the agent for pictures.
     asked: Option<Instant>,
 }
+
+/// The Macro section of a bee's settings: its Revolution Macro window,
+/// shown and used from here (see `macroview.rs`).
+struct MacroView {
+    /// The bee shown, as a `key`.
+    user: String,
+    /// When the picture shown was taken.
+    taken: Option<SystemTime>,
+    /// When we last asked the agent for pictures.
+    asked: Option<Instant>,
+    /// Mouse and keyboard events not sent yet (sent by the `FAST` timer).
+    pending: Vec<macroview::Input>,
+}
+
+/// How often the Macro section sends its events and shows a new picture.
+const FAST: Duration = Duration::from_millis(40);
+/// At most this many characters are typed by one Ctrl+V in that section.
+const PASTE_LIMIT: usize = 1000;
 
 /// What a Revolution bee's settings hold, as last read.
 struct RevolutionView {
@@ -568,6 +589,7 @@ impl QueenbeeApp {
             revolution_view: None,
             preparing: HashMap::new(),
             live: None,
+            macro_view: None,
             rdp_files_allowed: rdp::rdp_files_allowed(),
         };
         app.reload_config();
@@ -699,7 +721,8 @@ impl QueenbeeApp {
     }
 
     /// Debug builds only, with `QUEENBEE_DEMO` set: pretend the bees are in
-    /// various states, to see what the interface looks like.
+    /// various states, to see what the interface looks like
+    /// (`QUEENBEE_DEMO=idle`: sessions open, no macro running).
     #[cfg(debug_assertions)]
     fn fake_states(&mut self) {
         let states = [
@@ -707,7 +730,9 @@ impl QueenbeeApp {
             (SessionState::Connected, true, 3850, "Macro running."),
             (SessionState::Disconnected, true, 1700, "Macro running."),
         ];
+        let idle = std::env::var("QUEENBEE_DEMO").is_ok_and(|demo| demo == "idle");
         for (bee, (state, running, used, message)) in self.config.bees.iter().zip(states) {
+            let running = running && !idle;
             let user = key(&bee.windows_user);
             self.sessions
                 .insert(user.clone(), Session { id: 99, state });
@@ -720,6 +745,7 @@ impl QueenbeeApp {
                     memory_used_mb: used,
                     memory_limit_mb: bee.memory_limit_mb,
                     message: message.into(),
+                    revolution_window: Some(running),
                 },
             );
         }
@@ -1989,6 +2015,141 @@ impl QueenbeeApp {
         );
     }
 
+    /// Keeps the Macro section (section 2 of an open bee) going while it is
+    /// shown: asks the bee's agent for pictures of its Revolution Macro
+    /// window about once a second, as `sync_live` does for the screen, and
+    /// says what the section shows. The pictures and the events go through
+    /// `poll_macro_view`, every `FAST`.
+    ///
+    /// Leaving the section or switching bees clears the picture. A picture
+    /// left from before the section opened is never shown: you would click
+    /// on what is no longer there.
+    fn sync_macro_view(&mut self, ui: &AppWindow, selected: Option<&Bee>) {
+        let g = ui.global::<App>();
+        // Section 2 of a bee's settings is "Macro" (see `ui/app.slint`).
+        let shown = self.page == Page::Hive && g.get_hive_open() && g.get_bee_section() == 2;
+        let clear = || {
+            g.set_macro_frame(slint::Image::default());
+            g.set_macro_has_frame(false);
+        };
+        let Some(bee) = selected.filter(|_| shown) else {
+            if self.macro_view.take().is_some() {
+                clear();
+            }
+            return;
+        };
+        let user = key(&bee.windows_user);
+        if self.macro_view.as_ref().is_none_or(|view| view.user != user) {
+            self.macro_view = Some(MacroView {
+                user: user.clone(),
+                taken: SystemTime::now().checked_sub(Duration::from_secs(2)),
+                asked: None,
+                pending: Vec::new(),
+            });
+            clear();
+        }
+        let on = self.state(bee).is_on();
+        // (Revolution's window is open, Revolution runs), from the agent.
+        let status = self
+            .agent_status(&bee.windows_user)
+            .map(|status| (status.revolution_window, status.macro_running));
+        let Some(view) = self.macro_view.as_mut() else {
+            return;
+        };
+        if status.is_some() && view.asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            macroview::request(&user);
+            view.asked = Some(Instant::now());
+        }
+        let open = matches!(status, Some((Some(true), _)));
+        if !open && g.get_macro_has_frame() {
+            clear();
+        }
+        let age = view
+            .taken
+            .filter(|_| g.get_macro_has_frame())
+            .and_then(|taken| taken.elapsed().ok())
+            .map(|age| age.as_secs());
+        let text = match (on, status) {
+            (false, _) => "Start this bee to use its Revolution Macro here.".to_owned(),
+            (true, None) => "Waiting for the session to be ready…".to_owned(),
+            (true, Some((None, _))) => {
+                "This bee's agent is older than Queenbee: stop the bee and start it again to use Revolution here.".to_owned()
+            }
+            (true, Some((Some(false), false))) => "Revolution Macro is closed.".to_owned(),
+            (true, Some((Some(false), true))) => "Revolution Macro runs but shows no window yet…".to_owned(),
+            (true, Some((Some(true), _))) => match age {
+                Some(age) if age < 2 => "Live".to_owned(),
+                Some(age) => format!("Last picture {age} s ago"),
+                None => "Waiting for the first picture…".to_owned(),
+            },
+        };
+        g.set_macro_text(text.into());
+        g.set_macro_can_open(matches!((on, status), (true, Some((Some(false), false)))));
+    }
+
+    /// Every `FAST` while the Macro section is shown: shows the agent's
+    /// newest picture of Revolution's window, and sends the events made on
+    /// it. Events are sent only while the picture is live (under 2 seconds
+    /// old), so they land on what you see; others are dropped.
+    fn poll_macro_view(&mut self, ui: &AppWindow) {
+        let Some(view) = self.macro_view.as_mut() else {
+            return;
+        };
+        let g = ui.global::<App>();
+        if let Some(frame) = live::read_frame_file(&macroview::frame_path(&view.user), view.taken) {
+            let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                &frame.pixels,
+                frame.width,
+                frame.height,
+            );
+            g.set_macro_frame(slint::Image::from_rgba8(buffer));
+            g.set_macro_has_frame(true);
+            view.taken = Some(frame.taken);
+        }
+        let live = g.get_macro_has_frame()
+            && view
+                .taken
+                .and_then(|taken| taken.elapsed().ok())
+                .is_some_and(|age| age < Duration::from_secs(2));
+        if live && !view.pending.is_empty() {
+            // A lost event is like a click the window missed: nothing to undo.
+            let _ = macroview::send(&view.user, &view.pending);
+        }
+        view.pending.clear();
+    }
+
+    /// Queues one event made on the Macro section's picture; a move
+    /// replaces the move before it, if not sent yet.
+    fn macro_event(&mut self, event: macroview::Input) {
+        let Some(view) = self.macro_view.as_mut() else {
+            return;
+        };
+        if matches!(
+            (view.pending.last(), event),
+            (Some(macroview::Input::Move { .. }), macroview::Input::Move { .. })
+        ) {
+            view.pending.pop();
+        }
+        view.pending.push(event);
+    }
+
+    /// A key pressed while the Macro section's picture has the focus: the
+    /// key or text sent to Revolution, or for Ctrl+V the text on this PC's
+    /// clipboard (typed: the web view can't see a Ctrl held from here).
+    /// Returns whether anything is sent; other keys go on to the window.
+    fn macro_key(&mut self, text: &str, control: bool, alt: bool) -> bool {
+        let events = if control && !alt && text.eq_ignore_ascii_case("v") {
+            let pasted = clipboard_text().unwrap_or_default();
+            macroview::typed(&pasted).into_iter().take(PASTE_LIMIT).collect()
+        } else {
+            macroview::key_input(text, control, alt)
+        };
+        for event in &events {
+            self.macro_event(*event);
+        }
+        !events.is_empty()
+    }
+
     /// Reads the selected Revolution bee's settings again when the copy
     /// shown is more than 3 seconds old or belongs to another bee, because
     /// the bee's macro may have changed them since. With no bee selected,
@@ -2636,6 +2797,7 @@ impl QueenbeeApp {
 
         // ----- Live view of the selected bee -----
         self.sync_live(ui, selected.as_ref());
+        self.sync_macro_view(ui, selected.as_ref());
 
         // ----- Revolution settings of the selected bee -----
         self.refresh_revolution_view();
@@ -3031,6 +3193,34 @@ fn refresh(app: &RefCell<QueenbeeApp>, models: &Models, ui: &AppWindow) {
     }
 }
 
+/// Returns the text on this PC's clipboard, or `None` when it holds no text
+/// or another program has it open.
+fn clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    // SAFETY: the clipboard's memory is only read while it is locked and
+    // the clipboard open, within the size Windows reports.
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let text = GetClipboardData(CF_UNICODETEXT).ok().and_then(|data| {
+            let memory = HGLOBAL(data.0);
+            let start = GlobalLock(memory) as *const u16;
+            if start.is_null() {
+                return None;
+            }
+            let units = std::slice::from_raw_parts(start, GlobalSize(memory) / 2);
+            let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+            let text = String::from_utf16_lossy(&units[..end]);
+            let _ = GlobalUnlock(memory);
+            Some(text)
+        });
+        let _ = CloseClipboard();
+        text
+    }
+}
+
 /// Opens the window and runs until it closes; `main` calls it when no
 /// command-line mode is given. It connects the window's callbacks to
 /// `QueenbeeApp`, starts the `TICK` timer and returns Slint's error if the
@@ -3152,6 +3342,33 @@ pub fn run() -> Result<(), slint::PlatformError> {
     }
     app.borrow_mut().tick();
     refresh(&app, &models, &ui);
+
+    // The Macro section: events made on Revolution's picture, and the
+    // pictures, faster than `TICK`.
+    {
+        let app = app.clone();
+        g.on_macro_mouse(move |event| {
+            if let (Ok(mut app), Some(event)) = (app.try_borrow_mut(), macroview::parse(&event)) {
+                app.macro_event(event);
+            }
+        });
+    }
+    {
+        let app = app.clone();
+        g.on_macro_key(move |text, control, alt| {
+            app.try_borrow_mut()
+                .is_ok_and(|mut app| app.macro_key(&text, control, alt))
+        });
+    }
+    let fast = slint::Timer::default();
+    {
+        let (app, weak) = (app.clone(), weak.clone());
+        fast.start(slint::TimerMode::Repeated, FAST, move || {
+            if let (Some(ui), Ok(mut app)) = (weak.upgrade(), app.try_borrow_mut()) {
+                app.poll_macro_view(&ui);
+            }
+        });
+    }
 
     #[cfg(debug_assertions)]
     if let Some((path, window)) = snapshot {

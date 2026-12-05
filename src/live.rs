@@ -25,8 +25,10 @@
 //! To use the bee (mouse, keyboard), its Remote Desktop window is shown
 //! instead, maximized ("Full screen" in the Live tab).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+use windows::Win32::Graphics::Gdi::HDC;
 
 use crate::shared;
 
@@ -62,7 +64,7 @@ pub fn request(user: &str) {
 /// date to now. The date is set by hand: rewriting an empty file leaves its
 /// date unchanged on Windows, so the agent would stop 3 seconds after the
 /// first request and the picture would freeze.
-fn touch(path: &std::path::Path) -> std::io::Result<()> {
+pub fn touch(path: &Path) -> std::io::Result<()> {
     std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -87,12 +89,17 @@ pub struct Frame {
 /// returns `None` when there is no picture yet, or when the file cannot be
 /// read or has the wrong size; the caller keeps showing what it had.
 pub fn read_frame(user: &str, after: Option<SystemTime>) -> Option<Frame> {
-    let path = frame_path(user);
+    read_frame_file(&frame_path(user), after)
+}
+
+/// read_frame_file is `read_frame` for any picture file in the same format
+/// (the Macro view's `macro.bin` too).
+pub fn read_frame_file(path: &Path, after: Option<SystemTime>) -> Option<Frame> {
     let taken = path.metadata().and_then(|m| m.modified()).ok()?;
     if after.is_some_and(|after| taken <= after) {
         return None;
     }
-    let bytes = std::fs::read(&path).ok()?;
+    let bytes = std::fs::read(path).ok()?;
     let number = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
     let (width, height) = (number(0)?, number(4)?);
     let pixels = bytes.get(8..)?;
@@ -114,8 +121,12 @@ pub fn read_frame(user: &str, after: Option<SystemTime>) -> Option<Frame> {
 /// `WANTED_FOR` ago. A missing file, or a date in the future, counts as not
 /// wanted, so the agent takes no pictures.
 pub fn wanted(user: &str) -> bool {
-    wanted_path(user)
-        .metadata()
+    touched_lately(&wanted_path(user))
+}
+
+/// touched_lately is `wanted` for any "wanted" file (the Macro view's too).
+pub fn touched_lately(path: &Path) -> bool {
+    path.metadata()
         .and_then(|m| m.modified())
         .ok()
         .and_then(|at| at.elapsed().ok())
@@ -128,16 +139,21 @@ pub fn wanted(user: &str) -> bool {
 /// agent ignores it and tries again a quarter of a second later.
 pub fn write_frame(user: &str) -> anyhow::Result<()> {
     let (width, height, pixels) = capture_screen(WIDTH)?;
+    write_frame_file(&frame_path(user), width, height, &pixels)?;
+    Ok(())
+}
+
+/// write_frame_file writes one picture (red, green, blue, alpha pixels, top
+/// line first) in the format `read_frame_file` reads, replacing `path`.
+pub fn write_frame_file(path: &Path, width: u32, height: u32, pixels: &[u8]) -> std::io::Result<()> {
     let mut bytes = Vec::with_capacity(8 + pixels.len());
     bytes.extend(width.to_le_bytes());
     bytes.extend(height.to_le_bytes());
     bytes.extend(pixels);
     // Written aside then renamed, so Queenbee never reads half a picture.
-    let path = frame_path(user);
     let temporary = path.with_extension("tmp");
     std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, &path)?;
-    Ok(())
+    std::fs::rename(&temporary, path)
 }
 
 /// capture_screen copies this session's screen, shrunk to at most
@@ -145,45 +161,66 @@ pub fn write_frame(user: &str) -> anyhow::Result<()> {
 /// (GDI). Returns width, height and the pixels (red, green, blue, alpha),
 /// top line first. Fails when the session has no screen or the copy fails.
 fn capture_screen(max_width: i32) -> anyhow::Result<(u32, u32, Vec<u8>)> {
-    use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HALFTONE, ReleaseDC, SRCCOPY,
-        SelectObject, SetStretchBltMode, StretchBlt,
-    };
+    use windows::Win32::Graphics::Gdi::{HALFTONE, SRCCOPY, SetStretchBltMode, StretchBlt};
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
+    // SAFETY: plain calls.
+    let (screen_width, screen_height) =
+        unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    if screen_width <= 0 || screen_height <= 0 {
+        anyhow::bail!("this session has no screen");
+    }
+    let width = max_width.min(screen_width);
+    // Same shape as the screen; the division rounds the height down.
+    let height = (i64::from(screen_height) * i64::from(width) / i64::from(screen_width)) as i32;
+    capture(width, height, |memory, screen| {
+        // SAFETY: both device contexts are valid during the call.
+        unsafe {
+            // HALFTONE: shrinks smoothly instead of dropping pixels.
+            SetStretchBltMode(memory, HALFTONE);
+            StretchBlt(
+                memory,
+                0,
+                0,
+                width,
+                height,
+                Some(screen),
+                0,
+                0,
+                screen_width,
+                screen_height,
+                SRCCOPY,
+            )
+            .as_bool()
+        }
+    })
+}
+
+/// capture lets `draw` paint a `width` x `height` picture into a memory
+/// device context (first argument; the second is the screen's), then
+/// returns its pixels as `capture_screen` does. `draw` returns whether it
+/// managed; a failure, or an empty picture, is an error.
+pub fn capture(
+    width: i32,
+    height: i32,
+    draw: impl FnOnce(HDC, HDC) -> bool,
+) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
+    };
+
+    if width <= 0 || height <= 0 {
+        anyhow::bail!("nothing to copy");
+    }
     // SAFETY: every handle created here is released before returning, and
     // `pixels` is exactly as big as GetDIBits writes (width × height × 4).
     unsafe {
-        let (screen_width, screen_height) =
-            (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        if screen_width <= 0 || screen_height <= 0 {
-            anyhow::bail!("this session has no screen");
-        }
-        let width = max_width.min(screen_width);
-        // Same shape as the screen; the division rounds the height down.
-        let height = (i64::from(screen_height) * i64::from(width) / i64::from(screen_width)) as i32;
-
         let screen = GetDC(None);
         let memory = CreateCompatibleDC(Some(screen));
         let bitmap = CreateCompatibleBitmap(screen, width, height);
         let previous = SelectObject(memory, bitmap.into());
-        // HALFTONE: shrinks smoothly instead of dropping pixels.
-        SetStretchBltMode(memory, HALFTONE);
-        let copied = StretchBlt(
-            memory,
-            0,
-            0,
-            width,
-            height,
-            Some(screen),
-            0,
-            0,
-            screen_width,
-            screen_height,
-            SRCCOPY,
-        )
-        .as_bool();
+        let copied = draw(memory, screen);
         SelectObject(memory, previous);
 
         // Negative height: the first line is the top one.
@@ -211,13 +248,13 @@ fn capture_screen(max_width: i32) -> anyhow::Result<(u32, u32, Vec<u8>)> {
         );
 
         // Release the GDI objects before checking for errors, so a failed
-        // copy does not leak them four times a second.
+        // copy does not leak them several times a second.
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(memory);
         ReleaseDC(None, screen);
 
         if !copied || lines == 0 {
-            anyhow::bail!("cannot copy the screen");
+            anyhow::bail!("cannot copy the picture");
         }
         // Windows gives blue, green, red, unused: make it red, green, blue,
         // opaque.
