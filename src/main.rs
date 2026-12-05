@@ -42,6 +42,7 @@ mod agent;
 mod app;
 mod config;
 mod credentials;
+mod hotkey;
 mod ini;
 mod jobs;
 mod light;

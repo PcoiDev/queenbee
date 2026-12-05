@@ -12,9 +12,13 @@
 //!    accepts a short list of such settings and ignores the others.
 //!
 //! Turning the mode off removes the client settings of point 2 but leaves
-//! the graphics quality of point 1 where it is. The other half of the mode is in the agent: every minute, the
-//! bee's programs give back the memory they don't use right now
-//! (`jobs::BeeJob::trim_memory`).
+//! the graphics quality of point 1 where it is. The other half of the mode
+//! is in the agent: every minute, the bee's programs give back the memory
+//! they don't use right now (`jobs::BeeJob::trim_memory`).
+//!
+//! The bee's FPS cap (`cap_fps`) goes in the same GlobalBasicSettings files,
+//! at the same moment and for the same reason, whether low RAM mode is on
+//! or not.
 
 use std::path::{Path, PathBuf};
 
@@ -55,6 +59,34 @@ pub fn apply(on: bool) -> String {
         (_, 0) => String::new(),
         (true, _) => "Low RAM mode: Roblox set to its lowest graphics.".into(),
         (false, _) => "Low RAM mode off: Roblox's textures are back to normal.".into(),
+    }
+}
+
+/// cap_fps sets Roblox's maximum frame rate (`FramerateCap`) to `fps` in
+/// this account's GlobalBasicSettings files; 0 changes nothing. Roblox must
+/// be closed, as for `apply`. Roblox creates these files the first time it
+/// runs, so a bee's very first session keeps Roblox's own cap.
+///
+/// It never fails: unreadable or unwritable files are skipped. It returns a
+/// short summary for the agent's status message, or an empty string when
+/// nothing changed.
+pub fn cap_fps(fps: u32) -> String {
+    let Some(roblox) = roblox_dir().filter(|_| fps > 0) else {
+        return String::new();
+    };
+    let mut changed = false;
+    for file in basic_settings_files(&roblox) {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let mut new = text.clone();
+        set_xml_value(&mut new, "FramerateCap", &fps.to_string());
+        changed |= new != text && std::fs::write(&file, new).is_ok();
+    }
+    if changed {
+        format!("Roblox capped at {fps} FPS.")
+    } else {
+        String::new()
     }
 }
 

@@ -834,9 +834,10 @@ impl QueenbeeApp {
     /// Without a session the line says which step is under way: preparing
     /// the macro, then opening the session. With one, a fresh status gives
     /// the agent's own message, and a status that isn't fresh says the agent
-    /// doesn't answer, in red. Status files are never deleted, so that also
-    /// shows while a bee signs in again after an earlier session. No status
-    /// file at all means the agent never ran, as at a bee's first sign-in.
+    /// doesn't answer, in red. No status at all means the agent has not
+    /// started yet: `open_window` deletes the previous session's status
+    /// before it opens a new session, so a bee that is signing in says so
+    /// instead of reporting a dead agent.
     fn activity(&self, bee: &Bee) -> (String, Tone) {
         let user = key(&bee.windows_user);
         if !self.sessions.contains_key(&user) {
@@ -864,7 +865,7 @@ impl QueenbeeApp {
             (Some(status), _) => (status.message.clone(), Tone::Secondary),
             (None, Some(_)) => ("The agent doesn't answer".into(), Tone::Error),
             (None, None) => (
-                "Signing in (the first time takes 1-2 minutes)…".into(),
+                "Signing in (1-2 minutes the first time)…".into(),
                 Tone::Secondary,
             ),
         }
@@ -1412,6 +1413,14 @@ impl QueenbeeApp {
         let Some(rdp_dir) = self.rdp_dir.clone() else {
             return false;
         };
+        if !self.sessions.contains_key(&user) {
+            // A new session: the status left by the previous one is old, and
+            // would read as "the agent doesn't answer" until the new agent
+            // starts, 30 s or more later. Without it the bee shows "Signing
+            // in…" meanwhile.
+            shared::clear_status(&bee.windows_user);
+            self.statuses.remove(&user);
+        }
         match rdp::launch(
             bee,
             self.rdpwrapkit.rdp_port,
@@ -2605,6 +2614,11 @@ impl QueenbeeApp {
             // (parsed as -1) turns the limit off.
             "memory" => b.memory_limit_mb = u32::try_from(number).unwrap_or(0),
             "low-ram" => b.low_ram = value == "1",
+            "fps" => {
+                if let Some(&cap) = index.and_then(|i| config::FPS_CAPS.get(i)) {
+                    b.fps_cap = cap;
+                }
+            }
             _ => {}
         }
         if *b != before {
@@ -2974,6 +2988,8 @@ impl QueenbeeApp {
             g.set_b_res(res.map_or(-1, |i| i as i32));
             g.set_b_memory(b.memory_limit_mb as i32);
             g.set_b_low_ram(b.low_ram);
+            let fps = config::FPS_CAPS.iter().position(|&cap| cap == b.fps_cap);
+            g.set_b_fps(fps.map_or(-1, |i| i as i32));
         }
 
         // ----- Live view of the selected bee -----

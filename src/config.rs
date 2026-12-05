@@ -145,6 +145,11 @@ pub struct Bee {
     /// every minute (see `lowram.rs`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub low_ram: bool,
+    /// Most frames per second Roblox draws in this session (0 = Roblox's
+    /// own setting). The agent writes it into Roblox's settings before
+    /// Roblox starts (see `lowram::cap_fps`).
+    #[serde(default = "default_fps_cap")]
+    pub fps_cap: u32,
 }
 
 /// Roblox account associated with a bee, plus the macro it plays with.
@@ -197,6 +202,16 @@ pub const RESOLUTIONS: [(u32, u32); 5] = [
     (2560, 1440),
 ];
 
+/// FPS caps offered in the interface, in its order; 0 leaves Roblox's own
+/// setting alone. A bee needs few frames: fewer frames free CPU and GPU for
+/// the other bees.
+pub const FPS_CAPS: [u32; 5] = [0, 15, 30, 60, 120];
+
+/// Default FPS cap of a bee (see `FPS_CAPS`), for new bees and missing keys.
+fn default_fps_cap() -> u32 {
+    30
+}
+
 /// Default session width in pixels, for new bees and missing keys.
 fn default_width() -> u32 {
     1280
@@ -210,8 +225,10 @@ fn default_height() -> u32 {
 // Memory limits of a bee, in MB. The app passes both to the interface, and
 // `Config::validate` refuses any limit between 0 and the minimum.
 
-/// Enough for Bee Swarm Simulator and its macro with some margin.
-pub const DEFAULT_MEMORY_LIMIT_MB: u32 = 4096;
+/// Enough for Bee Swarm Simulator and its macro with some margin. With
+/// 4 GB, Revolution Macro and Roblox together ran out of memory every 10 to
+/// 30 minutes (Revolution's logs: "Failed to allocate memory").
+pub const DEFAULT_MEMORY_LIMIT_MB: u32 = 6144;
 /// Below this, Roblox can't even start.
 pub const MIN_MEMORY_LIMIT_MB: u32 = 1024;
 
@@ -241,6 +258,7 @@ impl Bee {
             memory_limit_mb: default_memory_limit(),
             managed: false,
             low_ram: false,
+            fps_cap: default_fps_cap(),
         }
     }
 }
@@ -417,6 +435,7 @@ mod tests {
         let bee = &config.bees[0];
         assert_eq!(bee.width, 1280);
         assert_eq!(bee.memory_limit_mb, DEFAULT_MEMORY_LIMIT_MB);
+        assert_eq!(bee.fps_cap, 30);
         assert!(bee.start_macro);
         assert_eq!(bee.roblox.macro_kind, MacroKind::Revolution);
     }

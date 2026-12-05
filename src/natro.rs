@@ -30,6 +30,20 @@ pub fn config_path(user: &str) -> PathBuf {
     shared::natro_dir(user).join(r"settings\nm_config.ini")
 }
 
+/// start_hotkey returns the key that starts the bee's Natro
+/// (`StartHotkey` in its settings, "F1" by default), in AutoHotkey's form.
+/// A missing or unreadable settings file gives the default.
+pub fn start_hotkey(user: &str) -> String {
+    load(user)
+        .ok()
+        .and_then(|ini| {
+            ini.settings()
+                .into_iter()
+                .find(|s| s.key.eq_ignore_ascii_case("StartHotkey") && !s.value.trim().is_empty())
+        })
+        .map_or_else(|| "F1".to_owned(), |s| s.value.trim().to_owned())
+}
+
 /// load reads and parses the bee's Natro settings. Natro creates the file on
 /// its first start, so a bee that never ran gets an error telling the user
 /// to start it once.

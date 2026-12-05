@@ -148,7 +148,7 @@ export global App {
     // between 2 and 32 GB.
     in property <int> mem-min: 1024; // lowest limit allowed
     in property <int> mem-max: 32768; // highest limit allowed
-    in property <int> mem-default: 4096; // limit when switched on
+    in property <int> mem-default: 6144; // limit when switched on
 
     // ----- Hive -----
     // hive-open shows the selected bee's settings (BeeEditor) under its row.
@@ -171,7 +171,7 @@ export global App {
     in property <string> b-host; // loopback address its session uses
     in property <bool> b-managed; // account made by Queenbee
     in property <bool> b-has-password; // password saved in the Credential Manager
-    // b-roblox through b-low-ram show the selected bee's editable settings.
+    // b-roblox through b-fps show the selected bee's editable settings.
     // Rust writes them from its edited copy of the bee on every sync, and saves
     // the bee 600 ms after the last change reported through bee-changed.
     in-out property <string> b-roblox; // Roblox username, only a reminder
@@ -183,6 +183,7 @@ export global App {
     in property <int> b-memory; // limit in MB, 0 for none
     in property <int> b-natro-check; // copy state, codes as NatroCopy.check
     in property <bool> b-low-ram; // Low RAM mode is on
+    in-out property <int> b-fps; // index in config::FPS_CAPS, -1 for another cap
 
     // ----- The selected bee's Revolution Macro settings -----
     in property <[PresetRow]> r-presets; // presets in its settings
@@ -242,7 +243,7 @@ export global App {
     in-out property <string> nb-roblox; // Roblox username, optional
     in-out property <int> nb-macro; // 0 Natro, 1 Revolution
     in-out property <int> nb-res; // index of 1280x720, 1366x768 or 1600x900
-    in-out property <int> nb-memory: 4096; // limit in MB, 0 for none
+    in-out property <int> nb-memory: 6144; // limit in MB, 0 for none
     in property <string> nb-error; // why creating the bee failed
     in property <string> del-user; // bee to delete
     in-out property <bool> del-account; // also delete the Windows account
@@ -799,6 +800,18 @@ component BeeEditor inherits Rectangle {
                     max-mb: App.mem-max;
                     default-mb: App.mem-default;
                     changed(mb) => { App.bee-changed("memory", mb); }
+                }
+            }
+            SettingCard {
+                title: "FPS cap";
+                description: "Fewer frames leave more CPU for the other bees";
+                more: "Applied to Roblox (and Revolution's own FPS setting) the next time the session opens.";
+                ComboBox {
+                    width: 150px;
+                    // Same order as FPS_CAPS in src/config.rs.
+                    model: ["Roblox decides", "15 FPS", "30 FPS", "60 FPS", "120 FPS"];
+                    current-index <=> App.b-fps;
+                    selected => { App.bee-changed("fps", App.b-fps); }
                 }
             }
             SettingCard {
