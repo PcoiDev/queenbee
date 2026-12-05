@@ -11,7 +11,7 @@
 //     Macro: the selected bee's macro settings (bee picker on the right)
 //     System: Queenbee's own settings, in four sections
 //   ----------------------------------------------------------------
-//   [Start all F1] [Pause all F2] [Stop all F3] ....... 2 of 3 running
+//   [Start all] [Pause all] [Stop all] ....... 2 of 3 running
 //
 //
 // Rust owns the state. Every 250 ms, and after each callback, app.rs pushes the
@@ -96,8 +96,8 @@ export global App {
     in-out property <int> selected-index;
     in property <string> selected-user; // selected bee's account, "" when none
     in property <string> running-text; // "2 of 3 running · 5 GB", or "No bees yet"
-    // can-start, can-pause and can-stop enable the bottom bar buttons, their
-    // keys (F1, F2, F3) and the matching entries of the page menu.
+    // can-start, can-pause and can-stop enable the bottom bar buttons and the
+    // matching entries of the page menu.
     in property <bool> can-start; // some bee is not running
     in property <bool> can-pause; // some macro is running
     in property <bool> can-stop; // some session is on
@@ -1601,25 +1601,14 @@ export component AppWindow inherits Window {
 
     keys := FocusScope {
         init => { self.focus(); }
-        // F1 / F2 / F3: start, pause, stop every bee. F5: refresh. Ctrl+N: new bee.
+        // F5: refresh. Ctrl+N: new bee.
         key-pressed(event) => {
-            // While a dialog is shown, the shortcuts are off, so F1 or Ctrl+N
+            // While a dialog is shown, the shortcuts are off, so F5 or Ctrl+N
             // never act behind it.
             if root.modal {
                 return reject;
             }
-            if event.text == Key.F1 {
-                if App.can-start { App.act("start-all", ""); }
-                return accept;
-            }
-            if event.text == Key.F2 {
-                if App.can-pause { App.act("pause-all", ""); }
-                return accept;
-            }
-            if event.text == Key.F3 {
-                if App.can-stop { App.act("stop-all", ""); }
-                return accept;
-            }
+
             if event.text == Key.F5 {
                 App.act("refresh", "");
                 return accept;
@@ -1756,7 +1745,6 @@ export component AppWindow inherits Window {
                     BarButton {
                         glyph: "\u{E768}";
                         text: "Start all";
-                        key: "F1";
                         enabled: App.can-start;
                         tooltip: App.start-macros ? "Open every bee's session and start its macro" : "Open every bee's session (macros stay off)";
                         clicked => { App.act("start-all", ""); }
@@ -1764,7 +1752,6 @@ export component AppWindow inherits Window {
                     BarButton {
                         glyph: "\u{E769}";
                         text: "Pause all";
-                        key: "F2";
                         enabled: App.can-pause;
                         tooltip: "Stop the macros, keep the sessions open";
                         clicked => { App.act("pause-all", ""); }
@@ -1772,7 +1759,6 @@ export component AppWindow inherits Window {
                     BarButton {
                         glyph: "\u{E71A}";
                         text: "Stop all";
-                        key: "F3";
                         enabled: App.can-stop;
                         tooltip: "Stop the macros and close the sessions";
                         clicked => { App.act("stop-all", ""); }

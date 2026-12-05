@@ -760,7 +760,7 @@ export component MenuFrame inherits Rectangle {
 }
 
 // BarButton is a button of the bottom bar (Start all, Pause all, Stop all):
-// icon, label, and its keyboard shortcut ("F1") on the right.
+// icon and label (it can also show a short key hint on the right).
 export component BarButton {
     in property <string> glyph; // icon in the accent color
     in property <string> text; // label after the icon
