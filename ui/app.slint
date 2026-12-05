@@ -1,4 +1,7 @@
-// Queenbee window. Layout (fixed size):
+// app.slint lays out Queenbee's window and declares the App global, the only
+// link between the interface and the Rust code in app.rs. The window has a
+// fixed size:
+//
 //
 //   Hive · Macro · System .................................. [New bee]
 //   info bars (task running, RDPWrapKit, macro not set)
@@ -6,12 +9,25 @@
 //     Hive: numbers at a glance, then the bees; click one to open its
 //     settings right under it
 //     Macro: the selected bee's macro settings (bee picker on the right)
+//     System: Queenbee's own settings, in four sections
 //   ----------------------------------------------------------------
 //   [Start all F1] [Pause all F2] [Stop all F3] ....... 2 of 3 running
 //
-// Everything the window shows comes from the `App` global, filled by
-// `app.rs`; every click goes back to Rust through `App.act(kind, user)`
-// (or the few specific callbacks below). The business logic stays in Rust.
+//
+// Rust owns the state. Every 250 ms, and after each callback, app.rs pushes the
+// whole state into App (Slint ignores values that did not change), so this file
+// mostly reads App. Clicks go back through App.act(kind, arg) and the few
+// specific callbacks (bee-changed, natro-set, dialog-ok, dialog-cancel); the
+// business logic stays in Rust.
+//
+// Some `in-out` properties are written on both sides, and each has one owner at
+// a time. The fields of an open dialog belong to the window: Rust fills them
+// when the dialog opens and reads them when its main button is clicked, so a
+// sync never overwrites what the user is typing. Tab sections and the open bee
+// editor are set here and read by Rust, which takes live pictures only while
+// the Live section is shown. Controls that show Rust's state, such as switches,
+// never set it themselves: they report the click and show the value of the next
+// sync.
 
 import { ComboBox, LineEdit, ScrollView, Palette } from "std-widgets.slint";
 import {
@@ -20,218 +36,283 @@ import {
     Note, Tip, SwitchLine, Btn, StatTile, CheckLine
 } from "controls.slint";
 
+// Re-exported so Rust sees Tone as ui::Tone and can set the tones of BeeRow.
 export { Tone }
 
-/// A bee as the Hive list (and the selected bee's pages) show it.
+// BeeRow is one bee as the Hive list, the selected bee's pages and the bee menu
+// show it. app.rs builds it in bee_row on every sync, from the bee's state and
+// its agent's report.
 export struct BeeRow {
-    user: string,
-    /// Session open or being opened: the switch is on.
-    on: bool,
-    running: bool,
-    state: string,
-    state-tone: Tone,
-    /// What it does now (on), or its account and macro (off).
-    detail: string,
-    detail-tone: Tone,
-    memory: string,
+    user: string, // Windows account, the bee's id in actions
+    on: bool, // session open or opening: the switch is on
+    running: bool, // its macro is running
+    state: string, // state label for the badge
+    state-tone: Tone, // color of the badge and dot
+    detail: string, // what it does now (on), or its Roblox account and macro (off)
+    detail-tone: Tone, // color of detail
+    memory: string, // "used / limit", "" until its agent answers
+    // memory-tone turns to warning from 80% of the bee's memory limit and to
+    // error from 95%, and stays normal when there is no limit.
     memory-tone: Tone,
-    revolution: bool,
-    /// Its agent answers (the session is open and ready).
-    agent: bool,
+    revolution: bool, // runs Revolution Macro, otherwise Natro
+    agent: bool, // its agent answers (the session is open and ready)
 }
 
-/// A Natro setting on screen. `index` is its place in Rust's list.
+// NatroRow is one Natro setting on the Macro page, copied from Rust's list of
+// the settings in the bee's nm_config.ini. Rust rebuilds the visible rows on
+// each sync, filtered by the chosen section or by the search text.
 export struct NatroRow {
+    // index is the row's place in Rust's full settings list, which differs from
+    // its place on screen once a section or a search filters the rows.
+    // natro-set sends it back so Rust edits the right setting.
     index: int,
-    key: string,
-    value: string,
-    changed: bool,
-    switch: bool,
-    section: string,
+    key: string, // setting name in the file
+    value: string, // current value; trimmed for switches
+    changed: bool, // differs from the value read
+    switch: bool, // a 0/1 setting, shown as a switch
+    section: string, // ini section it belongs to
 }
 
-/// A Revolution Macro preset: its name and what its AI does
-/// ("AI · blue hive · movement: …").
+// PresetRow is a Revolution Macro preset: its name and what its AI does ("AI ·
+// blue hive · movement: …"). The selected bee's Presets list and the copy
+// window's source box both show it.
 export struct PresetRow {
-    name: string,
-    details: string,
-    is-default: bool,
+    name: string, // name of the preset
+    details: string, // AI summary, or "No AI settings"
+    is-default: bool, // Revolution's default preset
 }
 
-/// A place the copy window can copy to (a bee, your PC, a new export).
+// CopyTarget is a place the copy window can copy to (a bee, your PC, a saved or
+// new export), shown as a CheckLine.
 export struct CopyTarget {
-    label: string,
-    note: string,
-    on: bool,
+    label: string, // name of the place
+    note: string, // gray text after it
+    on: bool, // ticked; Rust flips it on act("rc-target")
 }
 
-/// A bee's Natro copy: 0 fixed, 1 closes every Roblox, 2 unknown version,
-/// 3 not copied yet.
+// NatroCopy is one Natro bee's own copy of Natro, listed in System > Folders.
 export struct NatroCopy {
-    user: string,
+    user: string, // the bee's Windows account
+    // check says whether the copy only closes its own Roblox: 0 fixed, 1 closes
+    // every Roblox (Fix changes that), 2 unknown version, 3 not copied yet
+    // (Queenbee copies it at the bee's first start). b-natro-check uses the
+    // same codes.
     check: int,
 }
 
+// App is the global that app.rs fills and reads: every value the window shows
+// and every callback it sends to Rust. Only Rust writes the `in` properties;
+// the window may also write the `in-out` ones, which Rust reads back.
 export global App {
     // ----- Frame -----
-    in-out property <int> page;
+    in-out property <int> page; // tab shown: 0 Hive, 1 Macro, 2 System
+    // bee-section is the BeeEditor section shown (0 Account, 1 Macro, 2
+    // Session, 3 Live). The SelectorBar sets it; Rust reads it and only takes
+    // live pictures while it is 3.
     in-out property <int> bee-section;
+    // system-section is the System section shown (0 General, 1 Macros, 2 Remote
+    // Desktop, 3 Folders). Rust sets 1 when the "Choose" button of the macro
+    // bar opens the System tab.
     in-out property <int> system-section;
-    in property <[BeeRow]> bees;
-    in property <[string]> bee-names;
+    in property <[BeeRow]> bees; // rows of the Hive list
+    in property <[string]> bee-names; // names for the bee picker
+    // selected-index is the selected bee's place in bee-names, or -1 when none
+    // is selected. The bee picker binds it both ways and also sends
+    // act("select").
     in-out property <int> selected-index;
-    in property <string> selected-user;
-    in property <string> running-text;
-    in property <bool> can-start;
-    in property <bool> can-pause;
-    in property <bool> can-stop;
-    /// Start all also starts the macros.
-    in property <bool> start-macros: true;
-    // Info bars ("" = not shown).
-    in property <string> task-text;
-    in property <string> install-step;
-    in property <string> rdp-message;
-    in property <string> rdp-button;
-    in property <bool> macro-missing;
-    in property <string> config-error;
-    // Toast.
-    in property <string> toast-text;
-    in property <bool> toast-error;
-    in property <bool> toast-shown;
-    // Memory limits (MB).
-    in property <int> mem-min: 1024;
-    in property <int> mem-max: 32768;
-    in property <int> mem-default: 4096;
+    in property <string> selected-user; // selected bee's account, "" when none
+    in property <string> running-text; // "2 of 3 running · 5 GB", or "No bees yet"
+    // can-start, can-pause and can-stop enable the bottom bar buttons, their
+    // keys (F1, F2, F3) and the matching entries of the page menu.
+    in property <bool> can-start; // some bee is not running
+    in property <bool> can-pause; // some macro is running
+    in property <bool> can-stop; // some session is on
+    in property <bool> start-macros: true; // Start all also starts the macros
+    // Info bars above the page. Each string hides its bar while it is "", and
+    // macro-missing shows its bar while true; config-error is red text instead
+    // of a bar.
+    in property <string> task-text; // admin task in progress, with a spinner
+    in property <string> install-step; // RDPWrapKit install step, with a spinner
+    in property <string> rdp-message; // RDPWrapKit missing or its service stopped
+    in property <string> rdp-button; // "Install" or "Repair"
+    in property <bool> macro-missing; // neither macro location is set
+    in property <string> config-error; // why the config file is invalid
+    // The toast, a short message at the bottom right. Rust keeps toast-shown
+    // true for 3.5 s after a message, or 8 s after an error, then the toast
+    // slides away.
+    in property <string> toast-text; // text of the message
+    in property <bool> toast-error; // error icon and color
+    in property <bool> toast-shown; // the toast is visible
+    // Bounds and starting value of every memory limit, in MB, used by
+    // MemoryField. mem-max is this PC's RAM rounded down to whole GB and kept
+    // between 2 and 32 GB.
+    in property <int> mem-min: 1024; // lowest limit allowed
+    in property <int> mem-max: 32768; // highest limit allowed
+    in property <int> mem-default: 4096; // limit when switched on
 
     // ----- Hive -----
-    /// The selected bee's settings are open under its row.
+    // hive-open shows the selected bee's settings (BeeEditor) under its row.
+    // Clicking a row sets it here; the bee-settings menu entry sets it from
+    // Rust.
     in-out property <bool> hive-open;
-    in property <string> stat-running;
-    in property <string> stat-used;
-    in property <string> stat-total;
-    in property <string> stat-allowed;
-    in property <float> mem-used;
-    in property <float> mem-allowed;
-    in property <bool> mem-warning;
-    in property <bool> some-off;
+    in property <string> stat-running; // bees running, "2 of 3"
+    in property <string> stat-used; // memory all bees use
+    in property <string> stat-total; // "of 16 GB": this PC's RAM
+    in property <string> stat-allowed; // limits added up, or "No limits"
+    // mem-used and mem-allowed are fractions of this PC's RAM for the Hive
+    // gauge; mem-warning is true when the limits add up to more than 90% of it.
+    in property <float> mem-used; // used memory / total RAM
+    in property <float> mem-allowed; // limits added up / total RAM
+    in property <bool> mem-warning; // limits over 90% of RAM
+    in property <bool> some-off; // some bee's session is off
 
     // ----- Selected bee (Hive and Macro pages) -----
-    in property <BeeRow> sel;
-    in property <string> b-host;
-    in property <bool> b-managed;
-    in property <bool> b-has-password;
-    in-out property <string> b-roblox;
-    in-out property <int> b-macro;
-    in property <bool> b-start-macro;
-    in property <bool> b-open-roblox;
-    in-out property <int> b-res;
-    in property <[string]> resolutions;
-    in property <int> b-memory;
-    in property <int> b-natro-check;
-    in property <bool> b-low-ram;
+    in property <BeeRow> sel; // selected bee's row, default when none
+    in property <string> b-host; // loopback address its session uses
+    in property <bool> b-managed; // account made by Queenbee
+    in property <bool> b-has-password; // password saved in the Credential Manager
+    // b-roblox through b-low-ram show the selected bee's editable settings.
+    // Rust writes them from its edited copy of the bee on every sync, and saves
+    // the bee 600 ms after the last change reported through bee-changed.
+    in-out property <string> b-roblox; // Roblox username, only a reminder
+    in-out property <int> b-macro; // 0 Natro, 1 Revolution
+    in property <bool> b-start-macro; // start the macro with the session
+    in property <bool> b-open-roblox; // also open the game
+    in-out property <int> b-res; // index in resolutions, -1 for another size
+    in property <[string]> resolutions; // choices of the Resolution box
+    in property <int> b-memory; // limit in MB, 0 for none
+    in property <int> b-natro-check; // copy state, codes as NatroCopy.check
+    in property <bool> b-low-ram; // Low RAM mode is on
 
     // ----- The selected bee's Revolution Macro settings -----
-    in property <[PresetRow]> r-presets;
-    in property <bool> r-has-settings;
-    /// One line: "2 presets: Default, Mine".
-    in property <string> r-line;
-    in property <string> r-profiles;
-    /// Settings sent while the bee was off, applied when it starts.
-    in property <bool> r-pending;
+    in property <[PresetRow]> r-presets; // presets in its settings
+    in property <bool> r-has-settings; // its Revolution settings exist
+    in property <string> r-line; // "2 preset(s): Default, Mine", or why there are none
+    in property <string> r-profiles; // movement profile names, comma separated
+    in property <bool> r-pending; // settings sent while it was off, applied when it starts
 
     // ----- Live view of the selected bee -----
-    in property <image> live-frame;
-    in property <bool> live-has-frame;
-    in property <string> live-text;
+    // Rust only fills these while the Hive shows the Live section of an open
+    // bee, and asks the bee's agent for a new picture about once a second.
+    in property <image> live-frame; // latest picture of its screen
+    in property <bool> live-has-frame; // a picture has arrived
+    in property <string> live-text; // "Live", the age of the picture, or why there is none
 
     // ----- Natro settings -----
-    in property <bool> n-loaded;
-    in property <string> n-error;
-    in property <[string]> n-sections;
-    in-out property <int> n-section;
-    in-out property <string> n-search;
-    in property <[NatroRow]> n-rows;
-    in property <int> n-changed;
+    // Natro settings of the selected bee. Rust only updates these while the
+    // Macro page shows a Natro bee.
+    in property <bool> n-loaded; // nm_config.ini was read
+    in property <string> n-error; // why it could not be read; "" if it does not exist yet
+    in property <[string]> n-sections; // ini sections, for the picker
+    in-out property <int> n-section; // index of the section shown
+    in-out property <string> n-search; // search text, across every section
+    in property <[NatroRow]> n-rows; // rows shown now
+    in property <int> n-changed; // rows changed and not applied
 
     // ----- System -----
-    in property <int> theme-choice;
-    in property <bool> ask-close;
-    in property <bool> stop-on-close;
-    in property <bool> windows-in-taskbar;
-    in property <bool> warn-freeze;
-    in property <string> natro-path;
-    in property <string> natro-path-full;
-    in property <string> rev-path;
-    in property <string> rev-path-full;
-    in property <bool> rdp-ready;
-    in property <bool> rdp-installed;
-    in property <string> rdp-details;
-    in property <string> rdp-port;
-    in property <bool> rdp-files-allowed;
-    in property <[NatroCopy]> natro-copies;
-    in property <bool> has-app-dir;
+    in property <int> theme-choice; // 0 System, 1 Light, 2 Dark
+    in property <bool> ask-close; // confirm closing while bees are on
+    in property <bool> stop-on-close; // close the sessions when Queenbee closes
+    in property <bool> windows-in-taskbar; // session windows in the taskbar
+    in property <bool> warn-freeze; // warn before a freeze
+    in property <string> natro-path; // last part of the Natro folder
+    in property <string> natro-path-full; // whole path, for the tooltip
+    in property <string> rev-path; // file name of RevolutionMacro.exe
+    in property <string> rev-path-full; // whole path, for the tooltip
+    in property <bool> rdp-ready; // RDPWrapKit installed and its service running
+    in property <bool> rdp-installed; // RDPWrapKit installed, service maybe stopped
+    in property <string> rdp-details; // tooltip of the RDPWrapKit badge
+    in property <string> rdp-port; // Remote Desktop port number
+    in property <bool> rdp-files-allowed; // sessions open without a click
+    in property <[NatroCopy]> natro-copies; // each Natro bee's copy (System tab only)
+    in property <bool> has-app-dir; // the settings folder can be found
 
     // ----- Dialogs ("" = none) -----
+    // dialog names the dialog shown: "new", "delete", "warn", "quit", "copy" or
+    // "rename", and "" for none. Rust sets it on every sync; dialog-ok and
+    // dialog-cancel send the same name back.
     in-out property <string> dialog;
-    in-out property <bool> password-open;
-    in-out property <bool> install-open;
-    in-out property <bool> nb-existing;
-    in-out property <string> nb-user;
-    in-out property <string> nb-password;
-    in-out property <string> nb-roblox;
-    in-out property <int> nb-macro;
-    in-out property <int> nb-res;
-    in-out property <int> nb-memory: 4096;
-    in property <string> nb-error;
-    in property <string> del-user;
-    in-out property <bool> del-account;
-    in property <bool> del-managed;
-    in property <string> warn-text;
-    in-out property <bool> warn-dont-ask;
-    in property <string> quit-text;
-    in-out property <bool> quit-stop;
-    in-out property <bool> quit-dont-ask;
-    in property <string> pw-user;
-    in property <string> pw-target;
+    in-out property <bool> password-open; // password dialog shown
+    in-out property <bool> install-open; // RDPWrapKit install confirmation shown
+    // New bee dialog fields. Rust fills them when the dialog opens and reads
+    // them when Create is clicked; in between the window owns them.
+    in-out property <bool> nb-existing; // use an existing Windows account
+    in-out property <string> nb-user; // Windows account name
+    in-out property <string> nb-password; // its password, existing account only
+    in-out property <string> nb-roblox; // Roblox username, optional
+    in-out property <int> nb-macro; // 0 Natro, 1 Revolution
+    in-out property <int> nb-res; // index of 1280x720, 1366x768 or 1600x900
+    in-out property <int> nb-memory: 4096; // limit in MB, 0 for none
+    in property <string> nb-error; // why creating the bee failed
+    in property <string> del-user; // bee to delete
+    in-out property <bool> del-account; // also delete the Windows account
+    in property <bool> del-managed; // account made by Queenbee
+    in property <string> warn-text; // which apps are open, and why it freezes
+    in-out property <bool> warn-dont-ask; // stop warning from now on
+    in property <string> quit-text; // how many bees are on
+    in-out property <bool> quit-stop; // stop the bees too
+    in-out property <bool> quit-dont-ask; // stop asking from now on
+    in property <string> pw-user; // bee whose password changes
+    in property <string> pw-target; // Credential Manager entry name
+    // pw-text is the typed password. Rust copies it into a buffer it wipes
+    // after use and empties this property on Save or Cancel, since the window's
+    // copy can only be emptied.
     in-out property <string> pw-text;
-    // Rename a bee.
-    in property <string> rn-user;
-    in-out property <string> rn-name;
-    in property <bool> rn-managed;
-    in property <string> rn-error;
-    // Copy Revolution settings.
-    in property <[string]> rc-sources;
-    in-out property <int> rc-source;
-    in property <[PresetRow]> rc-presets;
-    in property <string> rc-extra;
-    in property <string> rc-error;
-    in property <[CopyTarget]> rc-targets;
-    in property <bool> rc-export-on;
-    in-out property <string> rc-export-name;
-    in-out property <bool> rc-p-presets;
-    in-out property <bool> rc-p-app;
-    in-out property <bool> rc-p-hotbar;
-    in-out property <bool> rc-p-profiles;
-    in-out property <bool> rc-p-accounts;
-    in property <bool> rc-can-copy;
-    in property <string> rc-message;
+    // Rename dialog. Rust fills rn-name with the current name when the dialog
+    // opens and reads it when Rename is clicked.
+    in property <string> rn-user; // current name of the bee
+    in-out property <string> rn-name; // new name being typed
+    in property <bool> rn-managed; // account made by Queenbee
+    in property <string> rn-error; // why renaming failed
+    // Copy window. Rust fills rc-export-name and the rc-p-* choices when it
+    // opens and reads them on Copy; changes of source and targets go through
+    // act("rc-source") and act("rc-target").
+    in property <[string]> rc-sources; // places to copy from
+    in-out property <int> rc-source; // index of the chosen source
+    in property <[PresetRow]> rc-presets; // presets the source holds
+    in property <string> rc-extra; // profiles, accounts and servers it holds
+    in property <string> rc-error; // why the source cannot be read
+    in property <[CopyTarget]> rc-targets; // places to copy to
+    in property <bool> rc-export-on; // new export ticked: the name box shows
+    in-out property <string> rc-export-name; // name of the new export
+    in-out property <bool> rc-p-presets; // copy the presets
+    in-out property <bool> rc-p-app; // copy the app settings
+    in-out property <bool> rc-p-hotbar; // copy hotbar and planters
+    in-out property <bool> rc-p-profiles; // copy movement profiles
+    in-out property <bool> rc-p-accounts; // copy accounts and private servers
+    in property <bool> rc-can-copy; // source readable and a target ticked
+    in property <string> rc-message; // why the copy failed
 
-    /// Everything simple: `act("start", "bot1")`, `act("start-all", "")`…
+    // act sends every simple click to Rust as a kind and an argument:
+    // `act("start", "bot1")`, `act("start-all", "")`, `act("show", "1")`. The
+    // argument is a bee's name, a number (Slint turns an int into text), or "".
+    // Rust ignores kinds it does not know, and a full sync follows every call.
     callback act(string, string);
-    /// A field of the selected bee changed: `bee-changed("roblox", "Alt1")`.
+    // bee-changed reports that a setting of the selected bee changed, as a
+    // field name and a value: `bee-changed("roblox", "Alt1")`, with numbers and
+    // switches as text ("1" or "0"). Rust saves the bee 600 ms after the last
+    // change.
     callback bee-changed(string, string);
-    /// A Natro setting changed (`index` of `NatroRow`).
+    // natro-set changes the value of the Natro setting at NatroRow.index in
+    // Rust's list. The file itself only changes when Apply sends
+    // act("apply-natro").
     callback natro-set(int, string);
-    /// A dialog's main button (`ok`) or Cancel / Escape.
+    // dialog-ok runs a dialog's main button, named as in App.dialog or
+    // "password" or "install". Rust reads the dialog's fields, then closes it,
+    // or keeps it open with an error when the action failed.
     callback dialog-ok(string);
+    // dialog-cancel closes the named dialog without doing anything, from Cancel
+    // or Escape.
     callback dialog-cancel(string);
 }
 
-/// Top tab: icon and label, accent mark under the selected one.
+// NavTab is a top tab: icon and label, with an accent mark under the selected
+// one.
 component NavTab {
-    in property <string> glyph;
-    in property <string> text;
-    in property <bool> selected;
+    in property <string> glyph; // icon font code point
+    in property <string> text; // label of the tab
+    in property <bool> selected; // this tab's page is shown
+    // clicked runs when the user clicks the tab.
     callback clicked();
     height: 36px;
     horizontal-stretch: 0;
@@ -274,7 +355,8 @@ component NavTab {
     }
 }
 
-/// Shown when a page needs a bee and there is none.
+// NoBee fills a page that needs a bee while there is none, with a New bee
+// button.
 component NoBee {
     VerticalLayout {
         alignment: center;
@@ -308,7 +390,8 @@ component NoBee {
     }
 }
 
-/// Top of the Macro page: `@children` on the left, bee picker on the right.
+// PageHeader is the top line of the Macro page: its children on the left, the
+// bee picker on the right.
 component PageHeader {
     height: 36px;
     HorizontalLayout {
@@ -324,20 +407,26 @@ component PageHeader {
                 width: 160px;
                 model: App.bee-names;
                 current-index <=> App.selected-index;
+                // Picking a bee by name makes it the selected bee in Rust, for
+                // every page.
                 selected(name) => { App.act("select", name); }
             }
         }
     }
 }
 
-/// The bee's own Natro copy: fixed or not, open it, update it.
+// NatroFolderCard shows one bee's own copy of Natro, whether it is fixed, and
+// its Update, Open and Fix buttons. It appears in the bee's Macro section, on
+// the Macro page while Natro has no settings yet, and in System > Folders.
 component NatroFolderCard inherits SettingCard {
-    in property <string> user;
-    in property <int> check;
+    in property <string> user; // the bee's Windows account
+    in property <int> check; // NatroCopy.check code of its copy
     title: user + "'s Natro";
     description: "Its own copy, which only closes its own Roblox";
     more: "Each bee runs its own copy of Natro, changed so it only closes its own Roblox (never the other bees' or yours). Update copies your Natro folder again, keeping this bee's settings.";
 
+    // Update and Open need a copy, which a bee only gets at its first start
+    // (code 3 means not copied yet).
     if root.check != 3: LinkButton {
         text: "Update";
         clicked => { App.act("update-natro", root.user); }
@@ -346,6 +435,7 @@ component NatroFolderCard inherits SettingCard {
         text: "Open";
         clicked => { App.act("open-natro", root.user); }
     }
+    // Only a copy that closes every Roblox (code 1) has something to fix.
     if root.check == 1: Btn {
         text: "Fix";
         clicked => { App.act("fix-natro", root.user); }
@@ -363,13 +453,14 @@ component NatroFolderCard inherits SettingCard {
 // Hive
 // ---------------------------------------------------------------------------
 
-/// One bee: state dot, name, what it does, memory, state badge, on/off
-/// switch. Click: opens (or closes) its settings under it. Right click:
-/// its menu.
+// BeeRowView is one bee in the Hive list: state dot, name, what it does,
+// memory, state badge, on/off switch and an arrow. A click opens its settings
+// under it, or closes them when they are open; a right click asks for its menu.
 component BeeRowView inherits Rectangle {
-    in property <BeeRow> bee;
-    in property <bool> selected;
-    in property <bool> open;
+    in property <BeeRow> bee; // the bee to show
+    in property <bool> selected; // accent mark on the left
+    in property <bool> open; // its settings are open under it
+    // menu asks for the bee menu at a window position (x, y).
     callback menu(length, length);
     height: 44px;
     border-radius: 4px;
@@ -380,6 +471,8 @@ component BeeRowView inherits Rectangle {
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => {
+            // A click on another bee selects it in Rust first, so the editor
+            // that opens under this row shows this bee.
             if root.open {
                 App.hive-open = false;
             } else {
@@ -388,6 +481,8 @@ component BeeRowView inherits Rectangle {
             }
         }
         pointer-event(event) => {
+            // Right button released: the position becomes window coordinates,
+            // which the menu placement in AppWindow expects.
             if event.button == PointerEventButton.right && event.kind == PointerEventKind.up {
                 root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             }
@@ -467,8 +562,9 @@ component BeeRowView inherits Rectangle {
     }
 }
 
-/// The bee's screen, live and small (pictures taken by its agent). To use
-/// it, its Remote Desktop window opens maximized.
+// LiveView shows the selected bee's screen, small and live, from pictures its
+// agent takes. To use the bee with your mouse and keyboard, open its Remote
+// Desktop window with Window, or maximized with Full screen or a double-click.
 component LiveView {
     VerticalLayout {
         spacing: 6px;
@@ -528,8 +624,9 @@ component LiveView {
     }
 }
 
-/// The selected bee's settings, opened under its row in the Hive. Saved as
-/// you change them.
+// BeeEditor holds the selected bee's settings, opened under its row in the
+// Hive, in four sections (Account, Macro, Session, Live). Changes go to Rust
+// through bee-changed or act and are saved as you change them.
 component BeeEditor inherits Rectangle {
     border-radius: 4px;
     background: Theme.inset;
@@ -732,10 +829,11 @@ component BeeEditor inherits Rectangle {
     }
 }
 
-/// Title above a group of cards, with a gray hint on the right.
+// SectionHeader is a title above a group of cards, with a gray hint on the
+// right.
 component SectionHeader {
-    in property <string> text;
-    in property <string> hint;
+    in property <string> text; // title of the group
+    in property <string> hint; // gray text on the right
     HorizontalLayout {
         padding-top: 12px;
         padding-bottom: 4px;
@@ -759,7 +857,10 @@ component SectionHeader {
     }
 }
 
+// HivePage is the Hive tab: the stat tiles, then every bee with the open bee's
+// settings under its row, or NoBee when there are no bees.
 component HivePage {
+    // menu asks for a bee's menu at a window position (x, y).
     callback menu(BeeRow, length, length);
 
     if App.bees.length == 0: NoBee {
@@ -839,6 +940,8 @@ component HivePage {
 // Macro
 // ---------------------------------------------------------------------------
 
+// RevolutionPage is the Macro tab for a Revolution Macro bee: its state, import
+// and export, and the presets its settings hold.
 component RevolutionPage {
     VerticalLayout {
         spacing: 8px;
@@ -926,10 +1029,12 @@ component RevolutionPage {
     }
 }
 
-/// One Natro setting: a switch for on/off values, a text box otherwise.
+// NatroSetting is one Natro setting on the Macro page: a switch for 0/1
+// settings, a text box otherwise. A dot after the name marks a value changed
+// since the file was read.
 component NatroSetting inherits SettingCard {
-    in property <NatroRow> setting;
-    in property <bool> searching;
+    in property <NatroRow> setting; // the row to show
+    in property <bool> searching; // a search is active: show "In <section>"
     min-height: 40px;
     title: root.setting.key + (root.setting.changed ? "  •" : "");
     description: searching ? "In " + root.setting.section : "";
@@ -945,6 +1050,10 @@ component NatroSetting inherits SettingCard {
     }
 }
 
+// NatroPage is the Macro tab for a Natro bee: section picker, search, Undo and
+// Apply, then the settings of the chosen section or every match of the search.
+// Until Natro has written its settings file, it shows the bee's Natro copy and
+// a hint instead.
 component NatroPage {
     VerticalLayout {
         spacing: 8px;
@@ -1028,10 +1137,11 @@ component NatroPage {
 // System
 // ---------------------------------------------------------------------------
 
-/// A file or folder path: its last part, the whole path under the mouse.
+// PathLabel shows a file or folder path by its last part, with the whole path
+// in a tooltip, or a "Not set" badge when there is none.
 component PathLabel {
-    in property <string> short;
-    in property <string> full;
+    in property <string> short; // last part, "" when not set
+    in property <string> full; // whole path, in the tooltip
     VerticalLayout {
         alignment: center;
         if root.short == "": Badge {
@@ -1048,6 +1158,8 @@ component PathLabel {
     }
 }
 
+// SystemPage is the System tab: Queenbee's own settings in four sections
+// (General, Macros, Remote Desktop, Folders).
 component SystemPage {
     VerticalLayout {
         spacing: 8px;
@@ -1165,15 +1277,14 @@ component SystemPage {
                     }
                     SettingCard {
                         title: "Sessions open without a click";
-                        description: App.rdp-files-allowed ? "Windows no longer stops the bees" : "Windows asks before each session";
-                        more: "Since April 2026, Windows shows \"Unknown remote connection\" each time a session opens, and the bee waits for your click. Fix brings back the warning of before on this PC (admin rights): Queenbee answers it for its bees. Other .rdp files you open get that older warning too.";
+                        description: App.rdp-files-allowed ? "Windows no longer stops the bees" : "Queenbee clicks Connect for the bees";
+                        more: "Since April 2026, Windows shows \"Unknown remote connection\" each time a session opens. Queenbee clicks Connect on it for its bees, with the clipboard allowed, so they open without you. Optional: Fix brings back the warning of before on this PC (admin rights), which Queenbee remembers per bee. Other .rdp files you open get that older warning too.";
                         if App.rdp-files-allowed: Badge {
                             text: "On";
                             tone: Tone.success;
                         }
                         if !App.rdp-files-allowed: Btn {
                             text: "Fix";
-                            primary: true;
                             clicked => { App.act("allow-rdp-files", ""); }
                         }
                     }
@@ -1252,8 +1363,9 @@ component SystemPage {
 // Dialogs
 // ---------------------------------------------------------------------------
 
+// Field is one line of a dialog form: a 120px label, then its children.
 component Field {
-    in property <string> label;
+    in property <string> label; // text on the left
     HorizontalLayout {
         spacing: 12px;
         Text {
@@ -1270,6 +1382,8 @@ component Field {
     }
 }
 
+// NewBeeDialog creates a bee from a new Windows account or an existing one. Its
+// fields live in App's nb-* properties until Create sends dialog-ok("new").
 component NewBeeDialog inherits DialogFrame {
     title: "New bee";
     dialog-width: 480px;
@@ -1343,8 +1457,9 @@ component NewBeeDialog inherits DialogFrame {
     }
 }
 
-/// Copy Revolution Macro settings: from one place to bees, your PC or a
-/// saved export, choosing what. Shows what the source holds.
+// CopyDialog copies Revolution Macro settings from one place to bees, your PC
+// or a new export, with a choice of parts. The left column shows what the
+// chosen source holds.
 component CopyDialog inherits DialogFrame {
     title: "Copy Revolution settings";
     dialog-width: 640px;
@@ -1483,6 +1598,8 @@ component CopyDialog inherits DialogFrame {
     }
 }
 
+// RenameDialog renames a bee and its Windows account. Enter in the name box
+// works like Rename, under the same condition: a new, nonempty name.
 component RenameDialog inherits DialogFrame {
     title: "Rename " + App.rn-user;
     dialog-width: 440px;
@@ -1517,6 +1634,8 @@ component RenameDialog inherits DialogFrame {
     }
 }
 
+// DeleteDialog confirms deleting a bee and asks whether its Windows account and
+// files go too.
 component DeleteDialog inherits DialogFrame {
     title: "Delete " + App.del-user + "?";
     dialog-width: 460px;
@@ -1539,6 +1658,9 @@ component DeleteDialog inherits DialogFrame {
     Note { text: "Windows will ask for administrator rights."; }
 }
 
+// WarnDialog warns that opening or closing a session freezes the PC for about a
+// second while Roblox or Discord runs. Continue runs the action that was
+// waiting.
 component WarnDialog inherits DialogFrame {
     title: "Your PC will freeze for a second";
     dialog-width: 440px;
@@ -1559,6 +1681,8 @@ component WarnDialog inherits DialogFrame {
     }
 }
 
+// QuitDialog asks before closing Queenbee while bees are on, and whether to
+// stop them.
 component QuitDialog inherits DialogFrame {
     title: "Close Queenbee?";
     dialog-width: 440px;
@@ -1585,6 +1709,8 @@ component QuitDialog inherits DialogFrame {
     }
 }
 
+// PasswordDialog saves a bee's Windows password in the Credential Manager.
+// Enter in the box saves too, when it is not empty.
 component PasswordDialog inherits DialogFrame {
     title: "Windows password for " + App.pw-user;
     dialog-width: 430px;
@@ -1605,6 +1731,8 @@ component PasswordDialog inherits DialogFrame {
     }
 }
 
+// InstallDialog explains what installing RDPWrapKit does before Queenbee starts
+// it.
 component InstallDialog inherits DialogFrame {
     title: "Install RDPWrapKit?";
     dialog-width: 480px;
@@ -1645,6 +1773,9 @@ component InstallDialog inherits DialogFrame {
 // Window
 // ---------------------------------------------------------------------------
 
+// AppWindow is Queenbee's main window, 720 by 520 pixels: tabs, info bars, the
+// page, the bottom bar, the toast, dialogs and right-click menus. app.rs
+// creates it and drives it through App.
 export component AppWindow inherits Window {
     title: "Queenbee";
     // Title bar and taskbar icon.
@@ -1655,25 +1786,36 @@ export component AppWindow inherits Window {
     default-font-family: "Segoe UI";
     default-font-size: 13px;
 
-    property <BeeRow> menu-bee;
-    property <length> menu-x;
-    property <length> menu-y;
+    property <BeeRow> menu-bee; // bee the bee menu is for
+    property <length> menu-x; // menu position, window coordinates
+    property <length> menu-y; // menu position, window coordinates
+    // modal is true while any dialog is shown. The keyboard shortcuts are off
+    // meanwhile, and they get the focus back when it turns false.
     property <bool> modal: App.dialog != "" || App.password-open || App.install-open;
 
-    /// Light or dark (Rust resolves "like Windows").
+    // set-dark switches every color between the dark and the light palette.
+    // Rust calls it when the theme it resolved changes, after deciding what
+    // "like Windows" means, so this only receives true or false.
     public function set-dark(dark: bool) {
         Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light;
     }
-    /// Is the window dark right now? (for the title bar)
+    // is-dark reports whether the window uses the dark palette right now.
+    // app.rs colors the title bar from its own copy of the theme and does not
+    // call it.
     public pure function is-dark() -> bool {
         return Theme.dark;
     }
+    // show-bee-menu opens the bee menu for `row` at window position (x, y). The
+    // menu shows a copy of the row taken at the click, so its entries stay the
+    // same while it is open.
     public function show-bee-menu(row: BeeRow, x: length, y: length) {
         menu-bee = row;
         menu-x = x;
         menu-y = y;
         bee-menu.show();
     }
+    // show-page-menu opens the menu of the empty part of a page at window
+    // position (x, y).
     public function show-page-menu(x: length, y: length) {
         menu-x = x;
         menu-y = y;
@@ -1684,6 +1826,8 @@ export component AppWindow inherits Window {
         init => { self.focus(); }
         // F1 / F2 / F3: start, pause, stop every bee. F5: refresh. Ctrl+N: new bee.
         key-pressed(event) => {
+            // While a dialog is shown, the shortcuts are off, so F1 or Ctrl+N
+            // never act behind it.
             if root.modal {
                 return reject;
             }
@@ -1703,6 +1847,8 @@ export component AppWindow inherits Window {
                 App.act("refresh", "");
                 return accept;
             }
+            // Ctrl+N can arrive as "n", "N" or the control character U+000E
+            // that Ctrl+N produces, so all three count.
             if event.modifiers.control && (event.text == "n" || event.text == "N" || event.text == "\u{e}") {
                 App.act("new-bee", "");
                 return accept;
@@ -1773,6 +1919,8 @@ export component AppWindow inherits Window {
                         busy: true;
                         caution: false;
                     }
+                    // The RDPWrapKit bar hides during an install, whose own bar
+                    // shows the progress.
                     if App.install-step == "" && App.rdp-message != "": InfoBar {
                         text: App.rdp-message;
                         button: App.rdp-button;
@@ -1796,6 +1944,8 @@ export component AppWindow inherits Window {
                             height: 100%;
                             menu(row, x, y) => { root.show-bee-menu(row, x, y); }
                         }
+                        // The Macro tab shows NoBee without bees, otherwise the
+                        // page of the selected bee's macro.
                         if App.page == 1 && App.bees.length == 0: NoBee {
                             width: 100%;
                             height: 100%;
@@ -1876,7 +2026,10 @@ export component AppWindow inherits Window {
 
         // Toast, bottom right.
         toast := Rectangle {
+            // Hidden, it sits 30px further right and transparent, so showing it
+            // slides it in while it fades in.
             x: parent.width - self.width - 16px + (App.toast-shown ? 0 : 30px);
+            // 62px keeps it above the 52px bottom bar.
             y: parent.height - self.height - 62px;
             width: min(360px, toast-layout.preferred-width);
             height: toast-layout.preferred-height;
@@ -1912,6 +2065,8 @@ export component AppWindow inherits Window {
             }
         }
 
+        // Dialogs cover the whole window. App.dialog, password-open and
+        // install-open, set by Rust, decide which one is shown.
         if App.dialog == "new": NewBeeDialog { width: 100%; height: 100%; }
         if App.dialog == "delete": DeleteDialog { width: 100%; height: 100%; }
         if App.dialog == "warn": WarnDialog { width: 100%; height: 100%; }
@@ -1922,13 +2077,16 @@ export component AppWindow inherits Window {
         if App.password-open: PasswordDialog { width: 100%; height: 100%; }
     }
 
-    // Back to the shortcuts once a dialog closes.
+    // Back to the shortcuts once a dialog closes: the dialog took the focus
+    // from `keys`, which gets it back here.
     changed modal => {
         if !modal { keys.focus(); }
     }
 
     // Right-click menu of a bee.
     bee-menu := PopupWindow {
+        // The menu is 230px wide: x keeps it 4px inside the right edge, and y
+        // keeps its bottom 4px above the window's.
         x: min(root.menu-x, root.width - 234px);
         width: 230px;
         y: min(root.menu-y, root.height - self.height - 4px);
@@ -2014,6 +2172,7 @@ export component AppWindow inherits Window {
 
     // Right-click menu of the empty part of a page.
     page-menu := PopupWindow {
+        // Same placement as the bee menu.
         x: min(root.menu-x, root.width - 234px);
         width: 230px;
         y: min(root.menu-y, root.height - self.height - 4px);

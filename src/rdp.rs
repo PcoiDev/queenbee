@@ -1,9 +1,18 @@
-//! Opening an RDP session with mstsc (phase 1).
+//! rdp.rs opens a bee's Remote Desktop session with mstsc and manages the
+//! mstsc windows that show it. For each bee it generates a `.rdp` file (the
+//! format mstsc uses to remember a connection) in `%APPDATA%\Queenbee\rdp\`,
+//! then launches `mstsc.exe` on it. The file fixes everything the macros
+//! depend on: the session's resolution, 100% scaling, no sound, and a window
+//! that opens minimized without taking the focus from your game.
 //!
-//! For each bee we generate a `.rdp` file (the format mstsc uses to remember a
-//! connection) in `%APPDATA%\Queenbee\rdp\`, then launch `mstsc.exe` on it.
-//! In phase 2 this external window will be replaced by an RDP control
-//! embedded in Queenbee, but the settings below will stay the same.
+//! After the launch, Queenbee finds a bee's windows by the mstsc process it
+//! started or, after a restart of Queenbee, by the window title that starts
+//! with the bee's address. Those windows are shown, minimized or taken out
+//! of the taskbar, and never closed: a minimized window still draws the
+//! session, so the macro keeps seeing the game. Since April 2026 Windows
+//! also asks for a click before opening any unsigned `.rdp` file; the
+//! section about that warning below explains how Queenbee clicks it for
+//! the bees, so they start without you.
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -15,7 +24,8 @@ use windows::Win32::Foundation::HWND;
 use crate::config::{Bee, General};
 use crate::rdpwrapkit::DEFAULT_RDP_PORT;
 
-/// Builds the content of the `.rdp` file for a bee.
+/// rdp_file_contents builds the text of the `.rdp` file for a bee that
+/// connects to this PC's RDP `port`. The text never contains a password.
 ///
 /// Each line has the form `name:type:value` (`s` = text, `i` = integer).
 pub fn rdp_file_contents(bee: &Bee, port: u16) -> String {
@@ -70,7 +80,8 @@ pub fn rdp_file_contents(bee: &Bee, port: u16) -> String {
         "usbdevicestoredirect:s:".into(),
         // The window opens minimized ("0,7,…" = minimized, not activated), so
         // it never takes the focus from your game. It keeps drawing anyway
-        // (see `prepare_this_pc` in main.rs).
+        // (see `prepare_this_pc` in main.rs). The +16 and +39 pixels leave
+        // room for the window's borders and title bar around the session.
         format!("winposstr:s:0,7,0,0,{},{}", bee.width + 16, bee.height + 39),
         // Less work per frame = less lag with many sessions at once:
         // no wallpaper, no font smoothing, no window animations.
@@ -85,7 +96,9 @@ pub fn rdp_file_contents(bee: &Bee, port: u16) -> String {
     settings.join("\r\n") + "\r\n"
 }
 
-/// Writes the bee's `.rdp` file into `dir` and returns its path.
+/// write_rdp_file writes the bee's `.rdp` file into `dir` (created if
+/// needed) as `<windows user>.rdp`, replacing the previous one, and returns
+/// its path. It fails when the folder or the file cannot be written.
 pub fn write_rdp_file(bee: &Bee, port: u16, dir: &Path) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let path = dir.join(format!("{}.rdp", bee.windows_user));
@@ -103,7 +116,10 @@ pub fn write_rdp_file(bee: &Bee, port: u16, dir: &Path) -> anyhow::Result<PathBu
     Ok(path)
 }
 
-/// Path to mstsc.exe: the one from the config, otherwise `%SystemRoot%\System32`.
+/// mstsc_path returns the mstsc.exe to launch: the one set in the config,
+/// otherwise the one in `%SystemRoot%\System32` (`C:\Windows` when the
+/// variable is missing). The path is not checked here; `launch` reports a
+/// missing file when it cannot start it.
 fn mstsc_path(general: &General) -> PathBuf {
     if let Some(custom) = &general.mstsc_path {
         return custom.clone();
@@ -125,13 +141,21 @@ fn mstsc_path(general: &General) -> PathBuf {
 // resolution…) can be given. Signing the file doesn't help: signed files get
 // a dialog too.
 //
-// Windows has one setting that brings back the warning of before (a machine
-// policy, so admin rights: see `admin::allow_rdp_files`). That older warning
-// has "Don't ask me again for connections to this computer", remembered per
-// address under `LOCAL_DEVICES_KEY`; Queenbee fills that in itself for its
-// bees (see `remember_bee_address`).
+// So Queenbee answers the warning itself: `accept_warning` watches the
+// mstsc process it started and clicks "Connect" on the warning that names
+// the bee's address, ticking the clipboard on the way (the new warning
+// leaves it unticked, and the bees need it to paste private server links).
+//
+// Windows also has one setting that brings back the warning of before (a
+// machine policy, so admin rights: see `admin::allow_rdp_files`). That older
+// warning has "Don't ask me again for connections to this computer",
+// remembered per address under `LOCAL_DEVICES_KEY`; Queenbee fills that in
+// itself for its bees (see `remember_bee_address`), and `accept_warning`
+// clicks it too when an address is not remembered yet.
 
-/// Machine policy of the Remote Desktop client.
+/// Machine policy of the Remote Desktop client (under HKEY_LOCAL_MACHINE),
+/// written by the admin task "allow-rdp-files" and read by
+/// `rdp_files_allowed`.
 pub const CLIENT_POLICY_KEY: &str =
     r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services\Client";
 /// 1 = the warning of before April 2026; absent or 0 = the new one.
@@ -142,27 +166,34 @@ const LOCAL_DEVICES_KEY: &str = r"Software\Microsoft\Terminal Server Client\Loca
 /// What the old warning writes when you tick "Don't ask me again" for a
 /// Queenbee .rdp file (read on a real PC).
 const REMEMBERED_DEVICES: u32 = 76;
-/// Per user: the one-time "I understand and allow RDP files to open on this
-/// device" notice was accepted.
+/// Per user (under HKEY_CURRENT_USER): `CONSENT_VALUE` = 1 in `CLIENT_KEY`
+/// records that the one-time "I understand and allow RDP files to open on
+/// this device" notice was accepted, so mstsc does not show it.
 const CLIENT_KEY: &str = r"Software\Microsoft\Terminal Server Client";
 const CONSENT_VALUE: &str = "RdpLaunchConsentAccepted";
 
-/// `true` if this PC shows the warning of before (the bees start alone).
+/// rdp_files_allowed reports whether this PC's policy brings back the
+/// warning of before April 2026, so the bees start alone. Anything other
+/// than a stored 1 (missing, 0, unreadable) counts as not allowed.
 pub fn rdp_files_allowed() -> bool {
     use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
     crate::registry::read_dword(HKEY_LOCAL_MACHINE, CLIENT_POLICY_KEY, WARNING_VERSION_VALUE)
         == Some(1)
 }
 
-/// Your part of `admin::allow_rdp_files` (no admin rights needed): the
-/// one-time notice counts as accepted.
+/// accept_rdp_files_notice is your part of `admin::allow_rdp_files` (no
+/// admin rights needed): it marks the one-time notice as accepted for your
+/// account. A failed registry write is ignored; mstsc then shows the notice
+/// once more.
 pub fn accept_rdp_files_notice() {
     use windows::Win32::System::Registry::HKEY_CURRENT_USER;
     let _ = crate::registry::write_dword(HKEY_CURRENT_USER, CLIENT_KEY, CONSENT_VALUE, 1);
 }
 
-/// "Don't ask me again for connections to this computer" for the bee's
-/// address, as if you had ticked it. Leaves an existing choice alone.
+/// remember_bee_address sets "Don't ask me again for connections to this
+/// computer" for the bee's address, as if you had ticked it in the old
+/// warning. It leaves an existing choice alone and ignores write failures,
+/// in which case the old warning asks for a click until you tick the box.
 fn remember_bee_address(host: Ipv4Addr) {
     use windows::Win32::System::Registry::HKEY_CURRENT_USER;
     let address = host.to_string();
@@ -176,23 +207,211 @@ fn remember_bee_address(host: Ipv4Addr) {
     }
 }
 
-/// Generates the `.rdp` file then launches mstsc. `port` is the RDP port of
-/// this machine (see `rdpwrapkit::Status::rdp_port`). The returned `Child` lets
-/// the caller know when the mstsc window gets closed.
+/// launch writes the bee's `.rdp` file into `rdp_dir`, remembers the bee's
+/// address for the old warning, then starts mstsc on the file and returns at
+/// once, with a background thread that accepts Windows' warning for it
+/// (`accept_warning`). `port` is the RDP port of this machine (see
+/// `rdpwrapkit::Status::rdp_port`).
+///
+/// The returned `Child` lets the caller know when the mstsc window gets
+/// closed; its process id also finds the window later. It fails when the
+/// file cannot be written or mstsc cannot be started.
 pub fn launch(bee: &Bee, port: u16, general: &General, rdp_dir: &Path) -> anyhow::Result<Child> {
     let rdp_file = write_rdp_file(bee, port, rdp_dir)?;
     remember_bee_address(bee.host);
     let exe = mstsc_path(general);
-    Command::new(&exe)
+    let child = Command::new(&exe)
         .arg(&rdp_file)
         .spawn()
-        .with_context(|| format!("cannot start {}", exe.display()))
+        .with_context(|| format!("cannot start {}", exe.display()))?;
+    accept_warning(child.id(), bee.host);
+    Ok(child)
 }
 
-/// Visible top-level windows showing the bee at `host`: those of the mstsc
-/// process `pid` if we started it, otherwise any window whose title starts
-/// with the address ("127.0.0.2 - Remote Desktop Connection", in any
-/// language), e.g. opened before Queenbee restarted.
+/// How long `accept_warning` watches a new mstsc for its warning. mstsc
+/// shows it within a few seconds; a busy PC starting many bees at once can
+/// be much slower, so the watch lasts a minute.
+const WARNING_WATCH: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Control ids of mstsc's warning dialog, read from the real dialog (Windows
+/// 11, December 2026): "Connect" is the dialog's OK button, and the new
+/// warning's "Clipboard" check box has its own id. They are the same in
+/// every language, unlike the texts.
+const CONNECT_BUTTON: i32 = 1;
+const CLIPBOARD_BOX: i32 = 16335;
+
+/// accept_warning clicks "Connect" on the "Unknown remote connection"
+/// warning that the mstsc process `pid` shows for the bee at `host`, so the
+/// bee's session opens without you. It returns at once: a background thread
+/// checks every 250 ms for `WARNING_WATCH`, then ends by itself, and is
+/// never joined.
+///
+/// Only a dialog of that process showing exactly the bee's address as a
+/// line of its own ("Remote computer: 127.0.0.2", or with its port) is
+/// answered, so mstsc's
+/// error messages, which name the address inside a sentence, are left for
+/// you to read. The clipboard box is ticked first when the dialog has one.
+/// The click works while the dialog is behind your game and never takes
+/// the focus; a minimized dialog flashes on screen for the click. It waits
+/// until "Connect" is enabled, and clicks again every second while the
+/// dialog stays open; mstsc closes it and goes on connecting.
+pub fn accept_warning(pid: u32, host: Ipv4Addr) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetDlgItem, GetWindowLongW, IsIconic, PostMessageW, SW_SHOWNOACTIVATE,
+        SendMessageW, ShowWindow, WS_DISABLED,
+    };
+    // Button messages and state, from the Windows headers (WinUser.h).
+    const BM_SETCHECK: u32 = 0x00F1;
+    const BM_CLICK: u32 = 0x00F5;
+    const BST_CHECKED: usize = 1;
+
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        // When each dialog was last clicked, to click again a second later
+        // if it is still open.
+        let mut clicked: Vec<(isize, std::time::Instant)> = Vec::new();
+        while start.elapsed() < WARNING_WATCH {
+            for dialog in warning_dialogs(pid, host) {
+                let id = dialog.0 as isize;
+                if clicked.iter().any(|&(other, at)| {
+                    other == id && at.elapsed() < std::time::Duration::from_secs(1)
+                }) {
+                    continue;
+                }
+                // SAFETY: plain calls on window handles of another process;
+                // a dialog that closed in between just makes them fail.
+                unsafe {
+                    let Ok(connect) = GetDlgItem(Some(dialog), CONNECT_BUTTON) else {
+                        continue;
+                    };
+                    // Windows keeps "Connect" disabled for a moment after
+                    // the warning appears, and a disabled button ignores
+                    // the click: wait until it is enabled.
+                    if GetWindowLongW(connect, GWL_STYLE) as u32 & WS_DISABLED.0 != 0 {
+                        continue;
+                    }
+                    if let Ok(clipboard) = GetDlgItem(Some(dialog), CLIPBOARD_BOX) {
+                        SendMessageW(
+                            clipboard,
+                            BM_SETCHECK,
+                            Some(WPARAM(BST_CHECKED)),
+                            Some(LPARAM(0)),
+                        );
+                    }
+                    // The dialog ignores a WM_COMMAND it did not get from
+                    // its button, so the button itself is clicked
+                    // (BM_CLICK). That click lands at the button's place on
+                    // screen and misses while the dialog is minimized, so a
+                    // minimized dialog is shown first, without the focus.
+                    if IsIconic(dialog).as_bool() {
+                        let _ = ShowWindow(dialog, SW_SHOWNOACTIVATE);
+                    }
+                    let _ = PostMessageW(Some(connect), BM_CLICK, WPARAM(0), LPARAM(0));
+                }
+                clicked.retain(|&(other, _)| other != id);
+                clicked.push((id, std::time::Instant::now()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    });
+}
+
+/// warning_dialogs lists the dialogs (window class `#32770`) of the mstsc
+/// process `pid` that have a Connect button and show the bee's address
+/// `host` as a whole line, as Windows' warning does. Hidden dialogs count
+/// too: a dialog of a window opened minimized may never be shown on screen.
+fn warning_dialogs(pid: u32, host: Ipv4Addr) -> Vec<HWND> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, EnumWindows, GetClassNameW, GetDlgItem, GetWindowTextW,
+        GetWindowThreadProcessId,
+    };
+    use windows::core::BOOL;
+
+    /// Search carries the criteria and the results through EnumWindows.
+    struct Search {
+        pid: u32,            // mstsc process
+        address: String,     // the bee's address, as the dialog writes it
+        found: Vec<HWND>,    // matching dialogs
+        shows_address: bool, // set by `child` for the dialog being checked
+    }
+    /// text returns a window's class name (`class`) or title.
+    unsafe fn text(window: HWND, class: bool) -> String {
+        let mut buffer = [0u16; 256];
+        // SAFETY: the buffer is big enough for both calls.
+        let len = unsafe {
+            if class {
+                GetClassNameW(window, &mut buffer)
+            } else {
+                GetWindowTextW(window, &mut buffer)
+            }
+        };
+        String::from_utf16_lossy(&buffer[..usize::try_from(len).unwrap_or(0)])
+    }
+    /// child checks one control of a dialog; returning 0 stops at the first
+    /// control that shows the address.
+    unsafe extern "system" fn child(window: HWND, search: LPARAM) -> BOOL {
+        // SAFETY: `search` points to the `Search` below, alive during the
+        // enumeration.
+        unsafe {
+            let search = &mut *(search.0 as *mut Search);
+            // With a custom RDP port the address may carry it ("…:3390").
+            let line = text(window, false);
+            let line = line.trim();
+            if line == search.address
+                || line
+                    .strip_prefix(&search.address)
+                    .is_some_and(|rest| rest.starts_with(':'))
+            {
+                search.shows_address = true;
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+    /// each checks one top-level window; returning 1 goes on.
+    unsafe extern "system" fn each(window: HWND, search: LPARAM) -> BOOL {
+        // SAFETY: as in `child`.
+        unsafe {
+            let pointer = search.0 as *mut Search;
+            let mut owner = 0;
+            GetWindowThreadProcessId(window, Some(&mut owner));
+            // The "Connecting to…" window also shows the address on its
+            // own line, but has no Connect button: it is left alone.
+            if owner != (*pointer).pid
+                || text(window, true) != "#32770"
+                || GetDlgItem(Some(window), CONNECT_BUTTON).is_err()
+            {
+                return BOOL(1);
+            }
+            (*pointer).shows_address = false;
+            let _ = EnumChildWindows(Some(window), Some(child), search);
+            if (*pointer).shows_address {
+                (*pointer).found.push(window);
+            }
+        }
+        BOOL(1)
+    }
+    let mut search = Search {
+        pid,
+        address: host.to_string(),
+        found: Vec::new(),
+        shows_address: false,
+    };
+    // SAFETY: the callbacks only use `search` during the call.
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut search as *mut Search as isize));
+    }
+    search.found
+}
+
+/// session_windows lists the visible top-level windows showing the bee at
+/// `host`: those of the mstsc process `pid` if we started it, otherwise any
+/// window whose title starts with the address ("127.0.0.2 - Remote Desktop
+/// Connection", in any language), e.g. opened before Queenbee restarted.
+/// With a `pid`, titles are not checked, so every visible window of that
+/// process counts, including its dialogs.
 fn session_windows(pid: Option<u32>, host: Ipv4Addr) -> Vec<HWND> {
     use windows::Win32::Foundation::LPARAM;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -200,11 +419,15 @@ fn session_windows(pid: Option<u32>, host: Ipv4Addr) -> Vec<HWND> {
     };
     use windows::core::BOOL;
 
+    /// Search carries the criteria and the results through EnumWindows,
+    /// which only passes one number (`LPARAM`) to the callback.
     struct Search {
-        pid: Option<u32>,
-        title: String,
-        found: Vec<HWND>,
+        pid: Option<u32>, // mstsc process to match, if known
+        title: String,    // title prefix "<host> - ", used without a pid
+        found: Vec<HWND>, // matching windows, in Windows' order
     }
+    /// each is called by EnumWindows for every top-level window and adds it
+    /// to `found` when it matches; returning 1 continues the enumeration.
     unsafe extern "system" fn each(window: HWND, search: LPARAM) -> BOOL {
         // SAFETY: `search` points to the `Search` below, alive during
         // EnumWindows; the title buffer is big enough for GetWindowTextW.
@@ -243,19 +466,29 @@ fn session_windows(pid: Option<u32>, host: Ipv4Addr) -> Vec<HWND> {
     search.found
 }
 
-/// Is there a window showing the bee at `host`?
+/// has_window reports whether a visible window shows the bee at `host`,
+/// found by `pid` when given, otherwise by its title.
 pub fn has_window(pid: Option<u32>, host: Ipv4Addr) -> bool {
     !session_windows(pid, host).is_empty()
 }
 
-/// Keeps the new mstsc window `pid` minimized without taking the focus,
-/// for its first 30 seconds (in case mstsc ignores `winposstr`). Runs in
-/// the background.
+/// keep_minimized keeps the new mstsc window `pid` minimized without taking
+/// the focus, for its first 30 seconds (in case mstsc ignores `winposstr`).
+/// Windows' warning is left alone so `accept_warning` can answer it.
+/// It returns at once: the checks run on a background thread that is never
+/// joined and ends by itself, even if the window closes earlier.
 pub fn keep_minimized(pid: u32, host: Ipv4Addr) {
     use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_SHOWMINNOACTIVE, ShowWindow};
     std::thread::spawn(move || {
+        // 150 checks, 200 ms apart: 30 seconds.
         for _ in 0..150 {
+            // The warning stays where it is: `accept_warning` can only click
+            // it on screen, and would show it again after each minimize.
+            let warnings = warning_dialogs(pid, host);
             for window in session_windows(Some(pid), host) {
+                if warnings.contains(&window) {
+                    continue;
+                }
                 // SAFETY: plain calls on a window handle; a closed window
                 // just makes them fail.
                 unsafe {
@@ -269,7 +502,8 @@ pub fn keep_minimized(pid: u32, host: Ipv4Addr) {
     });
 }
 
-/// How to show a session window.
+/// Show says how a session window is presented, by `show` and when Queenbee
+/// opens a new session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Show {
     /// In the taskbar only, without taking the focus.
@@ -282,8 +516,13 @@ pub enum Show {
     Maximized,
 }
 
-/// Brings the window showing the bee at `host` back on screen, in front
-/// (`Show::Minimized` does nothing). Returns `false` if there is none.
+/// show brings the windows showing the bee at `host` back on screen, in
+/// front, and gives them their taskbar button back. It returns `false` when
+/// there is none, so the caller can open the session instead.
+///
+/// It looks for the windows of `pid` first and falls back to the title
+/// search when that process has none. `Show::Minimized` changes nothing and
+/// only reports whether a window exists.
 pub fn show(pid: Option<u32>, host: Ipv4Addr, how: Show) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         SW_MAXIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindow,
@@ -314,11 +553,12 @@ pub fn show(pid: Option<u32>, host: Ipv4Addr, how: Show) -> bool {
     !windows.is_empty()
 }
 
-/// Takes the taskbar buttons of the bee's minimized session windows away
-/// (`hide`), or puts them back. A minimized window without a button is
-/// out of sight but unchanged: the session keeps drawing, the macro keeps
-/// seeing. Windows may add a button back (Explorer restarting…): Queenbee
-/// calls this again every 2 seconds.
+/// taskbar_buttons takes the taskbar buttons of the bee's minimized session
+/// windows away (`hide`), or puts them back on all its windows. A minimized
+/// window without a button is out of sight but unchanged: the session keeps
+/// drawing, the macro keeps seeing. Windows on screen keep their button, so
+/// a window you opened stays reachable. Windows may add a button back
+/// (Explorer restarting…): Queenbee calls this again every 2 seconds.
 pub fn taskbar_buttons(pid: Option<u32>, host: Ipv4Addr, hide: bool) {
     use windows::Win32::UI::WindowsAndMessaging::IsIconic;
     let windows: Vec<HWND> = session_windows(pid, host)
@@ -343,8 +583,9 @@ pub fn taskbar_buttons(pid: Option<u32>, host: Ipv4Addr, hide: bool) {
     });
 }
 
-/// Calls `f` with the taskbar's COM interface (ITaskbarList), if Windows
-/// gives it.
+/// with_taskbar calls `f` with the taskbar's COM interface (ITaskbarList).
+/// When Windows cannot create or initialize it, `f` is not called and the
+/// taskbar stays as it is; callers treat that as a harmless no-op.
 fn with_taskbar(f: impl FnOnce(&windows::Win32::UI::Shell::ITaskbarList)) {
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -370,6 +611,10 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
+    /// rdp_file_has_address_user_and_resolution builds the file for one bee
+    /// on the default port and on port 3390. It protects the settings the
+    /// macros depend on (address, user, fixed resolution, minimized light
+    /// window), the absence of any password, and the custom-port address.
     #[test]
     fn rdp_file_has_address_user_and_resolution() {
         let config = Config::from_toml(
@@ -396,5 +641,38 @@ mod tests {
         // A custom port is appended to the address.
         let text = rdp_file_contents(&config.bees[0], 3390);
         assert!(text.contains("full address:s:127.0.0.4:3390\r\n"));
+    }
+
+    /// accepts_the_warning opens a real mstsc on an unsigned `.rdp` file for
+    /// an address no bee uses, and checks that `accept_warning` answers the
+    /// "Unknown remote connection" warning within 10 seconds. It protects
+    /// the control ids read from Windows' dialog, which an update could
+    /// change. It shows windows on screen, so it only runs on request:
+    /// `cargo test accepts_the_warning -- --ignored`.
+    #[test]
+    #[ignore]
+    fn accepts_the_warning() {
+        let host = Ipv4Addr::new(127, 0, 0, 250);
+        let dir = std::env::temp_dir().join("queenbee-rdp-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("warning.rdp");
+        let text = format!("full address:s:{host}\r\nusername:s:nobody\r\n");
+        std::fs::write(&file, text).unwrap();
+        let mut mstsc = Command::new("mstsc.exe").arg(&file).spawn().unwrap();
+        let pid = mstsc.id();
+        // Wait for the warning, so the test knows it was there to answer.
+        let shown = (0..40).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            !warning_dialogs(pid, host).is_empty()
+        });
+        accept_warning(pid, host);
+        let answered = (0..40).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            warning_dialogs(pid, host).is_empty()
+        });
+        let _ = mstsc.kill();
+        let _ = mstsc.wait();
+        assert!(shown, "mstsc showed no warning");
+        assert!(answered, "the warning is still open");
     }
 }
