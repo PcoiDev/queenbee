@@ -1,15 +1,14 @@
 # Queenbee
 
-Queenbee runs your Bee Swarm Simulator macros ([Natro Macro](https://github.com/NatroTeam/NatroMacro) or Revolution Macro) on alt accounts. Each alt is a bee (session): its own Windows account and Remote Desktop session on your PC. Queenbee gives you one window to start, stop and watch them all.
+Queenbee runs your Bee Swarm Simulator macros (Revolution Macro) on alt accounts. Each alt is a bee (session): its own Windows account and Remote Desktop session on your PC. Queenbee gives you one window to start, stop and watch them all.
 
 ## Features
 
 - **New bee in one click.** Queenbee creates a hidden Windows account for the bee, with a random password kept in the Windows Credential Manager. You can also use an account you already have, and rename a bee later along with its account.
 - **Start all, Pause all, Stop all** (F1, F2, F3), or a switch per bee. Session windows open minimized, never take the focus from your game, and stay out of the taskbar.
 - **No clicks needed.** Queenbee answers Windows' "Unknown remote connection" warning by itself, so the bees start while you play.
-- **One macro per bee.** Each bee runs its own copy of Natro (patched so it only closes its own Roblox) or of Revolution, with its own settings.
+- **One macro per bee.** Each bee runs its own copy of Revolution Macro, with its own settings.
 - **Copy Revolution settings** between your PC, your bees and saved exports: presets, movement profiles, app settings, hotbar, accounts.
-- **Edit Natro settings live** from Queenbee. It keeps a backup and restarts the macro.
 - **Memory cap per bee** (6 GB by default) and a **low RAM mode** that puts Roblox on its lowest graphics and frees unused memory every minute.
 - **The macro keeps running.** If it crashes, the bee's agent restarts it and presses its Start key.
 - **FPS cap per bee** (30 by default), so the bees leave CPU for each other.
@@ -22,7 +21,7 @@ Queenbee runs your Bee Swarm Simulator macros ([Natro Macro](https://github.com/
 
 1. Go to [Releases](https://github.com/PcoiDev/queenbee/releases) and download the latest `Queenbee-Setup-<version>.exe`.
 2. Run it. It installs Queenbee for your account only, without admin rights.
-3. Open Queenbee, choose your macro in System > Macros, then click **New bee**.
+3. Open Queenbee, choose RevolutionMacro.exe in System > Macros, then click **New bee**.
 
 Windows asks for admin rights only when you create a bee account or install RDPWrapKit.
 

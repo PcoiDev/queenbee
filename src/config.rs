@@ -49,10 +49,10 @@ pub struct General {
     /// `%SystemRoot%\System32` (see `rdp.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mstsc_path: Option<PathBuf>,
-    /// Folder of a downloaded Natro Macro. Each bee gets its own copy of it,
-    /// made by `shared::prepare_bee` when the bee has no START.bat yet.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub natro_folder: Option<PathBuf>,
+    /// Legacy key of older files: read and ignored, never written back.
+    #[serde(default, skip_serializing)]
+    #[allow(dead_code)]
+    natro_folder: Option<PathBuf>,
     /// Path to RevolutionMacro.exe, prepared for each Revolution bee by
     /// `revolution::prepare_bee`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,37 +159,14 @@ pub struct Bee {
 pub struct RobloxAccount {
     #[serde(default)]
     pub username: String, // Roblox name shown in the app, may be empty
-    /// Which macro the agent starts; `shared::macro_command` turns it into
-    /// the program to run.
-    #[serde(default, rename = "macro")] // `macro` is a reserved word in Rust
-    pub macro_kind: MacroKind,
+    /// Legacy key of older files (`macro = "natro"`): read and ignored,
+    /// never written back. Every bee runs Revolution Macro.
+    #[serde(default, rename = "macro", skip_serializing)]
+    #[allow(dead_code)]
+    legacy_macro: Option<String>,
     /// Free text kept in the file. No code in Queenbee reads or shows it.
     #[serde(default)]
     pub notes: String,
-}
-
-/// Macro that runs in the session: Natro Macro (the default) or Revolution
-/// Macro.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")] // "natro" / "revolution" in the TOML file
-pub enum MacroKind {
-    #[default]
-    Natro,
-    Revolution,
-}
-
-impl MacroKind {
-    /// Every macro, in the order of the interface's macro list: `app.rs`
-    /// turns a list index into a `MacroKind` with this array.
-    pub const ALL: [MacroKind; 2] = [MacroKind::Natro, MacroKind::Revolution];
-
-    /// Human-readable name for the interface.
-    pub fn label(self) -> &'static str {
-        match self {
-            MacroKind::Natro => "Natro Macro",
-            MacroKind::Revolution => "Revolution Macro",
-        }
-    }
 }
 
 /// Resolutions offered in the interface, as (width, height) in pixels.
@@ -250,7 +227,7 @@ fn default_true() -> bool {
 
 impl Bee {
     /// A new bee with default settings: 1920x1080, macro started at logon,
-    /// default memory limit, Natro Macro. `managed` starts `false`; the
+    /// default memory limit. `managed` starts `false`; the
     /// caller sets it for an account Queenbee creates.
     pub fn new(windows_user: String, host: Ipv4Addr) -> Self {
         Self {
@@ -443,7 +420,28 @@ mod tests {
         assert_eq!(bee.memory_limit_mb, DEFAULT_MEMORY_LIMIT_MB);
         assert_eq!(bee.fps_cap, 30);
         assert!(bee.start_macro);
-        assert_eq!(bee.roblox.macro_kind, MacroKind::Revolution);
+    }
+
+    /// Files written when Natro Macro was supported still load, and the old
+    /// keys are not written back.
+    #[test]
+    fn loads_legacy_natro_keys() {
+        let config = Config::from_toml(
+            r#"
+            [general]
+            natro_folder = 'C:/Natro'
+            revolution_exe = 'C:/Rev/RevolutionMacro.exe'
+            [[bees]]
+            windows_user = "bot1"
+            host = "127.0.0.2"
+            [bees.roblox]
+            macro = "natro"
+            "#,
+        )
+        .unwrap();
+        let text = toml::to_string(&config).unwrap();
+        assert!(!text.contains("natro") && !text.contains("macro = \"")); // start_macro is fine
+        assert!(text.contains("revolution_exe"));
     }
 
     /// Adds two bees with the "next free" helpers, saves them to a temporary

@@ -4,7 +4,7 @@
 //! key typed into the session reaches them even while Roblox has the focus.
 //!
 //! The key comes from the macro's own settings and is written two ways:
-//! Revolution writes "F1" or "Ctrl+Shift+F1", and Natro uses AutoHotkey's
+//! Revolution writes "F1" or "Ctrl+Shift+F1", and AutoHotkey uses its
 //! short form, where "^", "!", "+" and "#" in front of the key stand for
 //! Ctrl, Alt, Shift and Windows ("^F1"). `parse` reads both into a `Hotkey`,
 //! and `press` types it with `SendInput`: modifiers down, key down and up,
@@ -24,7 +24,7 @@ pub struct Hotkey {
     key: VIRTUAL_KEY,            // the key itself
 }
 
-/// parse reads a key as Revolution ("Ctrl+F1") or Natro ("^F1") writes it,
+/// parse reads a key as Revolution ("Ctrl+F1") or AutoHotkey ("^F1") writes it,
 /// ignoring case and spaces. It fails on an empty text, an unknown modifier
 /// or a key other than F1 to F24, a letter or a digit.
 pub fn parse(text: &str) -> anyhow::Result<Hotkey> {
@@ -125,7 +125,7 @@ pub fn press(hotkey: &Hotkey) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    /// parses_both_macro_formats reads the start keys as Revolution and
+    /// AutoHotkey write them. A wrong reading would press the wrong key in the
     /// Natro write them. A wrong reading would press the wrong key in the
     /// bee's session, so each form and each rejection is checked.
     #[test]
