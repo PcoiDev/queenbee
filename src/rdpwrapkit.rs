@@ -1,15 +1,20 @@
-//! Detection and installation of RDPWrapKit.
-//!
-//! Windows Home doesn't allow several simultaneous RDP sessions. RDPWrapKit
-//! (https://github.com/cpdx4/RDPWrapKit) installs TermWrap, which patches the
-//! Remote Desktop service (TermService) to allow it.
+//! rdpwrapkit.rs detects RDPWrapKit and installs it: it downloads the
+//! latest release from GitHub, checks its SHA-256 fingerprint and runs the
+//! installer as administrator. Windows Home doesn't allow several
+//! simultaneous RDP sessions. RDPWrapKit (https://github.com/cpdx4/RDPWrapKit)
+//! installs TermWrap, which patches the Remote Desktop service (TermService)
+//! to allow it.
 //!
 //! Detection uses the same rule as RDPWrapKit's own installer
 //! (`IsTermWrapInstalled` in RDPWrapKit.iss):
 //! - `TermWrap.dll` and `Zydis.dll` exist in `C:\Program Files\RDPWrapKit`;
 //! - the `ServiceDll` of TermService points to `TermWrap.dll`.
 //!
-//! We also check that the TermService service is running.
+//! Queenbee also checks that the TermService service is running, and reads
+//! the RDP port, which the bees' `.rdp` files need. The installer is only
+//! run when GitHub gives a fingerprint for it and the downloaded bytes
+//! match it; a file that fails the check is deleted before it gets the
+//! installer's name.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -35,16 +40,20 @@ const SETUP_ASSET_NAME: &str = "RDPWrapKit-Setup.exe";
 /// Safety limit for the download (the installer is about 4 MB).
 const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Registry keys under HKEY_LOCAL_MACHINE read by `check`: TermService's
+/// `ServiceDll` (which DLL runs the service) and RDP-Tcp's `PortNumber`.
 const TERMSERVICE_PARAMS: &str = r"SYSTEM\CurrentControlSet\Services\TermService\Parameters";
 const RDP_TCP: &str = r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp";
-/// Port used by RDP when nothing else is configured.
+/// Port used by RDP when nothing else is configured; `.rdp` files leave it
+/// out of the address.
 pub const DEFAULT_RDP_PORT: u16 = 3389;
 
 // ---------------------------------------------------------------------------
 // Detection
 // ---------------------------------------------------------------------------
 
-/// Result of the RDPWrapKit check.
+/// Status is the result of the RDPWrapKit check, shown in the window and
+/// used for the RDP port of every session it opens.
 #[derive(Debug, Clone)]
 pub struct Status {
     /// TermWrap.dll and Zydis.dll are in the install folder.
@@ -55,22 +64,26 @@ pub struct Status {
     pub service_dll_ok: bool,
     /// The TermService service is running (`None` = could not ask).
     pub service_running: Option<bool>,
-    /// RDP port (RDPWrapKit's installer lets you change it).
+    /// RDP port (RDPWrapKit's installer lets you change it). `DEFAULT_RDP_PORT`
+    /// when the registry has none or a value that doesn't fit in 16 bits.
     pub rdp_port: u16,
 }
 
 impl Status {
-    /// TermWrap is installed (files + registry), as RDPWrapKit itself checks it.
+    /// is_installed reports whether TermWrap is installed (files + registry),
+    /// as RDPWrapKit itself checks it.
     pub fn is_installed(&self) -> bool {
         self.files_present && self.service_dll_ok
     }
 
-    /// Installed AND the service is running: sessions can be opened.
+    /// is_ready reports whether TermWrap is installed AND the service is
+    /// running, so sessions can be opened. An unknown service state counts
+    /// as not ready.
     pub fn is_ready(&self) -> bool {
         self.is_installed() && self.service_running == Some(true)
     }
 
-    /// Detailed explanation, for a tooltip.
+    /// details returns a multi-line explanation of each check, for a tooltip.
     pub fn details(&self) -> String {
         let yes_no = |ok: bool| if ok { "yes" } else { "no" };
         format!(
@@ -86,7 +99,8 @@ impl Status {
     }
 }
 
-/// Folder where RDPWrapKit installs TermWrap: `C:\Program Files\RDPWrapKit`.
+/// install_dir returns the folder where RDPWrapKit installs TermWrap:
+/// `C:\Program Files\RDPWrapKit` on a usual system.
 fn install_dir() -> PathBuf {
     // `ProgramW6432` always points to the 64-bit "Program Files" folder.
     let program_files = std::env::var_os("ProgramW6432")
@@ -95,7 +109,10 @@ fn install_dir() -> PathBuf {
     PathBuf::from(program_files).join("RDPWrapKit")
 }
 
-/// Checks the RDPWrapKit installation. Quick, no admin rights needed.
+/// check inspects the RDPWrapKit installation and returns its `Status`. It
+/// is quick, needs no admin rights and never fails: anything it cannot read
+/// shows up as "no" or "unknown" in the result. The window runs it at
+/// start, on Refresh and after an install.
 pub fn check() -> Status {
     let dir = install_dir();
     let files_present = dir.join("TermWrap.dll").is_file() && dir.join("Zydis.dll").is_file();
@@ -118,12 +135,16 @@ pub fn check() -> Status {
     }
 }
 
-/// Asks the Service Control Manager whether TermService is running.
+/// termservice_running asks the Service Control Manager whether TermService
+/// is running. It returns an error when the manager or the service cannot
+/// be opened or queried; `check` turns that into "unknown".
 fn termservice_running() -> windows::core::Result<bool> {
     // SAFETY: handles are checked by `?` and closed before returning.
     unsafe {
         // Read-only rights: no admin needed.
         let manager = OpenSCManagerW(None, None, SC_MANAGER_CONNECT)?;
+        // Not `?` here: the manager handle must still be closed below when
+        // the service cannot be opened.
         let service = OpenServiceW(manager, w!("TermService"), SERVICE_QUERY_STATUS);
         let result = service.and_then(|service| {
             let mut status = SERVICE_STATUS::default();
@@ -140,29 +161,35 @@ fn termservice_running() -> windows::core::Result<bool> {
 // Installation
 // ---------------------------------------------------------------------------
 
-/// Part of the GitHub API answer we need (the rest is ignored).
+/// GithubRelease is the part of GitHub's "latest release" answer we need
+/// (the rest is ignored).
 #[derive(Deserialize)]
 struct GithubRelease {
-    tag_name: String,
-    assets: Vec<GithubAsset>,
+    tag_name: String, // release's version tag, shown to the user
+    assets: Vec<GithubAsset>, // files attached to the release
 }
 
+/// GithubAsset is one file attached to a release, as GitHub describes it.
 #[derive(Deserialize)]
 struct GithubAsset {
-    name: String,
-    browser_download_url: String,
-    /// Fingerprint computed by GitHub, e.g. "sha256:1d09b4…".
+    name: String, // file name, compared with SETUP_ASSET_NAME
+    browser_download_url: String, // direct download address
+    /// Fingerprint computed by GitHub, e.g. "sha256:1d09b4…". `None` when
+    /// GitHub gives none, and the installation is then refused.
     digest: Option<String>,
 }
 
-/// Steps reported to the interface while installing.
+/// InstallEvent is what `download_and_install` reports to the interface:
+/// `Step` carries the text of each new step, and `Finished` comes once at
+/// the end with a success message or the error text.
 pub enum InstallEvent {
     Step(String),
     Finished(Result<String, String>),
 }
 
-/// HTTP client using Windows' own TLS (SChannel), so it trusts exactly the
-/// same certificates as the rest of the system.
+/// http_agent returns an HTTP client using Windows' own TLS (SChannel), so
+/// it trusts exactly the same certificates as the rest of the system. The
+/// agent also uses it to download the Roblox installer.
 pub fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .tls_config(
@@ -174,8 +201,15 @@ pub fn http_agent() -> ureq::Agent {
         .into()
 }
 
-/// Full installation: download, verify, run the installer as admin.
-/// Blocking: run it in a background thread. `report` receives the progress.
+/// download_and_install runs the full installation: find the latest
+/// release, download and verify its installer, then run it as admin. It
+/// blocks until the installer ends, so run it in a background thread.
+///
+/// `report` receives a `Step` before each phase and exactly one `Finished`
+/// at the end, also on errors; nothing is returned. A nonzero installer
+/// exit code (cancelled or failed) is reported as an error. The downloaded
+/// installer is deleted after it ran, but stays in the temporary folder
+/// when the UAC prompt is refused.
 pub fn download_and_install(report: impl Fn(InstallEvent)) {
     let result = (|| -> anyhow::Result<String> {
         let agent = http_agent();
@@ -208,15 +242,18 @@ pub fn download_and_install(report: impl Fn(InstallEvent)) {
     report(InstallEvent::Finished(result.map_err(|e| format!("{e:#}"))));
 }
 
-/// What we need to know about the latest release.
+/// Release is what the installation needs to know about the latest release.
 struct Release {
-    tag: String,
-    url: String,
+    tag: String, // version tag, used in messages and the file name
+    url: String, // download address of the installer
     /// Expected SHA-256 of the installer, in hexadecimal.
     sha256: String,
 }
 
-/// Asks GitHub for the latest release and its installer.
+/// fetch_latest_release asks GitHub for the latest release and returns its
+/// installer's address and fingerprint. It fails when GitHub cannot be
+/// reached, answers something unreadable, has no `SETUP_ASSET_NAME` in the
+/// release, or gives no SHA-256 fingerprint for it.
 fn fetch_latest_release(agent: &ureq::Agent) -> anyhow::Result<Release> {
     let release: GithubRelease = agent
         .get(LATEST_RELEASE_API)
@@ -253,8 +290,14 @@ fn fetch_latest_release(agent: &ureq::Agent) -> anyhow::Result<Release> {
     })
 }
 
-/// Downloads `url` into `dest`, computing its SHA-256 on the fly. The file only
-/// gets its final name if the fingerprint matches `expected_hex`.
+/// download_verified downloads `url` into `dest`, computing its SHA-256 on
+/// the fly. The file only gets its final name if the fingerprint matches
+/// `expected_hex` (in any letter case), replacing an older `dest`.
+///
+/// A wrong fingerprint deletes the partial file and returns an error. A
+/// download that fails midway, or goes over `MAX_DOWNLOAD_BYTES`, also
+/// returns an error but leaves the `.part` file behind; the next attempt
+/// overwrites it.
 fn download_verified(
     agent: &ureq::Agent,
     url: &str,
@@ -286,6 +329,8 @@ fn download_verified(
         hasher.update(&buffer[..read]);
         file.write_all(&buffer[..read])?;
     }
+    // Close the file before renaming or deleting it: Windows refuses both
+    // on a file that is still open.
     drop(file);
 
     let actual = to_hex(&hasher.finalize());
@@ -297,7 +342,7 @@ fn download_verified(
     Ok(())
 }
 
-/// Bytes -> lowercase hexadecimal text.
+/// to_hex turns bytes into lowercase hexadecimal text, two digits per byte.
 fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -306,6 +351,9 @@ fn to_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    /// sha256_hex_of_known_value hashes "abc" and compares it with the
+    /// published reference value. It protects `to_hex`'s format (lowercase,
+    /// two digits per byte), which must match GitHub's fingerprints.
     #[test]
     fn sha256_hex_of_known_value() {
         // Reference value: SHA-256 of "abc".
@@ -315,8 +363,10 @@ mod tests {
         );
     }
 
-    /// Really downloads the latest installer and checks its fingerprint,
-    /// without running it. Needs Internet: `cargo test -- --ignored`.
+    /// downloads_and_verifies_latest_installer really downloads the latest
+    /// installer and checks its fingerprint, without running it. It also
+    /// checks that a wrong fingerprint is rejected and leaves no file
+    /// behind. Needs Internet: `cargo test -- --ignored`.
     #[test]
     #[ignore]
     fn downloads_and_verifies_latest_installer() {
@@ -333,6 +383,9 @@ mod tests {
         assert!(!dest.exists() && !dest.with_extension("part").exists());
     }
 
+    /// check_does_not_panic runs the real detection on this machine, with
+    /// or without RDPWrapKit installed. It must return a status whose
+    /// details text is not empty, without panicking on missing keys.
     #[test]
     fn check_does_not_panic() {
         // Just makes sure the detection runs on this machine.

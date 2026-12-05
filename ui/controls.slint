@@ -1,57 +1,99 @@
-// Queenbee look: Windows 11 (Fluent). Colors of the Settings app, light
-// or dark; drop-downs and text boxes come from Slint's Fluent style, the
-// rest is drawn here in the same spirit. Everything clickable shows the
-// hand cursor.
+// controls.slint draws the reusable controls of Queenbee's window in the
+// Windows 11 Fluent look, with the colors of the Settings app in light or dark
+// mode. Drop-downs and text boxes come from Slint's Fluent style, which
+// build.rs selects; this file draws the rest in the same spirit, and every
+// enabled clickable control in it shows the hand cursor.
+//
+// Theme holds every color as a pair picked by `Theme.dark`, which follows
+// Palette.color-scheme; AppWindow.set-dark in app.slint switches it when Rust
+// picks the theme. The controls that show a state (ToggleSwitch, Segmented,
+// CheckLine, SwitchLine, MemoryField) are controlled: they draw the value they
+// are given and report a click through a callback without assigning that value.
+// An assignment would replace the binding to the App property that Rust updates
+// on every sync, and the control would stop following Rust. SelectorBar is the
+// one exception, explained at its declaration.
 
 import { Palette, Spinner } from "std-widgets.slint";
 
-/// Meaning of a colored text or badge.
+// Tone is the meaning of a colored text or badge; Theme.tone turns it into a
+// color. secondary is gray text, normal the regular text color, accent the
+// accent color, and success, warning and error use the status colors of the
+// same names. Rust picks tones for the bee rows (app.slint re-exports Tone for
+// it).
 export enum Tone { secondary, normal, accent, success, warning, error }
 
+// Theme is the global holding Queenbee's colors and icon font. Each color is
+// written `dark ? <dark value> : <light value>`, so the whole window changes
+// palette when `dark` changes.
 export global Theme {
+    // dark reports whether the dark palette is shown. It follows
+    // Palette.color-scheme, which AppWindow.set-dark sets from Rust's theme
+    // choice.
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
-    /// Window (Mica-like base), cards on it, card under the mouse.
-    out property <color> window: dark ? #202020 : #F3F3F3;
-    out property <color> card: dark ? #2B2B2B : #FBFBFB;
-    out property <color> card-hover: dark ? #323232 : #F5F5F5;
-    out property <color> card-stroke: dark ? #1A1A1A : #E5E5E5;
-    out property <color> divider: dark ? #FFFFFF15 : #0000000F;
-    out property <color> text: dark ? #FFFFFF : #1B1B1B;
-    out property <color> text-secondary: dark ? #CFCFCF : #616161;
-    out property <color> text-disabled: dark ? #FFFFFF5D : #0000005C;
+    // Surfaces: the window background (a Mica-like base), the cards laid on it,
+    // a card under the mouse, card borders and thin divider lines.
+    out property <color> window: dark ? #202020 : #F3F3F3; // the window background
+    out property <color> card: dark ? #2B2B2B : #FBFBFB; // SettingCard, StatTile, BarButton fill
+    out property <color> card-hover: dark ? #323232 : #F5F5F5; // card under the mouse, open bee row
+    out property <color> card-stroke: dark ? #1A1A1A : #E5E5E5; // card and bar borders
+    out property <color> divider: dark ? #FFFFFF15 : #0000000F; // menu separators, footer lines
+    // Text colors for regular text, for secondary text such as descriptions and
+    // notes, and for disabled controls.
+    out property <color> text: dark ? #FFFFFF : #1B1B1B; // regular text color
+    out property <color> text-secondary: dark ? #CFCFCF : #616161; // descriptions, notes, hints
+    out property <color> text-disabled: dark ? #FFFFFF5D : #0000005C; // text of disabled controls
+    // The accent color marks the selection, the main action and links;
+    // accent-text is the color of text and marks drawn on an accent fill.
+    // selection marks, primary buttons, links
     out property <color> accent: dark ? #60CDFF : #005FB8;
-    out property <color> accent-hover: dark ? #5AB9E6 : #1A6EC0;
-    out property <color> accent-text: dark ? #000000 : #FFFFFF;
-    out property <color> success: dark ? #6CCB5F : #0F7B0F;
-    out property <color> warning: dark ? #FCE100 : #9D5D00;
-    out property <color> error: dark ? #FF99A4 : #C42B1C;
-    /// Empty part of switches and gauges.
+    out property <color> accent-hover: dark ? #5AB9E6 : #1A6EC0; // accent fill under the mouse
+    out property <color> accent-text: dark ? #000000 : #FFFFFF; // text and knobs on accent
+    // Status colors returned by Theme.tone for Tone.success, Tone.warning and
+    // Tone.error, also used directly by some icons and badges.
+    out property <color> success: dark ? #6CCB5F : #0F7B0F; // good or finished state
+    out property <color> warning: dark ? #FCE100 : #9D5D00; // something needs attention
+    out property <color> error: dark ? #FF99A4 : #C42B1C; // failure or missing
+    // Neutral strokes and fills: switch and check box borders, the empty part
+    // of gauges, and the hover and pressed tint of flat controls.
+    // switch and check box borders
     out property <color> strong-stroke: dark ? #FFFFFF8B : #00000072;
-    out property <color> track: dark ? #FFFFFF1F : #0000001A;
-    out property <color> subtle-hover: dark ? #FFFFFF0F : #0000000A;
-    out property <color> subtle-pressed: dark ? #FFFFFF0A : #00000006;
-    /// Buttons (Fluent "control fill").
-    out property <color> control: dark ? #FFFFFF0F : #FFFFFFB3;
-    out property <color> control-hover: dark ? #FFFFFF15 : #F9F9F980;
-    out property <color> control-pressed: dark ? #FFFFFF08 : #F9F9F94D;
+    out property <color> track: dark ? #FFFFFF1F : #0000001A; // empty part of gauges
+    out property <color> subtle-hover: dark ? #FFFFFF0F : #0000000A; // flat control under the mouse
+    out property <color> subtle-pressed: dark ? #FFFFFF0A : #00000006; // flat control pressed
+    // Fill and border of standard buttons (Fluent "control fill"), plus the
+    // gray fill of a disabled primary or danger button.
+    out property <color> control: dark ? #FFFFFF0F : #FFFFFFB3; // standard button, unchecked box
+    out property <color> control-hover: dark ? #FFFFFF15 : #F9F9F980; // button under the mouse
+    out property <color> control-pressed: dark ? #FFFFFF08 : #F9F9F94D; // button while pressed
+    // button and Segmented border
     out property <color> control-stroke: dark ? #FFFFFF14 : #0000001A;
+    // disabled primary or danger
     out property <color> accent-disabled: dark ? #FFFFFF28 : #00000037;
-    /// Buttons that destroy or close something (Delete, Close).
-    out property <color> danger: dark ? #D13438 : #C42B1C;
-    out property <color> danger-hover: dark ? #DC5054 : #B12619;
-    /// Background of a bee's settings opened in the Hive.
+    // Red fill of buttons that delete or close something (Delete, Close), at
+    // rest and under the mouse.
+    out property <color> danger: dark ? #D13438 : #C42B1C; // button at rest
+    out property <color> danger-hover: dark ? #DC5054 : #B12619; // under the mouse
+    // Tinted background of a bee's settings opened in the Hive, also used for
+    // the copy window's preset list.
     out property <color> inset: dark ? #FFFFFF08 : #00000006;
-    /// Yellow and neutral notification bars.
-    out property <color> caution-bg: dark ? #433519 : #FFF4CE;
-    out property <color> info-bg: dark ? #2B2B2B : #F6F6F6;
-    /// Menus, toasts and dialogs.
-    out property <color> flyout: dark ? #2C2C2C : #F9F9F9;
-    out property <color> flyout-stroke: dark ? #00000066 : #0000001F;
-    out property <color> dialog: dark ? #2B2B2B : #FFFFFF;
-    out property <color> dialog-footer: dark ? #202020 : #F3F3F3;
-    out property <color> smoke: #0000004D;
+    // InfoBar backgrounds: yellow when the bar needs attention (caution) and
+    // neutral for plain information.
+    out property <color> caution-bg: dark ? #433519 : #FFF4CE; // background of caution bars
+    out property <color> info-bg: dark ? #2B2B2B : #F6F6F6; // background of neutral bars
+    // Surfaces that float above the page: menus and the toast, dialogs with
+    // their footer band, and the dim layer behind a dialog.
+    out property <color> flyout: dark ? #2C2C2C : #F9F9F9; // menus and the toast
+    out property <color> flyout-stroke: dark ? #00000066 : #0000001F; // their border, dialog border
+    out property <color> dialog: dark ? #2B2B2B : #FFFFFF; // body of a dialog
+    out property <color> dialog-footer: dark ? #202020 : #F3F3F3; // dialog button band
+    out property <color> smoke: #0000004D; // dims the page behind dialogs
+    // icons names the Windows icon font that every Icon glyph (the \u{E...}
+    // codes) comes from.
     out property <string> icons: "Segoe Fluent Icons";
 
+    // tone returns the color that shows a Tone: the text color for normal, the
+    // accent, success, warning or error color for those, and text-secondary for
+    // Tone.secondary.
     public pure function tone(t: Tone) -> color {
         if t == Tone.normal { return text; }
         if t == Tone.accent { return accent; }
@@ -61,15 +103,20 @@ export global Theme {
         return text-secondary;
     }
 
-    /// "1.5 GB", "4 GB".
+    // gigabytes formats a size given in megabytes as gigabytes with at most one
+    // decimal, such as "1.5 GB" or "4 GB". Rust and MemoryField keep memory
+    // limits in MB, so this is where they become readable.
     public pure function gigabytes(mb: int) -> string {
+        // 102.4 MB is a tenth of a GB, so rounding that count keeps one
+        // decimal.
         return (round(mb / 102.4) / 10) + " GB";
     }
 }
 
-/// A glyph of the Windows icon font.
+// Icon draws one glyph of the Windows icon font, centered, 14px and in the text
+// color unless a caller sets other values. Screen readers skip it.
 export component Icon inherits Text {
-    in property <string> glyph;
+    in property <string> glyph; // icon font code point
     text: glyph;
     font-family: Theme.icons;
     font-size: 14px;
@@ -79,11 +126,12 @@ export component Icon inherits Text {
     accessible-role: none;
 }
 
-/// Small colored label: "Running", "Saved", "Not set"…
+// Badge is a small rounded label tinted with the color of its tone: "Running",
+// "Saved", "Not set"…
 export component Badge inherits Rectangle {
-    in property <string> text;
-    in property <Tone> tone: Tone.secondary;
-    property <color> ink: Theme.tone(tone);
+    in property <string> text; // text of the label
+    in property <Tone> tone: Tone.secondary; // meaning of its color
+    property <color> ink: Theme.tone(tone); // text color, background tint
     horizontal-stretch: 0;
     vertical-stretch: 0;
     height: 22px;
@@ -101,11 +149,15 @@ export component Badge inherits Rectangle {
     }
 }
 
-/// On / off switch. Controlled: it shows `on` and asks for the change with
-/// `toggled`, so a state that comes from Rust is never overridden.
+// ToggleSwitch is a Fluent on/off switch. It is controlled: it shows `on` and
+// asks for a change through `toggled`, without setting `on` itself. Setting it
+// would break the binding to the App property that Rust updates, so the switch
+// could show a state Rust never applied.
 export component ToggleSwitch {
-    in property <bool> on;
-    in property <bool> enabled: true;
+    in property <bool> on; // state to show
+    in property <bool> enabled: true; // false dims it, ignores clicks
+    // toggled asks the owner to switch to the given state; the owner then
+    // updates `on`.
     callback toggled(bool);
     width: 40px;
     height: 20px;
@@ -138,14 +190,19 @@ export component ToggleSwitch {
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
+        // Ask for the opposite state; `on` changes only when the owner passes
+        // the new value back.
         clicked => { root.toggled(!root.on); }
     }
 }
 
-/// Flat button with accent text (secondary actions: "Open", "Show"…).
+// LinkButton is a flat button with accent text, for secondary actions such as
+// "Open" or "Show". It has no border, and a light fill only under the mouse.
 export component LinkButton {
-    in property <string> text;
-    in property <bool> enabled: true;
+    in property <string> text; // label shown in accent
+    in property <bool> enabled: true; // false grays it, ignores clicks
+    // clicked runs when the enabled button is clicked or activated by a screen
+    // reader.
     callback clicked();
     horizontal-stretch: 0;
     vertical-stretch: 0;
@@ -176,21 +233,23 @@ export component LinkButton {
     }
 }
 
-/// Push button, Fluent look: `primary` = filled with the accent color
-/// (the main action), `danger` = filled in red (deletes or closes
-/// something), otherwise light with a thin border. Slint's own Button
-/// can't show the hand cursor, hence this one.
+// Btn is a Fluent push button. `primary` fills it with the accent color for the
+// main action, `danger` fills it in red for a button that deletes or closes
+// something (danger wins when both are set), and otherwise it is light with a
+// thin border. Slint's own Button can't show the hand cursor, hence this one.
 export component Btn {
-    in property <string> text;
-    /// Optional icon before the text.
-    in property <string> glyph;
-    in property <bool> primary;
-    in property <bool> danger;
-    in property <bool> enabled: true;
+    in property <string> text; // label on the button
+    in property <string> glyph; // optional icon before the text; "" shows none
+    in property <bool> primary; // accent fill, the main action
+    in property <bool> danger; // red fill, wins over primary
+    in property <bool> enabled: true; // false grays it, ignores clicks
+    // clicked runs when the enabled button is clicked or activated by a screen
+    // reader.
     callback clicked();
     horizontal-stretch: 0;
     vertical-stretch: 0;
     height: 32px;
+    // At least 72px wide, wider when the label needs it.
     min-width: max(72px, label.preferred-width);
     accessible-role: button;
     accessible-label: text;
@@ -228,16 +287,20 @@ export component Btn {
 
     touch := TouchArea {
         enabled: root.enabled;
+        // A disabled button keeps the arrow cursor, so the hand only appears
+        // where a click does something.
         mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
         clicked => { root.clicked(); }
     }
 }
 
-/// Square icon button (the memory stepper's arrows).
+// IconButton is a small square button showing only a glyph: the up and down
+// arrows of MemoryField.
 export component IconButton {
-    in property <string> glyph;
-    in property <bool> enabled: true;
-    in property <length> size: 10px;
+    in property <string> glyph; // icon font code point
+    in property <bool> enabled: true; // false grays it, ignores clicks
+    in property <length> size: 10px; // glyph font size
+    // clicked runs when the user clicks the enabled button.
     callback clicked();
     width: 22px;
     height: 22px;
@@ -260,13 +323,14 @@ export component IconButton {
     }
 }
 
-/// A setting: title and description on the left, controls on the right.
+// SettingCard is one row of a settings page, in the style of Windows 11
+// Settings: title and description on the left, the card's children (buttons,
+// switches, badges) on the right.
 export component SettingCard inherits Rectangle {
-    in property <string> title;
-    in property <string> description;
-    /// Details shown under the mouse, on an (i) after the title.
-    in property <string> more;
-    in property <bool> strong;
+    in property <string> title; // first line, on the left
+    in property <string> description; // gray second line; "" hides it
+    in property <string> more; // tooltip of an (i) icon after the title; "" hides the icon
+    in property <bool> strong; // semibold title (preset names)
     min-height: 60px;
     clip: true;
     border-radius: 4px;
@@ -323,13 +387,14 @@ export component SettingCard inherits Rectangle {
     }
 }
 
-/// Notification bar above a page (Fluent InfoBar).
+// InfoBar is a notification bar shown above a page (Fluent InfoBar), with an
+// icon or a spinner and an optional primary button.
 export component InfoBar inherits Rectangle {
-    in property <string> text;
-    in property <bool> busy;
-    /// Yellow (needs attention) or neutral.
-    in property <bool> caution: true;
-    in property <string> button;
+    in property <string> text; // message of the bar
+    in property <bool> busy; // spinner instead of the icon
+    in property <bool> caution: true; // yellow warning look; false: neutral info look
+    in property <string> button; // button label; "" hides the button
+    // clicked runs when the user clicks the bar's button.
     callback clicked();
     min-height: 40px;
     border-radius: 4px;
@@ -375,11 +440,14 @@ export component InfoBar inherits Rectangle {
     }
 }
 
-/// Row of text choices with an accent mark under the selected one (Fluent
-/// SelectorBar): page sections.
+// SelectorBar is a row of text choices with an accent mark under the selected
+// one (Fluent SelectorBar), for the sections of a page. Unlike the other choice
+// controls it sets `current` itself before calling `picked`, so a two-way
+// binding (`<=>`) to an App property follows the click directly.
 export component SelectorBar {
-    in property <[string]> items;
-    in-out property <int> current;
+    in property <[string]> items; // labels of the choices
+    in-out property <int> current; // index of the selected choice
+    // picked reports the index the user just selected.
     callback picked(int);
     horizontal-stretch: 0;
     height: 34px;
@@ -412,6 +480,8 @@ export component SelectorBar {
             touch := TouchArea {
                 mouse-cursor: pointer;
                 clicked => {
+                    // Set the selection here: a two-way bound App property then
+                    // changes right away, without a round trip through Rust.
                     root.current = i;
                     root.picked(i);
                 }
@@ -420,11 +490,14 @@ export component SelectorBar {
     }
 }
 
-/// Mutually exclusive choices (theme, macro in New bee…): a rounded track,
-/// the chosen one filled with the accent color.
+// Segmented shows mutually exclusive choices (theme, macro in New bee…) as a
+// rounded track with the chosen one filled with the accent color. It is
+// controlled like ToggleSwitch: it shows `current`, reports a click with
+// `picked`, and the owner updates `current`.
 export component Segmented inherits Rectangle {
-    in property <[string]> items;
-    in property <int> current;
+    in property <[string]> items; // labels of the choices
+    in property <int> current; // index shown as chosen
+    // picked reports the index the user clicked or a screen reader activated.
     callback picked(int);
     horizontal-stretch: 0;
     vertical-stretch: 0;
@@ -470,13 +543,13 @@ export component Segmented inherits Rectangle {
     }
 }
 
-/// A number at a glance (top of the Hive): icon and label, big value,
-/// then `@children` (a gauge, a line of text…).
+// StatTile shows one number at a glance at the top of the Hive: icon and label,
+// a big value, then its children (a gauge, a line of text…) below.
 export component StatTile inherits Rectangle {
-    in property <string> glyph;
-    in property <string> label;
-    in property <string> value;
-    in property <Tone> tone: Tone.normal;
+    in property <string> glyph; // icon before the label
+    in property <string> label; // small gray caption
+    in property <string> value; // big value text
+    in property <Tone> tone: Tone.normal; // color of the value
     horizontal-stretch: 1;
     border-radius: 6px;
     background: Theme.card;
@@ -516,11 +589,13 @@ export component StatTile inherits Rectangle {
     }
 }
 
-/// Horizontal bar: `allowed` (light) under `used` (accent), both 0 to 1.
+// Gauge is a thin horizontal bar with two fills: `allowed` (light) under `used`
+// (accent). Both are fractions of the whole bar and are clamped to 0..1, so a
+// value above 1 fills the bar and stops there.
 export component Gauge inherits Rectangle {
-    in property <float> used;
-    in property <float> allowed;
-    in property <bool> allowed-warning;
+    in property <float> used; // fraction in use, accent fill
+    in property <float> allowed; // fraction allowed, light fill
+    in property <bool> allowed-warning; // paints allowed in the warning color
     min-width: 60px;
     horizontal-stretch: 1;
     height: 6px;
@@ -544,15 +619,18 @@ export component Gauge inherits Rectangle {
     }
 }
 
-/// Memory limit: "4 GB ⌃⌄" by steps of 512 MB, and a switch (off: no
-/// limit).
+// MemoryField edits a memory limit in megabytes: a box showing "4 GB" with
+// arrows that step by 512 MB, and a switch where off means no limit (0). It is
+// controlled: it reports each new value through `changed` and shows whatever
+// `limit-mb` the owner passes back.
 export component MemoryField {
-    in property <int> limit-mb;
-    in property <int> max-mb: 32768;
-    in property <int> min-mb: 1024;
-    in property <int> default-mb: 4096;
+    in property <int> limit-mb; // current limit in MB; 0 means no limit
+    in property <int> max-mb: 32768; // highest value the arrows reach
+    in property <int> min-mb: 1024; // lowest value the arrows reach
+    in property <int> default-mb: 4096; // value set when the switch turns on
+    // changed reports the limit the user picked, in MB, with 0 for no limit.
     callback changed(int);
-    property <bool> limited: limit-mb > 0;
+    property <bool> limited: limit-mb > 0; // a limit is set (nonzero)
     horizontal-stretch: 0;
 
     HorizontalLayout {
@@ -580,6 +658,8 @@ export component MemoryField {
                         IconButton {
                             glyph: "\u{E70D}";
                             enabled: root.limited && root.limit-mb > root.min-mb;
+                            // Each arrow moves 512 MB and stops at min-mb or
+                            // max-mb.
                             clicked => { root.changed(max(root.min-mb, root.limit-mb - 512)); }
                         }
                         IconButton {
@@ -595,19 +675,22 @@ export component MemoryField {
             alignment: center;
             ToggleSwitch {
                 on: root.limited;
+                // Turning the limit on starts from default-mb; turning it off
+                // sends 0, no limit.
                 toggled(on) => { root.changed(on ? root.default-mb : 0); }
             }
         }
     }
 }
 
-/// One entry of a right-click menu: icon, text, light background under the
-/// mouse. Compact, like Windows 11's menus.
+// MenuEntry is one entry of a right-click menu: icon, text and a light
+// background under the mouse, compact like Windows 11's menus.
 export component MenuEntry {
-    in property <string> text;
-    in property <string> glyph;
-    in property <bool> enabled: true;
-    in property <bool> danger;
+    in property <string> text; // entry label
+    in property <string> glyph; // icon before the text
+    in property <bool> enabled: true; // false grays it, ignores clicks
+    in property <bool> danger; // red icon and text
+    // clicked runs when the user picks the enabled entry.
     callback clicked();
     height: 28px;
     accessible-role: button;
@@ -646,6 +729,8 @@ export component MenuEntry {
     }
 }
 
+// MenuSeparator is the thin line between groups of menu entries, 9px tall with
+// the line in the middle.
 export component MenuSeparator {
     height: 9px;
     Rectangle {
@@ -655,7 +740,8 @@ export component MenuSeparator {
     }
 }
 
-/// Frame of a right-click menu.
+// MenuFrame is the rounded, shadowed box of a right-click menu, 230px wide; the
+// menu entries go inside as children.
 export component MenuFrame inherits Rectangle {
     width: 230px;
     border-radius: 8px;
@@ -673,13 +759,15 @@ export component MenuFrame inherits Rectangle {
     }
 }
 
-/// Bottom bar button: icon, label and its key ("F1").
+// BarButton is a button of the bottom bar (Start all, Pause all, Stop all):
+// icon, label, and its keyboard shortcut ("F1") on the right.
 export component BarButton {
-    in property <string> glyph;
-    in property <string> text;
-    in property <string> key;
-    in property <bool> enabled: true;
-    in property <string> tooltip;
+    in property <string> glyph; // icon in the accent color
+    in property <string> text; // label after the icon
+    in property <string> key; // shortcut shown on the right
+    in property <bool> enabled: true; // false grays it, ignores clicks
+    in property <string> tooltip; // markdown shown under the mouse
+    // clicked runs when the user clicks the enabled button.
     callback clicked();
     width: 132px;
     height: 32px;
@@ -729,20 +817,26 @@ export component BarButton {
     }
 }
 
-/// Modal dialog (Fluent ContentDialog): dims the window, white area with
-/// the title and the content, buttons in a gray band at the bottom.
+// DialogFrame is a modal dialog (Fluent ContentDialog): it dims the window,
+// shows a box with the title and the dialog's children, and puts the main and
+// Cancel buttons in a gray band at the bottom. Escape works like Cancel.
+//
+// The frame never closes itself. AppWindow removes it when Rust clears the App
+// property that shows it, usually after `ok` or `cancel` reached Rust.
 export component DialogFrame {
-    in property <string> title;
-    in property <length> dialog-width: 440px;
-    in property <string> ok-text: "OK";
-    in property <bool> ok-enabled: true;
-    /// The main button deletes or closes something: red.
-    in property <bool> ok-danger;
-    in property <string> cancel-text: "Cancel";
+    in property <string> title; // bold heading at the top
+    in property <length> dialog-width: 440px; // width of the box
+    in property <string> ok-text: "OK"; // main button label
+    in property <bool> ok-enabled: true; // false disables the main button
+    in property <bool> ok-danger; // red main button (deletes or closes)
+    in property <string> cancel-text: "Cancel"; // second button label
+    // ok runs when the user clicks the main button.
     callback ok();
+    // cancel runs on the Cancel button or the Escape key.
     callback cancel();
 
-    // Clicks outside the dialog don't reach the page below.
+    // This empty TouchArea catches clicks outside the dialog, so they don't
+    // reach the page below.
     TouchArea { }
     Rectangle { background: Theme.smoke; }
 
@@ -751,6 +845,8 @@ export component DialogFrame {
         y: (parent.height - self.height) / 2;
         width: root.dialog-width;
         height: box.preferred-height;
+        // Escape works like Cancel. Other keys are rejected and travel on to
+        // the window, whose shortcuts stay off while a dialog is shown.
         key-pressed(event) => {
             if event.text == Key.Escape {
                 root.cancel();
@@ -758,6 +854,8 @@ export component DialogFrame {
             }
             return reject;
         }
+        // Take the keyboard focus when the dialog appears, so Escape works
+        // before anything inside it is clicked.
         init => { self.focus(); }
 
         box := Rectangle {
@@ -817,16 +915,16 @@ export component DialogFrame {
     }
 }
 
-/// Secondary text in dialogs and tips.
+// Note is the small gray wrapped text of dialogs and tips.
 export component Note inherits Text {
     color: Theme.text-secondary;
     font-size: 12px;
     wrap: word-wrap;
 }
 
-/// Small gray hint with an "i" icon.
+// Tip is a small gray hint with an (i) icon before it.
 export component Tip {
-    in property <string> text;
+    in property <string> text; // text of the hint
     HorizontalLayout {
         spacing: 6px;
         padding-left: 2px;
@@ -844,10 +942,13 @@ export component Tip {
     }
 }
 
-/// Text with a switch before it, in dialogs.
+// SwitchLine is a line of text with a ToggleSwitch before it, in dialogs. It is
+// controlled like ToggleSwitch: `toggled` asks for the change and the owner
+// updates `on`.
 export component SwitchLine {
-    in property <string> text;
-    in property <bool> on;
+    in property <string> text; // label after the switch
+    in property <bool> on; // state to show
+    // toggled asks the owner to change to the given state.
     callback toggled(bool);
     HorizontalLayout {
         spacing: 10px;
@@ -868,13 +969,15 @@ export component SwitchLine {
     }
 }
 
-/// Check box and text, for a list of choices (where to copy…).
+// CheckLine is a check box and text, for a list of choices (where to copy…) and
+// the Start macros option of the bottom bar. It is controlled: `toggled` asks
+// for the new state and the owner updates `checked`.
 export component CheckLine {
-    in property <string> text;
-    /// Small gray text after it.
-    in property <string> note;
-    in property <bool> checked;
-    in property <bool> enabled: true;
+    in property <string> text; // label after the box
+    in property <string> note; // small gray text after the label
+    in property <bool> checked; // state to show
+    in property <bool> enabled: true; // false dims it, ignores clicks
+    // toggled asks the owner to switch to the given state.
     callback toggled(bool);
     height: 30px;
     opacity: enabled ? 1 : 0.5;

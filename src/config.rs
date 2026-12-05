@@ -1,4 +1,7 @@
-//! Queenbee settings, stored in `%APPDATA%\Queenbee\queenbee.toml`.
+//! config.rs defines Queenbee's settings and reads and writes them in
+//! `%APPDATA%\Queenbee\queenbee.toml`. The TOML text is turned into the
+//! `Config` structure, checked by rules that TOML alone cannot express, and
+//! saved back through a temporary file.
 //!
 //! The file is managed by the app (Settings dialogs): you never need to edit
 //! it by hand. It describes the "bees": one bee = one local Windows account
@@ -17,32 +20,41 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
+// Where the configuration lives: `app_dir` and `config_path` join these names
+// to `%APPDATA%` unless `QUEENBEE_CONFIG` points somewhere else.
+
 /// Name of the folder created in `%APPDATA%`.
 const APP_DIR_NAME: &str = "Queenbee";
 /// Name of the configuration file inside that folder.
 const CONFIG_FILE_NAME: &str = "queenbee.toml";
 
-/// Root of the TOML file.
+/// Root of the TOML file. `Config::default()` is the empty configuration
+/// used when the file does not exist yet.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)] // a typo in a key becomes an error instead of being ignored
 pub struct Config {
     #[serde(default)]
-    pub general: General,
+    pub general: General, // `[general]` table
     #[serde(default)]
-    pub bees: Vec<Bee>,
+    pub bees: Vec<Bee>, // one `[[bees]]` table per bee
 }
 
-/// Settings shared by every bee.
+/// Settings shared by every bee. Options left at their default value are not
+/// written to the file (`skip_serializing_if`), and a missing key reads as
+/// that default, so the saved file only lists what you changed.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct General {
-    /// Custom path to mstsc.exe. `None` = use the one in System32.
+    /// Custom path to mstsc.exe. `None` = use the one in
+    /// `%SystemRoot%\System32` (see `rdp.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mstsc_path: Option<PathBuf>,
-    /// Folder of a downloaded Natro Macro. Each bee gets its own copy of it.
+    /// Folder of a downloaded Natro Macro. Each bee gets its own copy of it,
+    /// made by `shared::prepare_bee` when the bee has no START.bat yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub natro_folder: Option<PathBuf>,
-    /// Path to RevolutionMacro.exe.
+    /// Path to RevolutionMacro.exe, prepared for each Revolution bee by
+    /// `revolution::prepare_bee`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revolution_exe: Option<PathBuf>,
     /// Don't warn before opening or closing a bee session while your own
@@ -67,24 +79,30 @@ pub struct General {
     pub session_windows_in_taskbar: bool,
 }
 
-/// Look of the window.
+/// Look of the window, written in lowercase in the TOML file ("system",
+/// "light" or "dark").
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
     /// Same as Windows.
     #[default]
     System,
+    /// Always the light theme.
     Light,
+    /// Always the dark theme.
     Dark,
 }
 
 impl ThemeChoice {
+    /// Reports whether this is `System`, so serde can leave it out of the file.
     fn is_default(&self) -> bool {
         *self == Self::System
     }
 }
 
 /// A bee: a Windows account dedicated to a bot and its RDP session.
+/// `windows_user` and `host` are required in the file; the other fields
+/// take the same defaults as `Bee::new` when they are missing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bee {
@@ -119,6 +137,8 @@ pub struct Bee {
     pub memory_limit_mb: u32,
     /// The Windows account was created by Queenbee (so deleting the bee may
     /// delete the account). `false` for an existing account you added.
+    /// Only managed accounts get a light session (`shared::write_plan`) and a
+    /// new random password when renamed (`app.rs`).
     #[serde(default)]
     pub managed: bool,
     /// Low RAM mode: Roblox at its lowest graphics, unused memory given back
@@ -127,20 +147,24 @@ pub struct Bee {
     pub low_ram: bool,
 }
 
-/// Roblox account associated with a bee. Informative only: Queenbee
-/// never logs into Roblox itself.
+/// Roblox account associated with a bee, plus the macro it plays with.
+/// Informative only: Queenbee never logs into Roblox itself.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RobloxAccount {
     #[serde(default)]
-    pub username: String,
+    pub username: String, // Roblox name shown in the app, may be empty
+    /// Which macro the agent starts; `shared::macro_command` turns it into
+    /// the program to run.
     #[serde(default, rename = "macro")] // `macro` is a reserved word in Rust
     pub macro_kind: MacroKind,
+    /// Free text kept in the file. No code in Queenbee reads or shows it.
     #[serde(default)]
     pub notes: String,
 }
 
-/// Macro that runs in the session.
+/// Macro that runs in the session: Natro Macro (the default) or Revolution
+/// Macro.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")] // "natro" / "revolution" in the TOML file
 pub enum MacroKind {
@@ -150,6 +174,8 @@ pub enum MacroKind {
 }
 
 impl MacroKind {
+    /// Every macro, in the order of the interface's macro list: `app.rs`
+    /// turns a list index into a `MacroKind` with this array.
     pub const ALL: [MacroKind; 2] = [MacroKind::Natro, MacroKind::Revolution];
 
     /// Human-readable name for the interface.
@@ -161,7 +187,8 @@ impl MacroKind {
     }
 }
 
-/// Resolutions offered in the interface.
+/// Resolutions offered in the interface, as (width, height) in pixels. The
+/// first one is the size of a new bee.
 pub const RESOLUTIONS: [(u32, u32); 5] = [
     (1280, 720),
     (1366, 768),
@@ -170,29 +197,38 @@ pub const RESOLUTIONS: [(u32, u32); 5] = [
     (2560, 1440),
 ];
 
+/// Default session width in pixels, for new bees and missing keys.
 fn default_width() -> u32 {
     1280
 }
 
+/// Default session height in pixels, for new bees and missing keys.
 fn default_height() -> u32 {
     720
 }
+
+// Memory limits of a bee, in MB. The app passes both to the interface, and
+// `Config::validate` refuses any limit between 0 and the minimum.
 
 /// Enough for Bee Swarm Simulator and its macro with some margin.
 pub const DEFAULT_MEMORY_LIMIT_MB: u32 = 4096;
 /// Below this, Roblox can't even start.
 pub const MIN_MEMORY_LIMIT_MB: u32 = 1024;
 
+/// Default memory limit for serde, which needs a function, not a constant.
 fn default_memory_limit() -> u32 {
     DEFAULT_MEMORY_LIMIT_MB
 }
 
+/// Returns `true`, the serde default of `Bee::start_macro`.
 fn default_true() -> bool {
     true
 }
 
 impl Bee {
-    /// A new bee with default settings.
+    /// A new bee with default settings: 1280x720, macro started at logon,
+    /// default memory limit, Natro Macro. `managed` starts `false`; the
+    /// caller sets it for an account Queenbee creates.
     pub fn new(windows_user: String, host: Ipv4Addr) -> Self {
         Self {
             windows_user,
@@ -210,14 +246,17 @@ impl Bee {
 }
 
 impl Config {
-    /// Parses and validates a configuration from TOML text.
+    /// Parses and validates a configuration from TOML text. Fails on a TOML
+    /// syntax error, an unknown key, or a rule checked by `validate`.
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
         let config: Config = toml::from_str(text)?;
         config.validate()?;
         Ok(config)
     }
 
-    /// Loads the configuration from `path`; an absent file means "no bees yet".
+    /// Loads the configuration from `path`; an absent file means "no bees yet"
+    /// and gives the default configuration. A file that exists but cannot be
+    /// read or is invalid is an error naming the path.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
@@ -231,6 +270,10 @@ impl Config {
     ///
     /// We write a temporary file and then rename it: if the PC crashes in the
     /// middle, the old file is still intact instead of half-written.
+    ///
+    /// The configuration is validated first, so an invalid one is never
+    /// written. The parent folder is created if needed, and a header line
+    /// reminds anyone opening the file that the app manages it.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         self.validate()?;
         if let Some(dir) = path.parent() {
@@ -246,22 +289,29 @@ impl Config {
         Ok(())
     }
 
-    /// Bee using the Windows account `user` (case-insensitive).
+    /// Returns the bee using the Windows account `user` (case-insensitive),
+    /// or `None` when no bee uses it.
     pub fn bee(&self, user: &str) -> Option<&Bee> {
         self.bees
             .iter()
             .find(|bee| bee.windows_user.eq_ignore_ascii_case(user))
     }
 
-    /// First loopback address not used by a bee yet (127.0.0.2, .3, …).
+    /// Returns the first loopback address not used by a bee yet (127.0.0.2,
+    /// .3, …, up to 127.0.0.254). When all 253 are taken it returns
+    /// 127.0.1.2 without checking it, and saving fails if that one is used too.
     pub fn next_free_host(&self) -> Ipv4Addr {
         (2..=254)
             .map(|last| Ipv4Addr::new(127, 0, 0, last))
             .find(|host| self.bees.iter().all(|bee| bee.host != *host))
+            // Fallback for more than 253 bees: any 127.x.x.x address reaches
+            // this PC, so the next range still works for Remote Desktop.
             .unwrap_or(Ipv4Addr::new(127, 0, 1, 2))
     }
 
-    /// First "botN" account name not used by a bee yet.
+    /// Returns the first "botN" account name not used by a bee yet, starting
+    /// at "bot1". It only checks the bees: a Windows account with that name may
+    /// still exist, which the admin task reports when it creates the account.
     pub fn next_free_user(&self) -> String {
         (1..)
             .map(|n| format!("bot{n}"))
@@ -269,7 +319,10 @@ impl Config {
             .unwrap_or_default()
     }
 
-    /// Checks the rules that TOML alone cannot express.
+    /// Checks the rules that TOML alone cannot express: valid and unique
+    /// account names, unique loopback addresses other than 127.0.0.1, a memory
+    /// limit of 0 or at least the minimum, and a resolution of at least
+    /// 640x480. Returns the first broken rule as an error.
     fn validate(&self) -> anyhow::Result<()> {
         let mut users = HashSet::new();
         let mut hosts = HashSet::new();
@@ -296,6 +349,7 @@ impl Config {
                     bee.windows_user
                 );
             }
+            // Smallest session size accepted for a bee.
             if bee.width < 640 || bee.height < 480 {
                 bail!(
                     "resolution too small for `{}` (minimum 640x480)",
@@ -307,9 +361,10 @@ impl Config {
     }
 }
 
-/// A Windows account name Queenbee accepts: 1 to 20 letters, digits, `-`,
-/// `_` or `.`. Stricter than Windows on purpose: the name ends up in folder
-/// names and in the command line of the admin helper.
+/// Checks that `name` is a Windows account name Queenbee accepts: 1 to 20
+/// ASCII letters, digits, `-`, `_` or `.`, not starting with `.`. Stricter
+/// than Windows on purpose: the name ends up in folder names and in the
+/// command line of the admin helper, which checks it again on its side.
 pub fn validate_user_name(name: &str) -> anyhow::Result<()> {
     let valid_chars = name
         .chars()
@@ -320,7 +375,9 @@ pub fn validate_user_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Folder where Queenbee keeps its files: `%APPDATA%\Queenbee`.
+/// Folder where Queenbee keeps its files: `%APPDATA%\Queenbee`. Fails only
+/// when the `APPDATA` environment variable is missing; the folder itself is
+/// not created here.
 pub fn app_dir() -> anyhow::Result<PathBuf> {
     let appdata = std::env::var_os("APPDATA").context("APPDATA environment variable is missing")?;
     Ok(PathBuf::from(appdata).join(APP_DIR_NAME))
@@ -341,6 +398,9 @@ pub fn config_path() -> anyhow::Result<PathBuf> {
 mod tests {
     use super::*;
 
+    /// Parses a bee that only sets its account, address and Roblox table.
+    /// The missing keys must take their defaults, and `macro = "revolution"`
+    /// must select the Revolution Macro.
     #[test]
     fn parses_a_bee_with_defaults() {
         let config = Config::from_toml(
@@ -361,6 +421,9 @@ mod tests {
         assert_eq!(bee.roblox.macro_kind, MacroKind::Revolution);
     }
 
+    /// Adds two bees with the "next free" helpers, saves them to a temporary
+    /// file and loads them back. The second bee must be "bot2" on 127.0.0.3,
+    /// and both bees must survive the round trip.
     #[test]
     fn save_then_load_gives_the_same_bees() {
         let mut config = Config::default();
@@ -381,6 +444,9 @@ mod tests {
         assert_eq!(loaded.bees[1].windows_user, "bot2");
     }
 
+    /// Loads two bees sharing an address, then a bee on 127.0.0.1. Both must
+    /// be refused: shared addresses would share one saved password, and
+    /// Windows refuses Remote Desktop to 127.0.0.1.
     #[test]
     fn rejects_duplicate_hosts_and_localhost() {
         let duplicate = r#"
@@ -401,6 +467,9 @@ mod tests {
         assert!(Config::from_toml(localhost).is_err());
     }
 
+    /// Checks valid names and names with spaces, quotes, `&`, a leading dot or
+    /// more than 20 characters. The bad ones must be refused because the name
+    /// goes into folder names and the admin helper's command line.
     #[test]
     fn rejects_bad_account_names() {
         assert!(validate_user_name("bot1").is_ok());
@@ -417,6 +486,8 @@ mod tests {
         }
     }
 
+    /// Loads a bee with the misspelled key `widht`. Loading must fail, so a
+    /// typo in a hand-edited file is reported instead of silently ignored.
     #[test]
     fn rejects_unknown_keys() {
         let typo = r#"

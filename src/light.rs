@@ -1,10 +1,11 @@
-//! Keeps a bee's session as light as possible: it should only run Roblox
-//! and its macro. Called by the agent (as the bee, inside its session) each
-//! time the session opens, so no admin rights are needed: everything here
-//! is the bee's own settings (`HKEY_CURRENT_USER`) and its own programs.
+//! light.rs keeps a bee's session as light as possible, so it only runs
+//! Roblox and its macro. Called by the agent (as the bee, inside its session)
+//! each time the session opens, so no admin rights are needed: everything
+//! here is the bee's own settings (`HKEY_CURRENT_USER`) and its own programs.
 //!
 //! Only for accounts Queenbee created (`Plan::light_session`): an existing
-//! account you added may be one you also use yourself.
+//! account you added may be one you also use yourself. The one exception is
+//! [`drop_shortcut`], which the agent calls for every bee.
 //!
 //! What it does:
 //! 1. turns off what Windows runs in the background for this account
@@ -20,9 +21,12 @@ use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
 use crate::{jobs, registry};
 
+/// Registry key under `HKEY_CURRENT_USER` that holds the per-account Windows
+/// settings in [`SETTINGS`] and the logon programs in its `Run` subkey.
 const CURRENT_VERSION: &str = r"Software\Microsoft\Windows\CurrentVersion";
 
-/// `(key under CurrentVersion, value, data)`: Windows settings of this account.
+/// `(key under CurrentVersion, value, data)`: Windows settings of this
+/// account, each written as a REG_DWORD by [`lighten_session`].
 const SETTINGS: [(&str, &str, u32); 15] = [
     // Store apps may not run in the background.
     ("BackgroundAccessApplications", "GlobalUserDisabled", 1),
@@ -53,7 +57,8 @@ const SETTINGS: [(&str, &str, u32); 15] = [
     ("Search", "SearchboxTaskbarMode", 0),
 ];
 
-/// Programs that have nothing to do in a bee session.
+/// Programs that have nothing to do in a bee session, matched by file name.
+/// [`lighten_session`] closes the ones running in this session.
 const EXTRAS: [&str; 8] = [
     "OneDrive.exe",
     "OneDriveSetup.exe",
@@ -65,9 +70,16 @@ const EXTRAS: [&str; 8] = [
     "Copilot.exe",
 ];
 
-/// Applies everything above. Never fails: each step is best effort.
-/// Returns a short summary for the agent's status.
+/// Writes [`SETTINGS`], removes this account's logon programs and closes
+/// [`EXTRAS`] in this session. Never fails: each step is best effort.
+/// Returns a short summary that the agent shows as the bee's status message.
+///
+/// The agent calls it when the session opens and once more a minute later,
+/// because programs like OneDrive start a little after logon. Running it again
+/// is harmless: settings already written stay the same.
 pub fn lighten_session() -> String {
+    // A setting Windows refuses only leaves that one option as it was; the
+    // others still apply, so a failed write is skipped instead of reported.
     for (key, value, data) in SETTINGS {
         let _ = registry::write_dword(
             HKEY_CURRENT_USER,
@@ -85,6 +97,8 @@ pub fn lighten_session() -> String {
         if name.to_lowercase().contains("queenbee") {
             continue;
         }
+        // Only successful deletions count in the summary; a value that cannot
+        // be deleted stays and is tried again next time.
         if registry::delete_value(HKEY_CURRENT_USER, &run_key, &name).is_ok() {
             removed += 1;
         }
@@ -97,7 +111,8 @@ pub fn lighten_session() -> String {
     }
 }
 
-/// Windows apps removed for this account (PowerShell `-Name` patterns).
+/// Windows apps removed for this account by [`remove_apps`], written as
+/// PowerShell `Get-AppxPackage -Name` patterns (`*` matches any text).
 const APPS: [&str; 33] = [
     "*Copilot*",
     "MSTeams",
@@ -138,6 +153,10 @@ const APPS: [&str; 33] = [
 /// your account are untouched). Slow (up to a minute): call it from a
 /// thread. Done once per bee: a marker file stops later sessions from
 /// starting PowerShell again.
+///
+/// Nothing is reported to the caller. The marker is written only when
+/// PowerShell ran and exited with success, so a run that could not start is
+/// tried again at the next session. Without `LOCALAPPDATA` nothing happens.
 pub fn remove_apps() {
     use std::os::windows::process::CommandExt;
     let Some(local) = std::env::var_os("LOCALAPPDATA") else {
@@ -148,6 +167,8 @@ pub fn remove_apps() {
         return;
     }
     let names = APPS.map(|n| format!("'{n}'")).join(",");
+    // An app that refuses removal must not stop the loop, so
+    // each removal ignores its own errors and the next pattern still runs.
     let script = format!(
         "foreach($n in {names}){{Get-AppxPackage -Name $n | Remove-AppxPackage -ErrorAction SilentlyContinue}}"
     );
@@ -156,6 +177,8 @@ pub fn remove_apps() {
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .status()
         .is_ok_and(|s| s.success());
+    // The marker comes last: if it were written first, a failed run would
+    // never be tried again. Failing to write it only means one more run.
     if done {
         let _ = std::fs::write(marker, "");
     }
@@ -163,10 +186,13 @@ pub fn remove_apps() {
 
 /// Puts a "Queenbee Drop" shortcut on this account's desktop: the folder
 /// shared with your PC and the other bees (see `shared::drop_dir`).
+/// The agent calls it at every session start, for every bee, and the file is
+/// rewritten each time. Errors are ignored: the shortcut is only a convenience.
 pub fn drop_shortcut() {
     let Some(profile) = std::env::var_os("USERPROFILE") else {
         return;
     };
+    // A `file:///` link needs forward slashes.
     let folder = crate::shared::drop_dir().to_string_lossy().replace('\\', "/");
     let _ = std::fs::write(
         std::path::Path::new(&profile).join(r"Desktop\Queenbee Drop.url"),
