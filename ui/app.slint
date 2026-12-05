@@ -80,9 +80,10 @@ export struct CopyTarget {
 export global App {
     // ----- Frame -----
     in-out property <int> page; // tab shown: 0 Hive, 1 Macro, 2 System
-    // bee-section is the BeeEditor section shown (0 Account, 1 Macro, 2
-    // Session, 3 Live). The SelectorBar sets it; Rust reads it and only takes
-    // live pictures while it is 3.
+    // bee-section is the BeeEditor section shown (0 Account, 1 Session, 2
+    // Macro, 3 Live). The SelectorBar sets it; Rust reads it and only takes
+    // pictures of Revolution's window while it is 2, and live pictures of the
+    // screen while it is 3.
     in-out property <int> bee-section;
     // system-section is the System section shown (0 General, 1 Macros, 2 Remote
     // Desktop, 3 Folders). Rust sets 1 when the "Choose" button of the macro
@@ -171,6 +172,14 @@ export global App {
     in property <bool> live-has-frame; // a picture has arrived
     in property <string> live-text; // "Live", the age of the picture, or why there is none
 
+    // ----- Revolution Macro window of the selected bee -----
+    // Rust only fills these while the Hive shows the Macro section of an open
+    // bee; its agent then sends about 11 pictures a second.
+    in property <image> macro-frame; // latest picture of the window
+    in property <bool> macro-has-frame; // a picture of the open window is shown
+    in property <string> macro-text; // "Live", the age of the picture, or why there is none
+    in property <bool> macro-can-open; // Revolution is closed: offer to open it
+
     // ----- System -----
     in property <int> theme-choice; // 0 System, 1 Light, 2 Dark
     in property <bool> ask-close; // confirm closing while bees are on
@@ -258,6 +267,14 @@ export global App {
     // dialog-cancel closes the named dialog without doing anything, from Cancel
     // or Escape.
     callback dialog-cancel(string);
+    // macro-mouse sends one thing done on the picture of the Macro section, as
+    // written in the bee's queue (see src/macroview.rs), in picture pixels:
+    // "move 10 20", "down l 10 20", "up r 10 20", "wheel 10 20 0 240", "leave".
+    // No full sync follows.
+    callback macro-mouse(string);
+    // macro-key sends a key pressed while that picture has the focus (Slint's
+    // text for it, Ctrl held, Alt held) and returns whether it was sent.
+    callback macro-key(string, bool, bool) -> bool;
 }
 
 // NavTab is a top tab: icon and label, with an accent mark under the selected
@@ -544,8 +561,118 @@ component LiveView {
     }
 }
 
+// MacroView shows the selected bee's Revolution Macro window, from pictures
+// its agent takes, at the window's own shape and the width available. What you
+// do on the picture (move, click, drag, double-click; once it has the focus,
+// the wheel and the keys) goes to that window only, as window messages: the
+// bee's real mouse and keyboard, which Roblox and the macro use, are never
+// touched. Function keys and Ctrl or Alt shortcuts are not sent (F1 to F3
+// would start, pause or stop the macro); Ctrl+V types your clipboard's text.
+component MacroView {
+    VerticalLayout {
+        spacing: 6px;
+        Rectangle {
+            // Before the first picture, the height of the Live section.
+            height: App.macro-has-frame ? self.width * App.macro-frame.height / App.macro-frame.width : 270px;
+            border-radius: 4px;
+            background: #000000;
+            clip: true;
+            if App.macro-has-frame: Image {
+                width: 100%;
+                height: 100%;
+                source: App.macro-frame;
+                image-fit: contain;
+                image-rendering: smooth;
+            }
+            keys := FocusScope {
+                key-pressed(event) => {
+                    if App.macro-has-frame && App.macro-key(event.text, event.modifiers.control, event.modifiers.alt) {
+                        return accept;
+                    }
+                    reject
+                }
+                TouchArea {
+                    enabled: App.macro-has-frame;
+                    // The picture pixel under the pointer.
+                    property <int> px: self.mouse-x / self.width * App.macro-frame.width;
+                    property <int> py: self.mouse-y / self.height * App.macro-frame.height;
+                    property <string> at: " " + px + " " + py;
+                    pointer-event(event) => {
+                        if event.kind == PointerEventKind.move {
+                            App.macro-mouse("move" + at);
+                        }
+                        if (event.kind == PointerEventKind.down || event.kind == PointerEventKind.up)
+                            && (event.button == PointerEventButton.left || event.button == PointerEventButton.right || event.button == PointerEventButton.middle) {
+                            if event.kind == PointerEventKind.down {
+                                keys.focus();
+                            }
+                            App.macro-mouse((event.kind == PointerEventKind.down ? "down " : "up ")
+                                + (event.button == PointerEventButton.left ? "l" : event.button == PointerEventButton.right ? "r" : "m") + at);
+                        }
+                    }
+                    // Without the focus, the wheel scrolls the Hive.
+                    scroll-event(event) => {
+                        if !keys.has-focus {
+                            return reject;
+                        }
+                        // Slint: 60 px a notch; Windows: 120 a notch.
+                        App.macro-mouse("wheel" + at + " " + round(event.delta-x / 1px * 2) + " " + round(event.delta-y / 1px * 2));
+                        accept
+                    }
+                    changed has-hover => {
+                        if !self.has-hover {
+                            App.macro-mouse("leave");
+                        }
+                    }
+                }
+            }
+            if !App.macro-has-frame: VerticalLayout {
+                alignment: center;
+                spacing: 12px;
+                padding: 16px;
+                Text {
+                    text: App.macro-text;
+                    color: #FFFFFFB0;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                if App.macro-can-open: HorizontalLayout {
+                    alignment: center;
+                    Btn {
+                        text: "Open Revolution";
+                        primary: true;
+                        // Starts Revolution Macro in the session (as Start does), not its gathering.
+                        clicked => { App.act("start", App.sel.user); }
+                    }
+                }
+            }
+            // The focus: keys and the wheel go to Revolution.
+            Rectangle {
+                border-radius: 4px;
+                border-width: keys.has-focus ? 2px : 0px;
+                border-color: Theme.accent;
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            if App.macro-has-frame: VerticalLayout {
+                alignment: center;
+                Badge {
+                    text: App.macro-text;
+                    tone: App.macro-text == "Live" ? Tone.success : Tone.secondary;
+                }
+            }
+            Note {
+                text: App.macro-has-frame ? "Click the picture to use it; then the wheel and the keys go to Revolution too. F keys and Ctrl shortcuts are not sent; Ctrl+V types your clipboard." : "";
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+        }
+    }
+}
+
 // BeeEditor holds the selected bee's settings, opened under its row in the
-// Hive, in four sections (Account, Macro, Session, Live). Changes go to Rust
+// Hive, in four sections (Account, Session, Macro, Live). Changes go to Rust
 // through bee-changed or act and are saved as you change them.
 component BeeEditor inherits Rectangle {
     border-radius: 4px;
@@ -558,7 +685,7 @@ component BeeEditor inherits Rectangle {
         HorizontalLayout {
             alignment: start;
             SelectorBar {
-                items: ["Account", "Macro", "Session", "Live"];
+                items: ["Account", "Session", "Macro", "Live"];
                 current <=> App.bee-section;
             }
         }
@@ -621,6 +748,32 @@ component BeeEditor inherits Rectangle {
         if App.bee-section == 1: VerticalLayout {
             spacing: 3px;
             SettingCard {
+                title: "Session";
+                description: "Opening or closing it freezes this PC for about a second";
+                if App.sel.running: LinkButton {
+                    text: "Pause";
+                    clicked => { App.act("pause", App.sel.user); }
+                    Tooltip {
+                        text: @markdown("Stop the macro, keep the session open");
+                    }
+                }
+                if App.sel.on: LinkButton {
+                    text: "Show";
+                    clicked => { App.act("open-window", App.sel.user); }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Badge {
+                        text: App.sel.state;
+                        tone: App.sel.state-tone;
+                    }
+                }
+                ToggleSwitch {
+                    on: App.sel.on;
+                    toggled(on) => { App.act(on ? "start" : "stop", App.sel.user); }
+                }
+            }
+            SettingCard {
                 title: "Revolution settings";
                 description: App.r-pending ? "New settings waiting: applied when this bee starts" : App.r-line;
                 LinkButton {
@@ -647,35 +800,6 @@ component BeeEditor inherits Rectangle {
                 ToggleSwitch {
                     on: App.b-open-roblox;
                     toggled(on) => { App.bee-changed("open-roblox", on ? "1" : "0"); }
-                }
-            }
-        }
-        if App.bee-section == 2: VerticalLayout {
-            spacing: 3px;
-            SettingCard {
-                title: "Session";
-                description: "Opening or closing it freezes this PC for about a second";
-                if App.sel.running: LinkButton {
-                    text: "Pause";
-                    clicked => { App.act("pause", App.sel.user); }
-                    Tooltip {
-                        text: @markdown("Stop the macro, keep the session open");
-                    }
-                }
-                if App.sel.on: LinkButton {
-                    text: "Show";
-                    clicked => { App.act("open-window", App.sel.user); }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    Badge {
-                        text: App.sel.state;
-                        tone: App.sel.state-tone;
-                    }
-                }
-                ToggleSwitch {
-                    on: App.sel.on;
-                    toggled(on) => { App.act(on ? "start" : "stop", App.sel.user); }
                 }
             }
             SettingCard {
@@ -735,6 +859,7 @@ component BeeEditor inherits Rectangle {
                 }
             }
         }
+        if App.bee-section == 2: MacroView { }
         if App.bee-section == 3: LiveView { }
     }
 }

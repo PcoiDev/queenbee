@@ -21,6 +21,8 @@
 //! - `light`       : keeps a bee session down to Roblox and its macro
 //! - `lowram`      : Roblox at its lowest graphics for "Low RAM" bees
 //! - `live`        : the small live picture of a bee's screen
+//! - `macroview`   : a bee's Revolution Macro window, shown and used from
+//!   Queenbee (pictures one way, mouse and keyboard events the other)
 //! - `revolution`  : copying Revolution Macro settings between your PC,
 //!   the bees and saved exports
 //! - `credentials` : Windows passwords in the Credential Manager
@@ -45,6 +47,7 @@ mod jobs;
 mod light;
 mod live;
 mod lowram;
+mod macroview;
 mod rdp;
 mod rdpwrapkit;
 mod registry;

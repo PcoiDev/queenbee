@@ -383,6 +383,9 @@ pub struct AgentStatus {
     pub memory_limit_mb: u32,
     /// Last thing worth telling (error, "Roblox installed"…).
     pub message: String,
+    /// Revolution Macro's window is open in the session. `None`: an agent
+    /// from before the Macro view, which can't show it.
+    pub revolution_window: Option<bool>,
 }
 
 impl AgentStatus {

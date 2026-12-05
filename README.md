@@ -12,6 +12,8 @@ Queenbee runs your Bee Swarm Simulator macros (Revolution Macro) on alt accounts
 - **Memory cap per bee** (6 GB by default) and a **low RAM mode** that puts Roblox on its lowest graphics and frees unused memory every minute.
 - **The macro keeps running.** If it crashes, the bee's agent restarts it and presses its Start key.
 - **FPS cap per bee** (30 by default), so the bees leave CPU for each other.
+- **Each bee's settings in four sections**, under its row in the Hive: Account, Session (the session switch, Revolution settings, start with the session, open Bee Swarm, resolution, memory, FPS, low RAM), Macro and Live.
+- **Use each bee's Revolution Macro from Queenbee** (Macro section): its window, about 11 pictures a second, where you can click, double-click, drag, scroll and type. Clicks and keys go to that window only, as window messages: the bee's real mouse and keyboard, which Roblox and the running macro use, are never touched. Click the picture first to scroll and type in it. Function keys and Ctrl or Alt shortcuts are not sent (F1 to F3 would start, pause or stop the macro); Ctrl+V types your clipboard's text. When Revolution is closed, **Open Revolution** starts it (not its gathering). A minimized Revolution window is restored off-screen while you look at it, then minimized again.
 - **Live view** of each bee's screen, 4 pictures a second. Full screen opens the real session so you can use it with your mouse and keyboard.
 - **Light sessions.** In the accounts Queenbee made, only Roblox and the macro run: no OneDrive, Edge, Teams or background apps.
 - **RDPWrapKit** (needed on Windows Home to open several sessions) is detected, and Queenbee installs it for you.
