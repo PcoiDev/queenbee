@@ -43,7 +43,7 @@ use windows::core::w;
 
 use crate::jobs::{self, BeeJob, MacroJob};
 use crate::shared::{self, AgentCommand, AgentStatus, Plan};
-use crate::{hotkey, light, live, lowram, natro, revolution};
+use crate::{hotkey, light, live, lowram, revolution};
 
 /// Bee Swarm Simulator, opened through the Roblox protocol when the plan asks
 /// the agent to open Roblox.
@@ -159,7 +159,7 @@ struct Agent {
 
 /// Resume follows a macro that `watch_crash` restarted until it runs again.
 /// A restarted macro opens idle: Revolution resumes by itself only when it
-/// knows it crashed, and Natro never does, so without this the bee would
+/// knows it crashed, so without this the bee would
 /// stand still until someone pressed Start.
 struct Resume {
     started: Instant,                  // when the macro was restarted
@@ -174,9 +174,6 @@ const RESUME_GIVE_UP: Duration = Duration::from_secs(120);
 /// How long after "Macro Loaded" Revolution gets to resume by itself before
 /// Start is pressed. Its own crash recovery starts within 2 seconds.
 const REVOLUTION_GRACE: Duration = Duration::from_secs(6);
-/// How long after a restart Natro gets to open its window before Start is
-/// pressed. Natro writes no log to watch, so this is a fixed wait.
-const NATRO_LOAD_TIME: Duration = Duration::from_secs(15);
 
 /// What waits for Roblox to be installed. The default, both `false`, means
 /// nothing waits.
@@ -451,9 +448,7 @@ impl Agent {
     /// Revolution writes a new log at each start. Once that log says "Macro
     /// Loaded", Revolution gets `REVOLUTION_GRACE` to resume on its own
     /// ("Starting Macro" in the log), which it does after a crash it noticed;
-    /// otherwise Start is pressed. Natro has no log, so Start is pressed
-    /// `NATRO_LOAD_TIME` after the restart; pressing Start while Natro
-    /// already runs does nothing. After `RESUME_GIVE_UP`, Start is pressed
+    /// otherwise Start is pressed. After `RESUME_GIVE_UP`, Start is pressed
     /// whatever the log says.
     ///
     /// The follow-up ends when the macro is stopped or closes again (then
@@ -467,15 +462,8 @@ impl Agent {
         let Some(resume) = &mut self.resume else {
             return;
         };
-        let revolution = Plan::read(&self.user).is_ok_and(|plan| {
-            plan.macro_command.is_some_and(|command| {
-                command
-                    .file_name()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(revolution::EXE_NAME))
-            })
-        });
         let give_up = resume.started.elapsed() >= RESUME_GIVE_UP;
-        let key = if revolution {
+        let key = {
             let log = revolution::latest_log(&self.user, resume.started_at).unwrap_or_default();
             if log.contains("Starting Macro") {
                 self.message = "The macro restarted and resumed by itself.".into();
@@ -492,11 +480,6 @@ impl Agent {
                 return;
             }
             revolution::start_hotkey(&self.user)
-        } else {
-            if resume.started.elapsed() < NATRO_LOAD_TIME {
-                return;
-            }
-            natro::start_hotkey(&self.user)
         };
         let pressed = hotkey::parse(&key).and_then(|key| hotkey::press(&key));
         match pressed {

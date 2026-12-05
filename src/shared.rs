@@ -18,8 +18,7 @@
 //!   bees\<user>\plan.toml     what the agent must start (written by Queenbee)
 //!   bees\<user>\command.txt   order for the agent: restart-macro, stop-macro…
 //!   bees\<user>\status.toml   what the agent is doing (written by the agent)
-//!   bees\<user>\Natro\        this bee's own copy of Natro Macro
-//!   bees\<user>\Revolution\   or of Revolution Macro (see `revolution.rs`)
+//!   bees\<user>\Revolution\   this bee's own copy of Revolution Macro (see `revolution.rs`)
 //!   bees\<user>\backups\      macro settings saved before each change
 //!   Drop\                     shared by your PC and every bee, to pass files
 //! ```
@@ -38,7 +37,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Bee, General, MacroKind};
+use crate::config::{Bee, General};
 
 /// Returns the root of the shared folder, `%ProgramData%\Queenbee`, with
 /// `C:\ProgramData` when the variable is missing.
@@ -60,11 +59,6 @@ pub fn agent_exe() -> PathBuf {
 /// Returns the bee's own folder, named after its account in lowercase.
 pub fn bee_dir(user: &str) -> PathBuf {
     root().join("bees").join(user.to_lowercase())
-}
-
-/// Returns the folder of the bee's own Natro copy.
-pub fn natro_dir(user: &str) -> PathBuf {
-    bee_dir(user).join("Natro")
 }
 
 /// Returns the folder where the bee's macro settings are saved before
@@ -103,7 +97,7 @@ fn status_path(user: &str) -> PathBuf {
 /// new memory limit or low RAM setting applies without restarting the bee.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Plan {
-    /// Program to run for the macro (Natro's START.bat or RevolutionMacro.exe).
+    /// Program to run for the macro (RevolutionMacro.exe).
     pub macro_command: Option<PathBuf>,
     pub start_macro: bool, // start the macro when the session opens
     pub open_roblox: bool, // open Bee Swarm Simulator too
@@ -134,13 +128,10 @@ impl Plan {
     }
 }
 
-/// Returns the program that starts the bee's macro: Natro's START.bat in
-/// the bee's Natro copy, or the bee's own RevolutionMacro.exe.
+/// Returns the program that starts the bee's macro: the bee's own
+/// RevolutionMacro.exe.
 pub fn macro_command(bee: &Bee) -> PathBuf {
-    match bee.roblox.macro_kind {
-        MacroKind::Natro => natro_dir(&bee.windows_user).join("START.bat"),
-        MacroKind::Revolution => crate::revolution::bee_exe(&bee.windows_user),
-    }
+    crate::revolution::bee_exe(&bee.windows_user)
 }
 
 /// Prepares everything a bee needs in the shared folder before its session
@@ -148,12 +139,9 @@ pub fn macro_command(bee: &Bee) -> PathBuf {
 /// own macro copy, and its plan. It may copy a whole macro folder and runs
 /// `icacls`, so Queenbee calls it from a background thread.
 ///
-/// It is safe to call again: a Natro copy that already has START.bat is
-/// kept with the bee's settings, and only the owner-check patch is applied
-/// again. It fails when the chosen macro is not set up in Settings, when
-/// your Natro folder has no START.bat, or when a copy or `icacls` fails;
-/// steps done before the failure stay done, and the plan is then not
-/// written.
+/// It fails when RevolutionMacro.exe is not chosen in Settings or when a
+/// copy or `icacls` fails; steps done before the failure stay done, and the
+/// plan is then not written.
 pub fn prepare_bee(bee: &Bee, general: &General) -> anyhow::Result<()> {
     let user = &bee.windows_user;
     let dir = bee_dir(user);
@@ -171,33 +159,10 @@ pub fn prepare_bee(bee: &Bee, general: &General) -> anyhow::Result<()> {
     std::fs::create_dir_all(&drop).context("cannot create the Drop folder")?;
     grant_modify(&drop, user)?;
 
-    match bee.roblox.macro_kind {
-        MacroKind::Natro => {
-            let target = natro_dir(user);
-            if !target.join("START.bat").exists() {
-                let Some(source) = &general.natro_folder else {
-                    bail!("choose your Natro Macro folder in Settings first");
-                };
-                if !source.join("START.bat").exists() {
-                    bail!(
-                        "{} has no START.bat: choose the folder extracted from Natro's zip in Settings",
-                        source.display()
-                    );
-                }
-                // Copied files inherit the folder's rights (bot + you).
-                copy_dir(source, &target)?;
-            }
-            // Each bee runs its own Natro: make it close only this bee's
-            // Roblox, never the other sessions' ones (or yours).
-            crate::natro::patch_owner_check(&target)?;
-        }
-        MacroKind::Revolution => {
-            let Some(source) = &general.revolution_exe else {
-                bail!("choose RevolutionMacro.exe in Settings first");
-            };
-            crate::revolution::prepare_bee(user, source)?;
-        }
-    }
+    let Some(source) = &general.revolution_exe else {
+        bail!("choose RevolutionMacro.exe in Settings first");
+    };
+    crate::revolution::prepare_bee(user, source)?;
 
     write_plan(bee)
 }
@@ -242,7 +207,7 @@ pub fn install_agent() -> anyhow::Result<()> {
 /// inside, inherited by what is created there later. You own the folder
 /// (you created it), so no admin rights are needed.
 ///
-/// You get the same rights explicitly: files the bot creates (like Natro's
+/// You get the same rights explicitly: files the bot creates (like the macro's
 /// settings) belong to the bot, and you must still be able to edit them.
 /// It fails when `USERNAME` is not set or `icacls` refuses; the error
 /// carries `icacls`'s own message.
@@ -305,65 +270,6 @@ pub fn copy_if_newer(source: &Path, target: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
     copy_if_changed(source, target)
-}
-
-/// Copies your Natro folder again over the bee's copy to update Natro, then
-/// applies the owner-check patch again. The bee's top-level `settings`
-/// folder is skipped, so its fields, hive and planters stay as they are;
-/// files the bee has and your folder doesn't are kept too.
-///
-/// It fails when no Natro folder is chosen, when it has no START.bat, or
-/// when the bee never started (no folder yet). A copy error stops it
-/// midway, leaving a mix of old and new files: running it again finishes
-/// the update. A running macro keeps its old code until it restarts.
-pub fn recopy_natro(user: &str, general: &General) -> anyhow::Result<()> {
-    let Some(source) = &general.natro_folder else {
-        bail!("choose your Natro Macro folder first");
-    };
-    if !source.join("START.bat").exists() {
-        bail!("{} has no START.bat", source.display());
-    }
-    let target = natro_dir(user);
-    if !bee_dir(user).exists() {
-        bail!("this bee has no folder yet: start it once");
-    }
-    for entry in
-        std::fs::read_dir(source).with_context(|| format!("cannot read {}", source.display()))?
-    {
-        let entry = entry?;
-        if entry.file_name().eq_ignore_ascii_case("settings") {
-            continue; // the bee's fields, hive, planters… stay as they are
-        }
-        let to = target.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &to)?;
-        } else {
-            std::fs::create_dir_all(&target)?;
-            std::fs::copy(entry.path(), &to)
-                .with_context(|| format!("cannot copy {}", entry.path().display()))?;
-        }
-    }
-    crate::natro::patch_owner_check(&target)?;
-    Ok(())
-}
-
-/// Copies the folder `source` into `target` with everything inside,
-/// overwriting files that exist and creating folders as needed.
-fn copy_dir(source: &Path, target: &Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(target)?;
-    for entry in
-        std::fs::read_dir(source).with_context(|| format!("cannot read {}", source.display()))?
-    {
-        let entry = entry?;
-        let to = target.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &to)?;
-        } else {
-            std::fs::copy(entry.path(), &to)
-                .with_context(|| format!("cannot copy {}", entry.path().display()))?;
-        }
-    }
-    Ok(())
 }
 
 /// Moves the bee's shared folder to its new name after the account is

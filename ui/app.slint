@@ -17,7 +17,7 @@
 // Rust owns the state. Every 250 ms, and after each callback, app.rs pushes the
 // whole state into App (Slint ignores values that did not change), so this file
 // mostly reads App. Clicks go back through App.act(kind, arg) and the few
-// specific callbacks (bee-changed, natro-set, dialog-ok, dialog-cancel); the
+// specific callbacks (bee-changed, dialog-ok, dialog-cancel); the
 // business logic stays in Rust.
 //
 // Some `in-out` properties are written on both sides, and each has one owner at
@@ -54,23 +54,7 @@ export struct BeeRow {
     // memory-tone turns to warning from 80% of the bee's memory limit and to
     // error from 95%, and stays normal when there is no limit.
     memory-tone: Tone,
-    revolution: bool, // runs Revolution Macro, otherwise Natro
     agent: bool, // its agent answers (the session is open and ready)
-}
-
-// NatroRow is one Natro setting on the Macro page, copied from Rust's list of
-// the settings in the bee's nm_config.ini. Rust rebuilds the visible rows on
-// each sync, filtered by the chosen section or by the search text.
-export struct NatroRow {
-    // index is the row's place in Rust's full settings list, which differs from
-    // its place on screen once a section or a search filters the rows.
-    // natro-set sends it back so Rust edits the right setting.
-    index: int,
-    key: string, // setting name in the file
-    value: string, // current value; trimmed for switches
-    changed: bool, // differs from the value read
-    switch: bool, // a 0/1 setting, shown as a switch
-    section: string, // ini section it belongs to
 }
 
 // PresetRow is a Revolution Macro preset: its name and what its AI does ("AI ·
@@ -88,16 +72,6 @@ export struct CopyTarget {
     label: string, // name of the place
     note: string, // gray text after it
     on: bool, // ticked; Rust flips it on act("rc-target")
-}
-
-// NatroCopy is one Natro bee's own copy of Natro, listed in System > Folders.
-export struct NatroCopy {
-    user: string, // the bee's Windows account
-    // check says whether the copy only closes its own Roblox: 0 fixed, 1 closes
-    // every Roblox (Fix changes that), 2 unknown version, 3 not copied yet
-    // (Queenbee copies it at the bee's first start). b-natro-check uses the
-    // same codes.
-    check: int,
 }
 
 // App is the global that app.rs fills and reads: every value the window shows
@@ -135,7 +109,7 @@ export global App {
     in property <string> install-step; // RDPWrapKit install step, with a spinner
     in property <string> rdp-message; // RDPWrapKit missing or its service stopped
     in property <string> rdp-button; // "Install" or "Repair"
-    in property <bool> macro-missing; // neither macro location is set
+    in property <bool> macro-missing; // RevolutionMacro.exe is not chosen
     in property <string> config-error; // why the config file is invalid
     // The toast, a short message at the bottom right. Rust keeps toast-shown
     // true for 3.5 s after a message, or 8 s after an error, then the toast
@@ -175,13 +149,11 @@ export global App {
     // Rust writes them from its edited copy of the bee on every sync, and saves
     // the bee 600 ms after the last change reported through bee-changed.
     in-out property <string> b-roblox; // Roblox username, only a reminder
-    in-out property <int> b-macro; // 0 Natro, 1 Revolution
     in property <bool> b-start-macro; // start the macro with the session
     in property <bool> b-open-roblox; // also open the game
     in-out property <int> b-res; // index in resolutions, -1 for another size
     in property <[string]> resolutions; // choices of the Resolution box
     in property <int> b-memory; // limit in MB, 0 for none
-    in property <int> b-natro-check; // copy state, codes as NatroCopy.check
     in property <bool> b-low-ram; // Low RAM mode is on
     in-out property <int> b-fps; // index in config::FPS_CAPS, -1 for another cap
 
@@ -199,25 +171,12 @@ export global App {
     in property <bool> live-has-frame; // a picture has arrived
     in property <string> live-text; // "Live", the age of the picture, or why there is none
 
-    // ----- Natro settings -----
-    // Natro settings of the selected bee. Rust only updates these while the
-    // Macro page shows a Natro bee.
-    in property <bool> n-loaded; // nm_config.ini was read
-    in property <string> n-error; // why it could not be read; "" if it does not exist yet
-    in property <[string]> n-sections; // ini sections, for the picker
-    in-out property <int> n-section; // index of the section shown
-    in-out property <string> n-search; // search text, across every section
-    in property <[NatroRow]> n-rows; // rows shown now
-    in property <int> n-changed; // rows changed and not applied
-
     // ----- System -----
     in property <int> theme-choice; // 0 System, 1 Light, 2 Dark
     in property <bool> ask-close; // confirm closing while bees are on
     in property <bool> stop-on-close; // close the sessions when Queenbee closes
     in property <bool> windows-in-taskbar; // session windows in the taskbar
     in property <bool> warn-freeze; // warn before a freeze
-    in property <string> natro-path; // last part of the Natro folder
-    in property <string> natro-path-full; // whole path, for the tooltip
     in property <string> rev-path; // file name of RevolutionMacro.exe
     in property <string> rev-path-full; // whole path, for the tooltip
     in property <bool> rdp-ready; // RDPWrapKit installed and its service running
@@ -225,7 +184,6 @@ export global App {
     in property <string> rdp-details; // tooltip of the RDPWrapKit badge
     in property <string> rdp-port; // Remote Desktop port number
     in property <bool> rdp-files-allowed; // sessions open without a click
-    in property <[NatroCopy]> natro-copies; // each Natro bee's copy (System tab only)
     in property <bool> has-app-dir; // the settings folder can be found
 
     // ----- Dialogs ("" = none) -----
@@ -241,7 +199,6 @@ export global App {
     in-out property <string> nb-user; // Windows account name
     in-out property <string> nb-password; // its password, existing account only
     in-out property <string> nb-roblox; // Roblox username, optional
-    in-out property <int> nb-macro; // 0 Natro, 1 Revolution
     in-out property <int> nb-res; // index in resolutions
     in-out property <int> nb-memory: 6144; // limit in MB, 0 for none
     in property <string> nb-error; // why creating the bee failed
@@ -294,10 +251,6 @@ export global App {
     // switches as text ("1" or "0"). Rust saves the bee 600 ms after the last
     // change.
     callback bee-changed(string, string);
-    // natro-set changes the value of the Natro setting at NatroRow.index in
-    // Rust's list. The file itself only changes when Apply sends
-    // act("apply-natro").
-    callback natro-set(int, string);
     // dialog-ok runs a dialog's main button, named as in App.dialog or
     // "password" or "install". Rust reads the dialog's fields, then closes it,
     // or keeps it open with an error when the action failed.
@@ -412,40 +365,6 @@ component PageHeader {
                 // every page.
                 selected(name) => { App.act("select", name); }
             }
-        }
-    }
-}
-
-// NatroFolderCard shows one bee's own copy of Natro, whether it is fixed, and
-// its Update, Open and Fix buttons. It appears in the bee's Macro section, on
-// the Macro page while Natro has no settings yet, and in System > Folders.
-component NatroFolderCard inherits SettingCard {
-    in property <string> user; // the bee's Windows account
-    in property <int> check; // NatroCopy.check code of its copy
-    title: user + "'s Natro";
-    description: "Its own copy, which only closes its own Roblox";
-    more: "Each bee runs its own copy of Natro, changed so it only closes its own Roblox (never the other bees' or yours). Update copies your Natro folder again, keeping this bee's settings.";
-
-    // Update and Open need a copy, which a bee only gets at its first start
-    // (code 3 means not copied yet).
-    if root.check != 3: LinkButton {
-        text: "Update";
-        clicked => { App.act("update-natro", root.user); }
-    }
-    if root.check != 3: LinkButton {
-        text: "Open";
-        clicked => { App.act("open-natro", root.user); }
-    }
-    // Only a copy that closes every Roblox (code 1) has something to fix.
-    if root.check == 1: Btn {
-        text: "Fix";
-        clicked => { App.act("fix-natro", root.user); }
-    }
-    Badge {
-        text: root.check == 0 ? "Own copy · fixed" : root.check == 1 ? "Closes every Roblox" : root.check == 2 ? "Unknown version" : "Copied at first start";
-        tone: root.check == 0 ? Tone.success : root.check == 3 ? Tone.secondary : Tone.warning;
-        Tooltip {
-            text: @markdown("\{root.check == 0 ? "This copy only closes this bee's Roblox" : root.check == 1 ? "Fix changes it so it only closes this bee's Roblox" : root.check == 2 ? "Queenbee didn't find Natro's Roblox-closing code to fix" : "Queenbee copies your Natro folder when this bee first starts"}");
         }
     }
 }
@@ -702,16 +621,6 @@ component BeeEditor inherits Rectangle {
         if App.bee-section == 1: VerticalLayout {
             spacing: 3px;
             SettingCard {
-                title: "Macro";
-                description: "Changing it restarts the macro";
-                ComboBox {
-                    width: 180px;
-                    model: ["Natro Macro", "Revolution Macro"];
-                    current-index <=> App.b-macro;
-                    selected => { App.bee-changed("macro", App.b-macro); }
-                }
-            }
-            if App.b-macro == 1: SettingCard {
                 title: "Revolution settings";
                 description: App.r-pending ? "New settings waiting: applied when this bee starts" : App.r-line;
                 LinkButton {
@@ -722,14 +631,6 @@ component BeeEditor inherits Rectangle {
                     text: "Import";
                     glyph: "\u{E8B5}";
                     clicked => { App.act("rev-copy-to", App.sel.user); }
-                }
-            }
-            if App.b-macro == 0: SettingCard {
-                title: "Natro settings";
-                description: "Fields, hive, planters… of this bee's Natro";
-                Btn {
-                    text: "Open";
-                    clicked => { App.act("macro-settings", App.sel.user); }
                 }
             }
             SettingCard {
@@ -747,10 +648,6 @@ component BeeEditor inherits Rectangle {
                     on: App.b-open-roblox;
                     toggled(on) => { App.bee-changed("open-roblox", on ? "1" : "0"); }
                 }
-            }
-            if App.b-macro == 0: NatroFolderCard {
-                user: App.sel.user;
-                check: App.b-natro-check;
             }
         }
         if App.bee-section == 2: VerticalLayout {
@@ -1042,110 +939,6 @@ component RevolutionPage {
     }
 }
 
-// NatroSetting is one Natro setting on the Macro page: a switch for 0/1
-// settings, a text box otherwise. A dot after the name marks a value changed
-// since the file was read.
-component NatroSetting inherits SettingCard {
-    in property <NatroRow> setting; // the row to show
-    in property <bool> searching; // a search is active: show "In <section>"
-    min-height: 40px;
-    title: root.setting.key + (root.setting.changed ? "  •" : "");
-    description: searching ? "In " + root.setting.section : "";
-
-    if root.setting.switch: ToggleSwitch {
-        on: root.setting.value == "1";
-        toggled(on) => { App.natro-set(root.setting.index, on ? "1" : "0"); }
-    }
-    if !root.setting.switch: LineEdit {
-        width: 170px;
-        text: root.setting.value;
-        edited(text) => { App.natro-set(root.setting.index, text); }
-    }
-}
-
-// NatroPage is the Macro tab for a Natro bee: section picker, search, Undo and
-// Apply, then the settings of the chosen section or every match of the search.
-// Until Natro has written its settings file, it shows the bee's Natro copy and
-// a hint instead.
-component NatroPage {
-    VerticalLayout {
-        spacing: 8px;
-        PageHeader {
-            if App.n-loaded: ComboBox {
-                width: 190px;
-                model: App.n-sections;
-                current-index <=> App.n-section;
-                selected => { App.act("natro-section", App.n-section); }
-            }
-            if !App.n-loaded: SelectorBar {
-                items: ["Natro Macro"];
-                current: 0;
-            }
-        }
-        if App.n-loaded: HorizontalLayout {
-            spacing: 8px;
-            LineEdit {
-                width: 230px;
-                placeholder-text: "Search every section";
-                text <=> App.n-search;
-                edited(text) => { App.act("natro-search", text); }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            LinkButton {
-                text: "Backups";
-                clicked => { App.act("open-backups", App.sel.user); }
-            }
-            VerticalLayout {
-                alignment: center;
-                Badge {
-                    text: App.n-changed > 0 ? App.n-changed + " changed" : "Saved";
-                    tone: App.n-changed > 0 ? Tone.warning : Tone.success;
-                    Tooltip {
-                        text: @markdown("\{App.n-changed > 0 ? "Applying saves them (with a backup) and restarts Natro" : "These are the values in the bee's nm_config.ini"}");
-                    }
-                }
-            }
-            if App.n-changed > 0: Btn {
-                text: "Undo";
-                clicked => { App.act("undo-natro", ""); }
-            }
-            if App.n-changed > 0: Btn {
-                text: "Apply";
-                primary: true;
-                clicked => { App.act("apply-natro", ""); }
-            }
-        }
-        ScrollView {
-            vertical-stretch: 1;
-            VerticalLayout {
-                // Room for the scroll bar, right of the cards.
-                padding-right: 14px;
-                alignment: start;
-                spacing: 3px;
-                if !App.n-loaded: NatroFolderCard {
-                    user: App.sel.user;
-                    check: App.b-natro-check;
-                }
-                if !App.n-loaded: SettingCard {
-                    title: "No Natro settings yet";
-                    description: "Natro creates them the first time it runs";
-                    Badge { text: "Start this bee once"; }
-                }
-                if !App.n-loaded && App.n-error != "": Text {
-                    text: App.n-error;
-                    color: Theme.error;
-                    wrap: word-wrap;
-                }
-                for row in App.n-rows: NatroSetting {
-                    setting: row;
-                    searching: App.n-search != "";
-                }
-                if App.n-loaded && App.n-rows.length == 0: Tip { text: "No setting matches."; }
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // System
 // ---------------------------------------------------------------------------
@@ -1230,23 +1023,6 @@ component SystemPage {
                 }
                 if App.system-section == 1: VerticalLayout {
                     spacing: 3px;
-                    SettingCard {
-                        title: "Natro Macro";
-                        description: "The folder from Natro's zip (with START.bat)";
-                        more: "The folder you extracted from Natro's zip (it contains START.bat). Each bee gets its own copy.";
-                        PathLabel {
-                            short: App.natro-path;
-                            full: App.natro-path-full;
-                        }
-                        LinkButton {
-                            text: "Download";
-                            clicked => { App.act("natro-download", ""); }
-                        }
-                        Btn {
-                            text: "Browse";
-                            clicked => { App.act("browse-natro", ""); }
-                        }
-                    }
                     SettingCard {
                         title: "Revolution Macro";
                         description: "RevolutionMacro.exe";
@@ -1338,10 +1114,6 @@ component SystemPage {
                 }
                 if App.system-section == 3: VerticalLayout {
                     spacing: 3px;
-                    for copy in App.natro-copies: NatroFolderCard {
-                        user: copy.user;
-                        check: copy.check;
-                    }
                     SettingCard {
                         title: "Shared with the bees";
                         description: "Agent, macro copies, plans and backups";
@@ -1430,14 +1202,6 @@ component NewBeeDialog inherits DialogFrame {
             width: 260px;
             placeholder-text: "Username (optional)";
             text <=> App.nb-roblox;
-        }
-    }
-    Field {
-        label: "Macro";
-        Segmented {
-            items: ["Natro Macro", "Revolution Macro"];
-            current: App.nb-macro;
-            picked(i) => { App.nb-macro = i; }
         }
     }
     Field {
@@ -1940,7 +1704,7 @@ export component AppWindow inherits Window {
                         clicked => { App.act("install-rdp", ""); }
                     }
                     if App.macro-missing: InfoBar {
-                        text: "Tell Queenbee where your macro is.";
+                        text: "Tell Queenbee where RevolutionMacro.exe is.";
                         button: "Choose";
                         clicked => { App.act("choose-macro", ""); }
                     }
@@ -1963,11 +1727,7 @@ export component AppWindow inherits Window {
                             width: 100%;
                             height: 100%;
                         }
-                        if App.page == 1 && App.bees.length > 0 && App.sel.revolution: RevolutionPage {
-                            width: 100%;
-                            height: 100%;
-                        }
-                        if App.page == 1 && App.bees.length > 0 && !App.sel.revolution: NatroPage {
+                        if App.page == 1 && App.bees.length > 0: RevolutionPage {
                             width: 100%;
                             height: 100%;
                         }
@@ -2137,25 +1897,15 @@ export component AppWindow inherits Window {
                 clicked => { App.act("macro-settings", root.menu-bee.user); }
             }
             MenuSeparator { }
-            if root.menu-bee.revolution: MenuEntry {
+            MenuEntry {
                 text: "Import Revolution settings";
                 glyph: "\u{E8B5}";
                 clicked => { App.act("rev-copy-to", root.menu-bee.user); }
             }
-            if root.menu-bee.revolution: MenuEntry {
+            MenuEntry {
                 text: "Export Revolution settings";
                 glyph: "\u{EDE1}";
                 clicked => { App.act("rev-copy-from", root.menu-bee.user); }
-            }
-            if !root.menu-bee.revolution: MenuEntry {
-                text: "Update Natro copy";
-                glyph: "\u{E895}";
-                clicked => { App.act("update-natro", root.menu-bee.user); }
-            }
-            if !root.menu-bee.revolution: MenuEntry {
-                text: "Open Natro folder";
-                glyph: "\u{E838}";
-                clicked => { App.act("open-natro", root.menu-bee.user); }
             }
             MenuEntry {
                 text: "Open Drop folder";

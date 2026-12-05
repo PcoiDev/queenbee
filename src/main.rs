@@ -21,8 +21,6 @@
 //! - `light`       : keeps a bee session down to Roblox and its macro
 //! - `lowram`      : Roblox at its lowest graphics for "Low RAM" bees
 //! - `live`        : the small live picture of a bee's screen
-//! - `natro`, `ini`: each bee's Natro copy (fixed for several sessions) and
-//!   live editing of its settings
 //! - `revolution`  : copying Revolution Macro settings between your PC,
 //!   the bees and saved exports
 //! - `credentials` : Windows passwords in the Credential Manager
@@ -43,12 +41,10 @@ mod app;
 mod config;
 mod credentials;
 mod hotkey;
-mod ini;
 mod jobs;
 mod light;
 mod live;
 mod lowram;
-mod natro;
 mod rdp;
 mod rdpwrapkit;
 mod registry;
