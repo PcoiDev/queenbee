@@ -242,7 +242,7 @@ export global App {
     in-out property <string> nb-password; // its password, existing account only
     in-out property <string> nb-roblox; // Roblox username, optional
     in-out property <int> nb-macro; // 0 Natro, 1 Revolution
-    in-out property <int> nb-res; // index of 1280x720, 1366x768 or 1600x900
+    in-out property <int> nb-res; // index in resolutions
     in-out property <int> nb-memory: 6144; // limit in MB, 0 for none
     in property <string> nb-error; // why creating the bee failed
     in property <string> del-user; // bee to delete
@@ -1442,10 +1442,10 @@ component NewBeeDialog inherits DialogFrame {
     }
     Field {
         label: "Resolution";
-        Segmented {
-            items: ["1280x720", "1366x768", "1600x900"];
-            current: App.nb-res;
-            picked(i) => { App.nb-res = i; }
+        ComboBox {
+            width: 150px;
+            model: App.resolutions;
+            current-index <=> App.nb-res;
         }
     }
     Field {

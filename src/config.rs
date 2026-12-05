@@ -192,8 +192,7 @@ impl MacroKind {
     }
 }
 
-/// Resolutions offered in the interface, as (width, height) in pixels. The
-/// first one is the size of a new bee.
+/// Resolutions offered in the interface, as (width, height) in pixels.
 pub const RESOLUTIONS: [(u32, u32); 5] = [
     (1280, 720),
     (1366, 768),
@@ -212,14 +211,21 @@ fn default_fps_cap() -> u32 {
     30
 }
 
+/// DEFAULT_RESOLUTION is the session size of a new bee, in pixels. It is
+/// the size both macros are made for, and Revolution's own default
+/// (`virtualMonitorResolution`). At 1280x720 the Roblox window came out
+/// larger than the screen and its size changed between runs, so Revolution
+/// found its interface at the wrong height and clicked in the wrong places.
+pub const DEFAULT_RESOLUTION: (u32, u32) = (1920, 1080);
+
 /// Default session width in pixels, for new bees and missing keys.
 fn default_width() -> u32 {
-    1280
+    DEFAULT_RESOLUTION.0
 }
 
 /// Default session height in pixels, for new bees and missing keys.
 fn default_height() -> u32 {
-    720
+    DEFAULT_RESOLUTION.1
 }
 
 // Memory limits of a bee, in MB. The app passes both to the interface, and
@@ -243,7 +249,7 @@ fn default_true() -> bool {
 }
 
 impl Bee {
-    /// A new bee with default settings: 1280x720, macro started at logon,
+    /// A new bee with default settings: 1920x1080, macro started at logon,
     /// default memory limit, Natro Macro. `managed` starts `false`; the
     /// caller sets it for an account Queenbee creates.
     pub fn new(windows_user: String, host: Ipv4Addr) -> Self {
@@ -433,7 +439,7 @@ mod tests {
         )
         .unwrap();
         let bee = &config.bees[0];
-        assert_eq!(bee.width, 1280);
+        assert_eq!(bee.width, 1920);
         assert_eq!(bee.memory_limit_mb, DEFAULT_MEMORY_LIMIT_MB);
         assert_eq!(bee.fps_cap, 30);
         assert!(bee.start_macro);
