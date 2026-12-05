@@ -1203,7 +1203,8 @@ impl QueenbeeApp {
     }
 
     /// Opens the New bee dialog with suggested values: the next free "botN"
-    /// name, the first resolution and the default memory limit.
+    /// name, 1920x1080 (`config::DEFAULT_RESOLUTION`) and the default
+    /// memory limit.
     fn open_new_bee(&mut self) {
         let general = &self.config.general;
         // Suggest the macro that is set up.
@@ -1218,8 +1219,8 @@ impl QueenbeeApp {
             password: Zeroizing::new(String::new()),
             roblox: String::new(),
             macro_kind,
-            width: RESOLUTIONS[0].0,
-            height: RESOLUTIONS[0].1,
+            width: config::DEFAULT_RESOLUTION.0,
+            height: config::DEFAULT_RESOLUTION.1,
             memory_limit_mb: config::DEFAULT_MEMORY_LIMIT_MB,
             error: None,
         }));
