@@ -11,7 +11,7 @@
 //! │ page of the selected tab                              │
 //! │   Macro page: sections on the left, bee picker right  │
 //! ├───────────────────────────────────────────────────────┤
-//! │ ▶ Start all F1  ⏸ Pause all F2  ■ Stop all F3   2 of 3 │
+//! │ ▶ Start all  ⏸ Pause all  ■ Stop all   2 of 3 │
 //! └───────────────────────────────────────────────────────┘
 //! ```
 //! - Hive: running bees and memory at a glance, then every bee with an

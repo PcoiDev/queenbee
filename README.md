@@ -5,7 +5,7 @@ Queenbee runs your Bee Swarm Simulator macros (Revolution Macro) on alt accounts
 ## Features
 
 - **New bee in one click.** Queenbee creates a hidden Windows account for the bee, with a random password kept in the Windows Credential Manager. You can also use an account you already have, and rename a bee later along with its account.
-- **Start all, Pause all, Stop all** (F1, F2, F3), or a switch per bee. Session windows open minimized, never take the focus from your game, and stay out of the taskbar.
+- **Start all, Pause all, Stop all**, or a switch per bee. Session windows open minimized, never take the focus from your game, and stay out of the taskbar.
 - **No clicks needed.** Queenbee answers Windows' "Unknown remote connection" warning by itself, so the bees start while you play.
 - **One macro per bee.** Each bee runs its own copy of Revolution Macro, with its own settings.
 - **Copy Revolution settings** between your PC, your bees and saved exports: presets, movement profiles, app settings, hotbar, accounts.
