@@ -1,7 +1,9 @@
-//! "Low RAM" mode of a bee: Roblox at its lowest graphics, so it keeps less
-//! in memory. Applied by the agent (as the bee, in its session) when the
-//! session opens, before Roblox starts: Roblox reads these files at start
-//! and writes its own settings back when it closes.
+//! lowram.rs edits the Roblox files of the current account for a bee's
+//! "Low RAM" mode: Roblox at its lowest graphics, so it keeps less in
+//! memory. The agent calls it (as the bee, in its session) when the session
+//! opens, before Roblox starts: Roblox reads these files at start and writes
+//! its own settings back when it closes, so a change made while it runs
+//! would be lost. Two kinds of file are changed:
 //!
 //! 1. `%LOCALAPPDATA%\Roblox\GlobalBasicSettings_*.xml`: the in-game
 //!    "Graphics quality" set to 1 (the lowest), not automatic;
@@ -9,13 +11,15 @@
 //!    RobloxPlayerBeta.exe: lowest textures, no anti-aliasing. Roblox only
 //!    accepts a short list of such settings and ignores the others.
 //!
-//! The other half of the mode is in the agent: every minute, the bee's
-//! programs give back the memory they don't use right now
+//! Turning the mode off removes the client settings of point 2 but leaves
+//! the graphics quality of point 1 where it is. The other half of the mode is in the agent: every minute, the
+//! bee's programs give back the memory they don't use right now
 //! (`jobs::BeeJob::trim_memory`).
 
 use std::path::{Path, PathBuf};
 
-/// Roblox client settings set in low RAM mode: name and value.
+/// CLIENT_FLAGS lists the Roblox client settings (name, value) that low RAM
+/// mode adds to `ClientAppSettings.json`, and removes again when it is off.
 const CLIENT_FLAGS: [(&str, &str); 4] = [
     // Textures at their lowest resolution: the biggest part of the memory.
     ("DFFlagTextureQualityOverrideEnabled", "True"),
@@ -26,8 +30,14 @@ const CLIENT_FLAGS: [(&str, &str); 4] = [
     ("DFIntDebugFRMQualityLevelOverride", "1"),
 ];
 
-/// Turns low RAM mode on or off for this account. Roblox must be closed.
-/// Never fails: returns a short summary for the agent's status.
+/// apply turns low RAM mode on or off for the account running this process.
+/// Roblox must be closed, otherwise it writes its own settings back over
+/// these when it exits.
+///
+/// It never fails: files that cannot be read or written are skipped. It
+/// returns a short summary for the agent's status message, or an empty
+/// string when nothing changed (or `%LOCALAPPDATA%` is not set), so the
+/// agent keeps its previous message.
 pub fn apply(on: bool) -> String {
     let Some(roblox) = roblox_dir() else {
         return String::new();
@@ -48,13 +58,16 @@ pub fn apply(on: bool) -> String {
     }
 }
 
+/// roblox_dir returns `%LOCALAPPDATA%\Roblox`, or `None` when the variable
+/// is not set.
 fn roblox_dir() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")?;
     Some(Path::new(&local).join("Roblox"))
 }
 
-/// The game's own settings files (`GlobalBasicSettings_13.xml`…; not
-/// Roblox Studio's).
+/// basic_settings_files lists the game's own settings files
+/// (`GlobalBasicSettings_13.xml`…), leaving out Roblox Studio's. An
+/// unreadable or missing Roblox folder gives an empty list.
 fn basic_settings_files(roblox: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(roblox)
         .map(|entries| {
@@ -75,7 +88,9 @@ fn basic_settings_files(roblox: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// `ClientSettings` folders of the installed Roblox versions.
+/// client_settings_dirs returns the `ClientSettings` folder of every
+/// installed version that holds RobloxPlayerBeta.exe. The folder itself may
+/// not exist yet; `set_client_flags` creates it when it writes.
 fn client_settings_dirs(roblox: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(roblox.join("Versions"))
         .map(|entries| {
@@ -89,9 +104,10 @@ fn client_settings_dirs(roblox: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// Sets "Graphics quality" to 1 in a GlobalBasicSettings file. Only values
-/// that are already in the file are changed (Roblox writes them all).
-/// Returns `true` if the file changed.
+/// lowest_graphics sets "Graphics quality" to 1 in a GlobalBasicSettings
+/// file and turns off its maximum quality. Only values that are already in
+/// the file are changed (Roblox writes them all). Returns `true` if the file
+/// was rewritten; an unreadable or unwritable file gives `false`.
 fn lowest_graphics(file: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(file) else {
         return false;
@@ -104,7 +120,9 @@ fn lowest_graphics(file: &Path) -> bool {
     new != text && std::fs::write(file, new).is_ok()
 }
 
-/// In `<int name="GraphicsQualityLevel">5</int>`, replaces `5` by `value`.
+/// set_xml_value replaces the text of the first element whose `name`
+/// attribute is `name`: in `<int name="GraphicsQualityLevel">5</int>`, `5`
+/// becomes `value`. A name that is not in `text` leaves it unchanged.
 fn set_xml_value(text: &mut String, name: &str, value: &str) {
     let marker = format!("name=\"{name}\">");
     let Some(start) = text.find(&marker).map(|at| at + marker.len()) else {
@@ -115,8 +133,13 @@ fn set_xml_value(text: &mut String, name: &str, value: &str) {
     }
 }
 
-/// Adds (`on`) or removes our settings in `dir\ClientAppSettings.json`,
-/// keeping any other setting it has. Returns `true` if the file changed.
+/// set_client_flags adds (`on`) or removes the `CLIENT_FLAGS` settings in
+/// `dir\ClientAppSettings.json`, keeping any other setting it has. Returns
+/// `true` if the file was written.
+///
+/// A file that is not a valid JSON object counts as empty, so it is
+/// replaced by Queenbee's settings alone (or by `{}` when turning off). No
+/// file is created when turning off and there was none.
 fn set_client_flags(dir: &Path, on: bool) -> bool {
     let path = dir.join("ClientAppSettings.json");
     let before = std::fs::read_to_string(&path).ok();
@@ -144,6 +167,9 @@ fn set_client_flags(dir: &Path, on: bool) -> bool {
 mod tests {
     use super::*;
 
+    /// graphics_level_is_replaced edits a small GlobalBasicSettings sample
+    /// with an `int` and a `token` element. Both values become 1 whatever
+    /// the element type, and a missing name leaves the text unchanged.
     #[test]
     fn graphics_level_is_replaced() {
         let mut text = r#"<Properties><int name="GraphicsQualityLevel">7</int><token name="SavedQualityLevel">0</token></Properties>"#.to_owned();
@@ -156,6 +182,10 @@ mod tests {
         );
     }
 
+    /// client_flags_are_added_then_removed_keeping_others turns the flags on
+    /// twice and then off in a temporary folder whose file already holds a
+    /// setting of its own. The second call must report no change, and the
+    /// player's own setting must survive both directions.
     #[test]
     fn client_flags_are_added_then_removed_keeping_others() {
         let dir = std::env::temp_dir().join(format!("queenbee-lowram-{}", std::process::id()));

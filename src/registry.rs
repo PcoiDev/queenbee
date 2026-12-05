@@ -1,4 +1,9 @@
-//! Small helpers to read and write Windows registry values.
+//! registry.rs reads and writes single Windows registry values for the rest
+//! of Queenbee: RDPWrapKit detection, the Remote Desktop client settings, the
+//! admin tasks and the light session. Each helper wraps one Win32 registry
+//! call in a safe function. Reads answer `None` (or an empty list) for both
+//! "missing" and "unreadable", because every caller handles the two the
+//! same way.
 
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
@@ -8,8 +13,10 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::HSTRING;
 
-/// Reads a text value (REG_SZ or REG_EXPAND_SZ). `None` if it doesn't exist.
-/// `%SystemRoot%`-style variables are returned as-is (not expanded).
+/// read_string reads a text value (REG_SZ or REG_EXPAND_SZ) under
+/// `root\subkey`. It returns `None` when the value is missing, empty,
+/// unreadable or of another type. `%SystemRoot%`-style variables are
+/// returned as-is (not expanded), and the text stops at the first 0.
 pub fn read_string(root: HKEY, subkey: &str, value: &str) -> Option<String> {
     let (subkey, value) = (HSTRING::from(subkey), HSTRING::from(value));
     let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
@@ -44,7 +51,9 @@ pub fn read_string(root: HKEY, subkey: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
-/// Reads a number (REG_DWORD). `None` if it doesn't exist.
+/// read_dword reads a 32-bit number (REG_DWORD) under `root\subkey`.
+/// It returns `None` when the value is missing, unreadable or of another
+/// type, so callers can tell "never set" apart from a stored 0.
 pub fn read_dword(root: HKEY, subkey: &str, value: &str) -> Option<u32> {
     let (subkey, value) = (HSTRING::from(subkey), HSTRING::from(value));
     let mut data = 0u32;
@@ -64,8 +73,10 @@ pub fn read_dword(root: HKEY, subkey: &str, value: &str) -> Option<u32> {
     (status == ERROR_SUCCESS).then_some(data)
 }
 
-/// Writes a number (REG_DWORD), creating the key if needed. Only works
-/// without admin rights under `HKEY_CURRENT_USER`.
+/// write_dword writes a 32-bit number (REG_DWORD), creating the key if
+/// needed and replacing any value of the same name. Without admin rights it
+/// only works under `HKEY_CURRENT_USER`; elsewhere it returns the access
+/// error, which several callers ignore on purpose.
 pub fn write_dword(root: HKEY, subkey: &str, value: &str, data: u32) -> windows::core::Result<()> {
     let (subkey, value) = (HSTRING::from(subkey), HSTRING::from(value));
     // SAFETY: `data` is 4 bytes and lives during the call.
@@ -82,7 +93,9 @@ pub fn write_dword(root: HKEY, subkey: &str, value: &str, data: u32) -> windows:
     .ok()
 }
 
-/// Reads raw bytes (REG_BINARY). `None` if it doesn't exist.
+/// read_binary reads raw bytes (REG_BINARY) under `root\subkey`. It returns
+/// `None` when the value is missing, empty, unreadable or of another type;
+/// the bytes are cut to the size Windows reports on the second read.
 pub fn read_binary(root: HKEY, subkey: &str, value: &str) -> Option<Vec<u8>> {
     let (subkey, value) = (HSTRING::from(subkey), HSTRING::from(value));
     let mut size = 0u32;
@@ -116,7 +129,9 @@ pub fn read_binary(root: HKEY, subkey: &str, value: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// Names of the values of a key (empty if the key doesn't exist).
+/// value_names lists the names of the values stored directly in
+/// `root\subkey`, in Windows' enumeration order. It returns an empty list
+/// when the key is missing or cannot be opened for reading.
 pub fn value_names(root: HKEY, subkey: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut key = HKEY::default();
@@ -147,7 +162,9 @@ pub fn value_names(root: HKEY, subkey: &str) -> Vec<String> {
                 None,
             );
             if status != ERROR_SUCCESS {
-                break; // ERROR_NO_MORE_ITEMS: done
+                // ERROR_NO_MORE_ITEMS ends the list. Any other error also
+                // stops here and keeps the names read so far.
+                break;
             }
             names.push(String::from_utf16_lossy(&buffer[..len as usize]));
         }
@@ -156,7 +173,9 @@ pub fn value_names(root: HKEY, subkey: &str) -> Vec<String> {
     names
 }
 
-/// Deletes a value. Only works without admin rights under `HKEY_CURRENT_USER`.
+/// delete_value deletes one value under `root\subkey` and returns Windows'
+/// error when it is missing or access is refused. Without admin rights it
+/// only works under `HKEY_CURRENT_USER`.
 pub fn delete_value(root: HKEY, subkey: &str, value: &str) -> windows::core::Result<()> {
     // SAFETY: valid strings during the call.
     unsafe { RegDeleteKeyValueW(root, &HSTRING::from(subkey), &HSTRING::from(value)) }.ok()

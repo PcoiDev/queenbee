@@ -1,5 +1,9 @@
-//! Windows sessions on this PC (what `qwinsta` shows): which account has a
-//! session open, and is someone connected to it?
+//! sessions.rs lists the Windows sessions open on this PC (what `qwinsta`
+//! shows) and tells, for each account, whether a Remote Desktop window is
+//! connected to its session. The window polls it every 2 seconds to show
+//! each bee's state, and `admin.rs` uses it to refuse renaming a signed-in
+//! account and to sign a session out before deleting its account. Sessions
+//! without a signed-in user (listeners, an empty console) are left out.
 
 use std::collections::HashMap;
 
@@ -9,7 +13,7 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::core::PWSTR;
 
-/// State of a bee's Windows session.
+/// SessionState tells whether a bee's open Windows session is on screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
     /// Open and shown in a Remote Desktop window: the macro can see the game.
@@ -19,13 +23,17 @@ pub enum SessionState {
     Disconnected,
 }
 
+/// Session is one open Windows session that belongs to a signed-in account.
 #[derive(Debug, Clone, Copy)]
 pub struct Session {
-    pub id: u32,
-    pub state: SessionState,
+    pub id: u32,             // Windows session id (as in `qwinsta`)
+    pub state: SessionState, // connected to a window or not
 }
 
-/// Open sessions, by account name in lowercase.
+/// list returns the open sessions, keyed by account name in lowercase, so
+/// callers look a bee up with its lowercased Windows user name. When Windows
+/// refuses to enumerate the sessions, the map is empty, the same answer as
+/// "no bee session open".
 pub fn list() -> HashMap<String, Session> {
     let mut sessions = HashMap::new();
     let mut infos: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
@@ -64,6 +72,8 @@ pub fn list() -> HashMap<String, Session> {
             )
             .is_ok()
             {
+                // The name is copied into a Rust String first, then Windows'
+                // buffer is freed right away, so no buffer leaks per session.
                 let user = name.to_string().unwrap_or_default().to_lowercase();
                 WTSFreeMemory(name.0.cast());
                 if !user.is_empty() {

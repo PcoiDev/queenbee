@@ -1,7 +1,11 @@
-# When a release is published on GitHub: builds Queenbee, makes the setup
-# (Inno Setup, installer/queenbee.iss) and attaches it to the release.
-# Can also be run by hand (Actions tab): the setup is then kept as an
-# artifact of the run.
+# release.yml builds the Queenbee setup when a release is published on
+# GitHub and attaches it to that release. It runs the tests, builds
+# queenbee.exe in release mode, then has Inno Setup turn
+# installer/queenbee.iss into Queenbee-Setup-<version>.exe.
+#
+# It can also be started by hand from the Actions tab to try the setup
+# without publishing anything. That run has no release to attach to, so it
+# keeps the setup as a downloadable artifact of the run instead.
 name: Release
 
 on:
@@ -9,8 +13,9 @@ on:
     types: [published]
   workflow_dispatch:
 
+# Uploading a file to a release needs write access to the repository.
 permissions:
-  contents: write # to attach the setup to the release
+  contents: write
 
 jobs:
   setup:
@@ -20,15 +25,19 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      # Keeps the compiled dependencies between runs.
       - uses: Swatinem/rust-cache@v2
 
+      # A release whose tests fail gets no setup.
       - name: Test
         run: cargo test --release
 
       - name: Build
         run: cargo build --release
 
-      # "v1.2.0" -> "1.2.0"; a run by hand gets "0.0.0-dev".
+      # The version written into the setup: the release tag without its
+      # leading "v" ("v1.2.0" gives "1.2.0"). A run by hand has no tag and
+      # gets "0.0.0-dev".
       - name: Version
         id: version
         shell: pwsh
@@ -37,6 +46,9 @@ jobs:
           if (-not $tag) { $tag = "0.0.0-dev" }
           "value=$($tag.TrimStart('v'))" >> $env:GITHUB_OUTPUT
 
+      # Uses Inno Setup when the runner already has it, and installs it with
+      # Chocolatey otherwise. A failed compile fails the run instead of
+      # going on without a setup.
       - name: Make the setup
         shell: pwsh
         run: |
@@ -48,6 +60,8 @@ jobs:
           & $iscc "/DAppVersion=${{ steps.version.outputs.value }}" installer\queenbee.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # --clobber replaces a setup with the same name, so the run can be
+      # repeated on the same release.
       - name: Attach it to the release
         if: github.event_name == 'release'
         shell: pwsh

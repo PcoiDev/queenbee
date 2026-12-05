@@ -1,5 +1,6 @@
-//! Revolution Macro settings: reading them, and copying them between your
-//! PC, the bees and saved exports.
+//! revolution.rs reads Revolution Macro's settings and copies them between
+//! your PC, the bees and saved exports, and prepares each bee's own copy of
+//! RevolutionMacro.exe.
 //!
 //! Where Revolution Macro keeps its settings:
 //! ```text
@@ -28,6 +29,16 @@
 //! `parts.toml`, which says what to apply). The agent applies it with
 //! Revolution closed (otherwise Revolution would write its own settings
 //! back over them), right away if the session is open, or when it opens.
+//! `parts.toml` is written last, so a package without it is unfinished and
+//! is never applied.
+//!
+//! A copy merges instead of replacing, so a bee keeps what you did not tick:
+//! presets are matched by name, the other parts of the YAML are replaced
+//! key by key, and a target that has no settings yet starts from the
+//! source's. Each preset's movement profile is a full path into one
+//! account's `%APPDATA%`, which means nothing on another account, so every
+//! copy rewrites those paths to the same file names in the target's
+//! profiles folder.
 
 use std::path::{Path, PathBuf};
 
@@ -37,21 +48,27 @@ use serde_yaml_ng::{Mapping, Value};
 
 use crate::shared;
 
+/// Revolution's program name, used to find it running on your PC and to
+/// name each bee's own copy.
 pub const EXE_NAME: &str = "RevolutionMacro.exe";
+// Names of Revolution's settings files inside a `settings` folder; the
+// layout above says what each one holds.
 const SETTINGS: &str = "settings.yaml";
 const STATE: &str = "state.yaml";
 const ACCOUNTS: &str = "accounts.yaml";
 const PLANTERS: &str = "planters.yaml";
 /// Settings files that are copied (not analytics nor statistics).
 const FILES: [&str; 4] = [SETTINGS, STATE, ACCOUNTS, PLANTERS];
-/// In a package: what to apply.
+/// The file of a package that says which `Parts` to apply; its presence
+/// marks the package as complete.
 const PARTS_FILE: &str = "parts.toml";
 
 // ---------------------------------------------------------------------------
 // Where settings are
 // ---------------------------------------------------------------------------
 
-/// A set of Revolution settings: its settings folder and its profiles folder.
+/// Location is one set of Revolution settings: its settings folder and its
+/// profiles folder, which for a real Revolution live in different places.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Location {
     /// Folder with the `.yaml` files.
@@ -61,7 +78,8 @@ pub struct Location {
 }
 
 impl Location {
-    /// Both folders inside `dir`, as in a package or a saved export.
+    /// Returns the two folders inside `dir`, as in a package, a saved
+    /// export or a bee's Revolution folder.
     fn inside(dir: &Path) -> Self {
         Self {
             settings: dir.join("settings"),
@@ -69,29 +87,32 @@ impl Location {
         }
     }
 
-    /// Is there anything to copy?
+    /// Reports whether the location holds settings to copy: a
+    /// settings.yaml, the one file every set of settings has.
     pub fn exists(&self) -> bool {
         self.settings.join(SETTINGS).is_file()
     }
 }
 
-/// Folder of a bee's own Revolution Macro.
+/// Returns the folder of a bee's own Revolution Macro.
 pub fn bee_folder(user: &str) -> PathBuf {
     shared::bee_dir(user).join("Revolution")
 }
 
-/// The bee's own RevolutionMacro.exe.
+/// Returns the path of the bee's own RevolutionMacro.exe.
 pub fn bee_exe(user: &str) -> PathBuf {
     bee_folder(user).join(EXE_NAME)
 }
 
-/// A bee's settings, as Queenbee sees them (profiles: the agent's mirror).
+/// Returns a bee's settings as Queenbee can reach them; the profiles are
+/// the agent's mirror, up to a minute old, not the bee's real folder.
 pub fn bee_location(user: &str) -> Location {
     Location::inside(&bee_folder(user))
 }
 
-/// Your own Revolution Macro: the settings next to the exe you chose in
-/// Settings, and the profiles of your account.
+/// Returns your own Revolution Macro's settings: the `settings` folder next
+/// to the exe you chose in Settings, and the profiles of your account. A
+/// missing `APPDATA` gives a relative profiles path.
 pub fn pc_location(exe: &Path) -> Location {
     let appdata = std::env::var_os("APPDATA").unwrap_or_default();
     Location {
@@ -100,23 +121,26 @@ pub fn pc_location(exe: &Path) -> Location {
     }
 }
 
-/// `%APPDATA%\RevolutionMacro\profiles` of the account whose `%APPDATA%` is
-/// `appdata`.
+/// Returns `%APPDATA%\RevolutionMacro\profiles` of the account whose
+/// `%APPDATA%` is `appdata`.
 pub fn appdata_profiles(appdata: &Path) -> PathBuf {
     appdata.join(r"RevolutionMacro\profiles")
 }
 
-/// Saved exports: `Drop\Revolution settings\<name>\`, so the bees can
-/// reach them too.
+/// Returns the folder of saved exports, `Drop\Revolution settings`, one
+/// folder per export, in the Drop folder so the bees can reach them too.
 pub fn exports_dir() -> PathBuf {
     shared::drop_dir().join("Revolution settings")
 }
 
+/// Returns the location of the saved export `name`, which may not exist.
 pub fn export_location(name: &str) -> Location {
     Location::inside(&exports_dir().join(name))
 }
 
-/// Names of the saved exports, sorted.
+/// Returns the names of the saved exports, sorted without regard to case.
+/// Folders without a settings.yaml (an unfinished export) are left out, and
+/// a missing exports folder gives an empty list.
 pub fn saved_exports() -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(exports_dir())
         .map(|entries| {
@@ -131,20 +155,27 @@ pub fn saved_exports() -> Vec<String> {
     names
 }
 
-/// A name usable as a folder: letters, digits, spaces, `-` and `_` only.
+/// Turns a typed export name into one usable as a folder: letters, digits,
+/// spaces, `-` and `_` only, trimmed and cut to 40 characters. Removing `\`
+/// and `.` also keeps the export inside the exports folder; the result may
+/// be empty, which `save_export` refuses.
 pub fn clean_export_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
         .collect();
+    // Names are cut at 40 characters: two names that only differ after
+    // that are the same export, and saving one replaces the other.
     cleaned.trim().chars().take(40).collect()
 }
 
+/// Returns the folder where a package for the bee waits to be applied.
 fn incoming_dir(user: &str) -> PathBuf {
     bee_folder(user).join("incoming")
 }
 
-/// Settings sent to the bee and not applied yet (bee off).
+/// Reports whether a complete package waits for the bee: settings were
+/// sent while it was off, or its agent could not apply them yet.
 pub fn pending(user: &str) -> bool {
     incoming_dir(user).join(PARTS_FILE).is_file()
 }
@@ -153,7 +184,9 @@ pub fn pending(user: &str) -> bool {
 // What to copy
 // ---------------------------------------------------------------------------
 
-/// The parts of the settings that can be copied.
+/// Parts says which parts of the settings a copy takes, as ticked in the
+/// copy window; a package stores it in `parts.toml`. Parts missing from that
+/// file take the value of `Parts::default`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Parts {
@@ -171,6 +204,8 @@ pub struct Parts {
 }
 
 impl Default for Parts {
+    /// Returns every part but the accounts, which hold your Roblox accounts
+    /// and private servers and so are copied only when ticked.
     fn default() -> Self {
         Self {
             presets: true,
@@ -183,6 +218,7 @@ impl Default for Parts {
 }
 
 impl Parts {
+    /// Reports whether at least one part is ticked; a copy needs one.
     pub fn any(self) -> bool {
         self.presets || self.app || self.hotbar || self.accounts || self.profiles
     }
@@ -192,26 +228,31 @@ impl Parts {
 // Reading: what a set of settings holds
 // ---------------------------------------------------------------------------
 
-/// One preset, as the copy window shows it.
+/// PresetInfo is one preset as the window lists it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PresetInfo {
-    pub name: String,
+    pub name: String, // as Revolution shows it
     /// "AI · blue hive · movement: FiveAiGatherPineTree".
     pub details: String,
 }
 
-/// What a set of settings holds.
+/// Summary is what a set of settings holds, as the Macro page and the copy
+/// window describe it. Parts whose file is missing or unreadable show as
+/// empty or zero.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Summary {
-    pub presets: Vec<PresetInfo>,
-    pub default_preset: String,
+    pub presets: Vec<PresetInfo>, // in the file's order
+    pub default_preset: String,   // name; empty when unknown
     /// Profile names (file names without `.movement.json`).
     pub profiles: Vec<String>,
-    pub accounts: usize,
-    pub servers: usize,
+    pub accounts: usize, // Roblox accounts in accounts.yaml
+    pub servers: usize,  // private servers in accounts.yaml
 }
 
-/// Reads what `location` holds. Fails if it has no settings.yaml.
+/// Reads what `location` holds. It fails when settings.yaml is missing,
+/// unreadable or not valid YAML. A bad state.yaml or accounts.yaml only
+/// leaves the default preset unknown or the counts at zero, so one damaged
+/// file never hides the presets.
 pub fn summary(location: &Location) -> anyhow::Result<Summary> {
     let settings = read_yaml(&location.settings.join(SETTINGS))?
         .with_context(|| format!("no Revolution settings in {}", location.settings.display()))?;
@@ -245,6 +286,9 @@ pub fn summary(location: &Location) -> anyhow::Result<Summary> {
     })
 }
 
+/// Describes one preset from settings.yaml for the window: its AI hive
+/// color, its movement profile when enabled, and its AI modes, joined with
+/// " · ". A preset without AI settings gets empty details.
 fn preset_info(preset: &Value) -> PresetInfo {
     let text = |value: Option<&Value>| value.and_then(Value::as_str).unwrap_or_default().to_owned();
     let ai = preset.get("gather").and_then(|gather| gather.get("ai"));
@@ -281,20 +325,24 @@ fn preset_info(preset: &Value) -> PresetInfo {
     }
 }
 
-/// "FiveAiGatherPineTree" for `…\FiveAiGatherPineTree.movement.json`.
+/// Returns a profile's name from its path, "FiveAiGatherPineTree" for
+/// `…\FiveAiGatherPineTree.movement.json`, or `None` for another file.
 fn profile_name(path: &Path) -> Option<String> {
     let name = file_name(&path.to_string_lossy())?;
     let name = name.strip_suffix(".movement.json")?;
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-/// Last part of a Windows or Unix path written as text.
+/// Returns the last part of a Windows or Unix path written as text. The
+/// paths come from another account's YAML, which may use either separator,
+/// so `Path` (which follows this PC's rules) is not used.
 fn file_name(path: &str) -> Option<String> {
     let name = path.rsplit(['\\', '/']).next()?;
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-/// The `.movement.json` files of a profiles folder.
+/// Returns the `.movement.json` files of a profiles folder, sorted; a
+/// missing or unreadable folder gives none.
 fn profile_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|entries| {
@@ -319,10 +367,20 @@ fn profile_files(dir: &Path) -> Vec<PathBuf> {
 // ---------------------------------------------------------------------------
 
 /// Copies the chosen `parts` of `from` into `to`. `to.profiles` is also
-/// where the presets will look for their movement profiles.
+/// where the presets will look for their movement profiles, so it must be
+/// the profiles folder of the account that runs `to`'s Revolution.
 ///
-/// Settings are merged, not replaced: presets with the same name are
-/// replaced, the others kept. Revolution Macro must be closed for `to`.
+/// Settings are merged: presets with the same name are replaced and the
+/// target's other presets kept, the app settings are replaced key by key,
+/// and the hotbar replaces each account's state. A target with no
+/// settings.yaml or state.yaml starts from the source's, whatever is ticked.
+/// The movement paths are rewritten even when the profiles are not copied,
+/// so they point where the target's own profiles are.
+///
+/// Revolution Macro must be closed for `to`, or it writes its own settings
+/// back over the copy. The files are written one after the other, so a
+/// failure midway leaves the ones already written; running the copy again
+/// gives the same result, since every step replaces what it writes.
 pub fn apply(from: &Location, to: &Location, parts: Parts) -> anyhow::Result<()> {
     let source = read_yaml(&from.settings.join(SETTINGS))?
         .with_context(|| format!("no Revolution settings in {}", from.settings.display()))?;
@@ -387,7 +445,9 @@ pub fn apply(from: &Location, to: &Location, parts: Parts) -> anyhow::Result<()>
     Ok(())
 }
 
-/// Everything of settings.yaml except the presets.
+/// Copies every top-level key of settings.yaml except the presets from
+/// `source` into `target`, replacing the target's value for each key. Keys
+/// only the target has stay.
 fn copy_app_settings(source: &Value, target: &mut Value) {
     let Some(source) = source.as_mapping() else {
         return;
@@ -399,8 +459,10 @@ fn copy_app_settings(source: &Value, target: &mut Value) {
     }
 }
 
-/// Puts the source presets into the target: same name = replaced, new
-/// name = added, the target's other presets stay.
+/// Puts the source presets into the target: a preset with the same name
+/// is replaced, a new name is added at the end, and the target's other
+/// presets stay in place. A target whose `presets` is not a list gets an
+/// empty one first.
 fn merge_presets(source: &Value, target: &mut Value) {
     let Some(incoming) = source.get("presets").and_then(Value::as_sequence) else {
         return;
@@ -421,8 +483,9 @@ fn merge_presets(source: &Value, target: &mut Value) {
     }
 }
 
-/// Makes every preset's movement profile point into `profiles` (same file
-/// name): a full path from another account means nothing here.
+/// Makes every preset's movement profile point into `profiles` with the
+/// same file name: a full path into another account's `%APPDATA%` means
+/// nothing here. Presets without a movement path are left as they are.
 fn point_profiles_to(settings: &mut Value, profiles: &Path) {
     let Some(list) = settings.get_mut("presets").and_then(Value::as_sequence_mut) else {
         return;
@@ -447,8 +510,9 @@ fn point_profiles_to(settings: &mut Value, profiles: &Path) {
     }
 }
 
-/// state.yaml of your PC places the window on your screen: a bee's screen
-/// is smaller, let Revolution place it.
+/// Removes the window position from a state.yaml. Your PC's position is
+/// for your screen and a bee's screen is smaller, so Revolution places the
+/// window itself.
 fn without_window_position(mut state: Value) -> Value {
     if let Some(map) = state.as_mapping_mut() {
         map.remove("positionX");
@@ -459,23 +523,38 @@ fn without_window_position(mut state: Value) -> Value {
 
 // ----- To a bee, to an export -----
 
-/// Sends settings to a bee: writes the package its agent applies.
-/// Replaces a package that was not applied yet.
+/// Sends settings to a bee by writing the package its agent applies: all
+/// of `from`'s files and profiles, plus the `parts` to apply. A package
+/// that was not applied yet is deleted first, so the newest one wins.
+///
+/// It fails when `from` holds no settings. The caller then tells the agent
+/// to apply the package, or leaves it for the next time the session opens.
+/// A failure midway leaves a package without `parts.toml`, which is never
+/// applied and is replaced by the next send.
 pub fn send_to_bee(from: &Location, user: &str, parts: Parts) -> anyhow::Result<()> {
     if !from.exists() {
         bail!("no Revolution settings in {}", from.settings.display());
     }
     let dir = incoming_dir(user);
+    // A missing folder is the usual case; a folder that can't be deleted
+    // shows up as a copy error just below.
     let _ = std::fs::remove_dir_all(&dir);
     copy_whole(from, &Location::inside(&dir))?;
-    // Written last: its presence means the package is complete.
+    // Written last: its presence means the package is complete, so an
+    // agent that looks while the files are still being copied finds no
+    // package instead of applying half of one.
     std::fs::write(dir.join(PARTS_FILE), toml::to_string(&parts)?)
         .with_context(|| format!("cannot write the package for {user}"))?;
     Ok(())
 }
 
-/// Saves all of `from` as an export named `name` (replacing one with the
-/// same name). What to apply is chosen when it is imported.
+/// Saves all of `from` as an export named `name`, replacing one with the
+/// same name. What to apply is chosen when it is imported. `name` must
+/// already be cleaned by `clean_export_name`; an empty one is refused.
+///
+/// Saving an export onto itself does nothing, since deleting the old export
+/// first would delete the source. A failure midway can leave the export
+/// unfinished; without its settings.yaml it is not listed.
 pub fn save_export(from: &Location, name: &str) -> anyhow::Result<()> {
     if name.is_empty() {
         bail!("give the export a name");
@@ -485,12 +564,16 @@ pub fn save_export(from: &Location, name: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     if let Some(dir) = to.settings.parent() {
+        // The old export goes first so no file of it survives in the new
+        // one; a new name has nothing to delete, so the error is ignored.
         let _ = std::fs::remove_dir_all(dir);
     }
     copy_whole(from, &to)
 }
 
-/// Copies the settings files and the profiles as they are.
+/// Copies the settings files and the profiles as they are, without
+/// merging or rewriting paths. Files `from` doesn't have are skipped, and
+/// files `to` already has are overwritten.
 fn copy_whole(from: &Location, to: &Location) -> anyhow::Result<()> {
     for name in FILES {
         copy_file(&from.settings.join(name), &to.settings.join(name))?;
@@ -505,8 +588,16 @@ fn copy_whole(from: &Location, to: &Location) -> anyhow::Result<()> {
 
 // ----- Bee side (the agent) -----
 
-/// Applies the package Queenbee sent, if there is one. `appdata` is the
-/// bee's `%APPDATA%`. Revolution must be closed. `Ok(true)` = applied.
+/// Applies the package Queenbee sent, if there is one, on the agent's side.
+/// `appdata` is the bee's `%APPDATA%`, where its profiles go. Revolution
+/// must be closed. Returns `Ok(true)` when a package was applied and
+/// `Ok(false)` when none waits.
+///
+/// The package is deleted only after it is applied. When applying fails, it
+/// stays and is tried again at the next order or session start; applying
+/// it twice gives the same result. An unreadable `parts.toml` applies the
+/// default parts. The profiles are mirrored again at once, so Queenbee
+/// shows the new ones without waiting for the next minute.
 pub fn apply_incoming(user: &str, appdata: &Path) -> anyhow::Result<bool> {
     let dir = incoming_dir(user);
     let Ok(text) = std::fs::read_to_string(dir.join(PARTS_FILE)) else {
@@ -524,7 +615,12 @@ pub fn apply_incoming(user: &str, appdata: &Path) -> anyhow::Result<bool> {
 }
 
 /// Copies the bee's profiles where Queenbee can read them
-/// (`Revolution\profiles`), so they can be copied elsewhere.
+/// (`Revolution\profiles`), so they can be copied elsewhere; the agent
+/// calls it about once a minute. The mirror follows the real folder:
+/// profiles deleted there are deleted here too.
+///
+/// Errors are ignored. A file that fails stays as it was until the next
+/// mirror, and Queenbee only shows a slightly older list meanwhile.
 pub fn mirror_profiles(user: &str, appdata: &Path) {
     let (from, to) = (appdata_profiles(appdata), bee_location(user).profiles);
     let wanted = profile_files(&from);
@@ -545,9 +641,11 @@ pub fn mirror_profiles(user: &str, appdata: &Path) {
 
 // ----- Preparing a bee -----
 
-/// Gives the bee its own RevolutionMacro.exe (copied again when yours is
-/// newer; Revolution may also update itself). Before, every bee shared one
-/// copy in `bin\`: its settings go to the bees that don't have their own.
+/// Gives the bee its own RevolutionMacro.exe, copied again when yours is
+/// newer; a copy that Revolution updated itself is kept. A bee set up when
+/// every bee shared one copy in `bin\` also gets those shared settings
+/// (see `adopt_shared_settings`). The bee's folder must already exist with
+/// its rights (`shared::prepare_bee` makes it first).
 pub fn prepare_bee(user: &str, source_exe: &Path) -> anyhow::Result<()> {
     shared::copy_if_newer(source_exe, &bee_exe(user))?;
     adopt_shared_settings(user)
@@ -555,7 +653,11 @@ pub fn prepare_bee(user: &str, source_exe: &Path) -> anyhow::Result<()> {
 
 /// Before each bee had its own copy, they all shared `bin\RevolutionMacro.exe`
 /// and so `bin\settings`: a bee without settings of its own gets a copy of
-/// those. Only once the bee's folder exists (it gives the bee its rights).
+/// those. A bee that has its own settings keeps them.
+///
+/// It does nothing until the bee's folder exists, because folders created
+/// inside it inherit the rights that let the bee write its settings; a
+/// `settings` folder made earlier would belong to you alone.
 pub fn adopt_shared_settings(user: &str) -> anyhow::Result<()> {
     let old = shared::bin_dir().join("settings");
     let settings = bee_location(user).settings;
@@ -572,7 +674,8 @@ pub fn adopt_shared_settings(user: &str) -> anyhow::Result<()> {
 
 // ----- Files -----
 
-/// Reads a YAML file; `None` if it doesn't exist.
+/// Reads a YAML file, or `None` if it doesn't exist. Any other read error
+/// and invalid YAML are errors naming the file.
 fn read_yaml(path: &Path) -> anyhow::Result<Option<Value>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -584,12 +687,15 @@ fn read_yaml(path: &Path) -> anyhow::Result<Option<Value>> {
     Ok(Some(value))
 }
 
+/// Writes `value` as YAML to `path`, replacing the file; the folder must
+/// already exist.
 fn write_yaml(path: &Path, value: &Value) -> anyhow::Result<()> {
     let text = serde_yaml_ng::to_string(value)?;
     std::fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))
 }
 
-/// Copies a file if it exists.
+/// Copies a file if it exists, creating the target's folder if needed. A
+/// missing source is not an error: a set of settings may lack a file.
 fn copy_file(from: &Path, to: &Path) -> anyhow::Result<()> {
     if !from.is_file() {
         return Ok(());
@@ -603,7 +709,8 @@ fn copy_file(from: &Path, to: &Path) -> anyhow::Result<()> {
 
 // ----- YAML helpers -----
 
-/// `value[key] = data` (makes `value` a mapping if it isn't one).
+/// Sets `value[key] = data`. A `value` that isn't a mapping is replaced by
+/// an empty one first, losing what it held.
 fn set(value: &mut Value, key: &str, data: Value) {
     if !value.is_mapping() {
         *value = Value::Mapping(Mapping::new());
@@ -613,7 +720,8 @@ fn set(value: &mut Value, key: &str, data: Value) {
     }
 }
 
-/// `value[key]`, created empty if missing.
+/// Returns `value[key]` for writing, created as an empty mapping when
+/// missing (and `value` made a mapping as `set` does).
 fn child<'a>(value: &'a mut Value, key: &str) -> &'a mut Value {
     if value.get(key).is_none() {
         set(value, key, Value::Mapping(Mapping::new()));
@@ -626,6 +734,10 @@ fn child<'a>(value: &'a mut Value, key: &str) -> &'a mut Value {
 mod tests {
     use super::*;
 
+    // Two settings.yaml files sharing a preset name ("Default"), each with
+    // a preset of its own and a different theme, so a test can tell which
+    // side each value came from. SOURCE has a movement path into another
+    // account's AppData.
     const SOURCE: &str = r#"
 presets:
   - name: Default
@@ -654,10 +766,12 @@ hotkeys:
   start: F1
 "#;
 
+    /// Parses YAML test text, panicking on invalid text.
     fn yaml(text: &str) -> Value {
         serde_yaml_ng::from_str(text).unwrap()
     }
 
+    /// Returns the preset names of a settings.yaml, in order.
     fn names(settings: &Value) -> Vec<&str> {
         settings["presets"]
             .as_sequence()
@@ -667,6 +781,9 @@ hotkeys:
             .collect()
     }
 
+    /// Merges the source presets into a target that shares one name. The
+    /// shared preset must take the source's content, the target's own
+    /// preset stay, the new one come last, and the app settings stay.
     #[test]
     fn presets_are_merged_by_name() {
         let mut target = yaml(TARGET);
@@ -680,6 +797,9 @@ hotkeys:
         assert_eq!(target["theme"].as_str(), Some("light"));
     }
 
+    /// Copies the app settings only. The source's theme must replace the
+    /// target's, a key only the target has must stay, and the target's
+    /// presets must be untouched.
     #[test]
     fn app_settings_keep_the_target_presets() {
         let mut target = yaml(TARGET);
@@ -689,6 +809,9 @@ hotkeys:
         assert_eq!(names(&target), ["Default", "Bee only"]);
     }
 
+    /// Rewrites a movement path from one account's AppData into a bee's
+    /// profiles folder. The file name must stay and only the folder change,
+    /// or the preset would lose its profile on the bee.
     #[test]
     fn movement_profiles_point_to_the_new_account() {
         let mut settings = yaml(SOURCE);
@@ -702,6 +825,9 @@ hotkeys:
         );
     }
 
+    /// Describes the two sample presets as the window lists them. It covers
+    /// the hive color, an enabled movement profile and an AI mode, joined
+    /// in that order.
     #[test]
     fn presets_are_described() {
         let settings = yaml(SOURCE);
@@ -713,11 +839,17 @@ hotkeys:
         assert_eq!(preset_info(&list[1]).details, "AI · red hive · ultra mode");
     }
 
+    /// Cleans a typed export name holding a path and a drive colon. The
+    /// result must be one plain folder name, so an export can never land
+    /// outside the exports folder.
     #[test]
     fn export_names_are_folder_safe() {
         assert_eq!(clean_export_name(r" My PC\..\x: 2 "), "My PCx 2");
     }
 
+    /// Copies real files into an empty target with the default parts, then
+    /// reads the target back. The default preset, the presets and the
+    /// profile must arrive, and the window position must not.
     #[test]
     fn whole_copy_round_trip() {
         let root = std::env::temp_dir().join(format!("queenbee-rev-test-{}", std::process::id()));
@@ -747,7 +879,9 @@ hotkeys:
 
 /// Copies real settings (`QUEENBEE_REV_SAMPLE` = a folder holding
 /// `settings\` and `profiles\`) into `QUEENBEE_REV_OUT`, to compare them by
-/// hand: `cargo test real_settings -- --ignored`.
+/// hand: `cargo test real_settings -- --ignored`. It checks real
+/// Revolution files that the samples above can't cover, and does nothing
+/// when either variable is missing.
 #[cfg(test)]
 #[test]
 #[ignore]
