@@ -20,7 +20,6 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
 use windows::Win32::Foundation::HWND;
 
 use crate::config::AlertSettings;

@@ -66,7 +66,7 @@ use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString,
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use zeroize::Zeroizing;
 
-use crate::alerts::{self, Fix, Kind};
+use crate::alerts::{self, DiscordAlert, Fix, Kind, Tone as AlertTone};
 use crate::config::{self, Bee, Config, RESOLUTIONS, ThemeChoice};
 use crate::rdp::Show;
 use crate::rdpwrapkit::{self, InstallEvent};
@@ -927,12 +927,12 @@ impl QueenbeeApp {
                 done.push(Instant::now());
                 self.apply_fix(fix, user);
                 action = Some(fix.doing().to_owned());
-                tone = Tone::Warning;
+                tone = AlertTone::Warning;
             } else {
                 action = Some(format!(
                     "Queenbee already fixed this session {MAX_FIXES} times in the last hour: it needs you."
                 ));
-                tone = Tone::Problem;
+                tone = AlertTone::Problem;
             }
         }
         self.send_alert(kind, &text, Some(user), action.as_deref(), tone);
@@ -968,8 +968,8 @@ impl QueenbeeApp {
     /// Sends one alert where System > Alerts says, if its kind is on: a
     /// Windows notification and the Discord webhook. Nothing waits: the
     /// webhook is posted on its own thread.
-    fn alert(&mut self, kind: Kind, text: &str, tone: Tone) {
-        self.send_alert(kind, text, None, None, tone);
+    fn alert(&mut self, kind: Kind, text: &str) {
+        self.send_alert(kind, text, None, None, kind.tone());
     }
 
     /// `alert` with everything an alert can carry: the session it is about
@@ -983,7 +983,7 @@ impl QueenbeeApp {
         text: &str,
         user: Option<&str>,
         action: Option<&str>,
-        tone: Tone,
+        tone: AlertTone,
     ) {
         let settings = &self.config.general.alerts;
         if !kind.enabled(settings) {
@@ -3344,11 +3344,18 @@ impl QueenbeeApp {
             let picture = pictured.as_deref().and_then(alerts::session_picture);
             let text = match &pictured {
                 Some(user) => format!(
-                    "**Test**\nAlerts from Queenbee show up like this, with a picture of {user} when it helps."
+                    "Alerts from Queenbee show up like this, with a picture of {user} when it helps."
                 ),
-                None => "**Test**\nAlerts from Queenbee show up like this.".to_owned(),
+                None => "Alerts from Queenbee show up like this.".to_owned(),
             };
-            match alerts::post_discord(&url, &text, picture.as_deref()) {
+            let alert = DiscordAlert {
+                title: "Test".to_owned(),
+                session: pictured.clone(),
+                text,
+                action: None,
+                tone: AlertTone::Good,
+            };
+            match alerts::post_discord(&url, &alert, picture.as_deref()) {
                 Ok(()) => TaskResult {
                     effect: Effect::None,
                     message: "Test alert sent to Discord.".into(),
