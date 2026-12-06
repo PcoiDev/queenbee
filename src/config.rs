@@ -256,7 +256,7 @@ pub struct Bee {
     /// Once the macro opened at startup has loaded, press its Start key so
     /// it gathers at once ("Start macro when opened"). Only used while
     /// `start_macro` is on.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default = "default_true")]
     pub start_gathering: bool,
     /// Legacy key of older files ("Open Bee Swarm"): read and ignored,
     /// never written back. Revolution opens the game itself.
@@ -374,7 +374,7 @@ impl Bee {
             width: default_width(),
             height: default_height(),
             start_macro: true,
-            start_gathering: false,
+            start_gathering: true,
             open_roblox: false,
             roblox: RobloxAccount::default(),
             memory_limit_mb: default_memory_limit(),
