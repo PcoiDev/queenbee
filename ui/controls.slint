@@ -73,6 +73,10 @@ export global Theme {
     // rest and under the mouse.
     out property <color> danger: dark ? #D13438 : #C42B1C; // button at rest
     out property <color> danger-hover: dark ? #DC5054 : #B12619; // under the mouse
+    // Muted amber fill of buttons that are optional but worth clicking (Fix),
+    // at rest and under the mouse: calmer than the red of danger.
+    out property <color> caution: dark ? #CC611D : #D8641C; // button at rest
+    out property <color> caution-hover: dark ? #D47537 : #C45916; // under the mouse
     // Tinted background of a bee's settings opened in the Hive, also used for
     // the copy window's preset list.
     out property <color> inset: dark ? #FFFFFF08 : #00000006;
@@ -242,6 +246,7 @@ export component Btn {
     in property <string> glyph; // optional icon before the text; "" shows none
     in property <bool> primary; // accent fill, the main action
     in property <bool> danger; // red fill, wins over primary
+    in property <bool> caution; // amber fill: optional, but worth doing; danger and primary win
     in property <bool> enabled: true; // false grays it, ignores clicks
     // clicked runs when the enabled button is clicked or activated by a screen
     // reader.
@@ -262,8 +267,10 @@ export component Btn {
             ? (!root.enabled ? Theme.accent-disabled : touch.pressed ? Theme.danger.transparentize(0.2) : touch.has-hover ? Theme.danger-hover : Theme.danger)
             : root.primary
             ? (!root.enabled ? Theme.accent-disabled : touch.pressed ? Theme.accent.transparentize(0.2) : touch.has-hover ? Theme.accent-hover : Theme.accent)
+            : root.caution
+            ? (!root.enabled ? Theme.accent-disabled : touch.pressed ? Theme.caution.transparentize(0.2) : touch.has-hover ? Theme.caution-hover : Theme.caution)
             : (!root.enabled ? Theme.subtle-pressed : touch.pressed ? Theme.control-pressed : touch.has-hover ? Theme.control-hover : Theme.control);
-        border-width: root.primary || root.danger ? 0 : 1px;
+        border-width: root.primary || root.danger || root.caution ? 0 : 1px;
         border-color: Theme.control-stroke;
         animate background { duration: 90ms; }
     }
@@ -281,7 +288,7 @@ export component Btn {
         caption := Text {
             text: root.text;
             vertical-alignment: center;
-            color: !root.enabled ? Theme.text-disabled : root.danger ? #FFFFFF : root.primary ? Theme.accent-text : Theme.text;
+            color: !root.enabled ? Theme.text-disabled : root.danger || (root.caution && !root.primary) ? #FFFFFF : root.primary ? Theme.accent-text : Theme.text;
         }
     }
 
@@ -760,7 +767,8 @@ export component MenuFrame inherits Rectangle {
 }
 
 // BarButton is a button of the bottom bar (Start all, Pause all, Stop all):
-// icon and label (it can also show a short key hint on the right).
+// icon and label (it can also show a short key hint on the right). It is at
+// least 132px wide and shares the width the bar leaves with the others.
 export component BarButton {
     in property <string> glyph; // icon in the accent color
     in property <string> text; // label after the icon
@@ -769,7 +777,8 @@ export component BarButton {
     in property <string> tooltip; // markdown shown under the mouse
     // clicked runs when the user clicks the enabled button.
     callback clicked();
-    width: 132px;
+    min-width: 132px;
+    horizontal-stretch: 1;
     height: 32px;
     accessible-role: button;
     accessible-label: text;

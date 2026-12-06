@@ -90,9 +90,10 @@ pub fn run() -> anyhow::Result<()> {
         roblox_install: None,
         after_install: AfterInstall::default(),
         resume: None,
+        restarts: 0,
     };
     agent.apply_plan_limit();
-    // Its own thread: it polls every 30 ms while Queenbee shows the view,
+    // Its own thread: it polls every 10 ms while Queenbee shows the view,
     // and never touches the agent's state.
     let view_user = agent.user.clone();
     std::thread::spawn(move || macroview::serve(&view_user));
@@ -161,16 +162,33 @@ struct Agent {
     /// A macro restarted after it closed on its own, waiting to be set
     /// running again (see `watch_resume`).
     resume: Option<Resume>,
+    /// Crashed macros `watch_crash` restarted, reported in the status.
+    restarts: u32,
 }
 
-/// Resume follows a macro that `watch_crash` restarted until it runs again.
-/// A restarted macro opens idle: Revolution resumes by itself only when it
-/// knows it crashed, so without this the bee would
-/// stand still until someone pressed Start.
+/// Resume follows a macro that was just opened until it runs: one that
+/// `watch_crash` restarted, or one opened while the plan's
+/// `start_gathering` asks for it to gather at once. Revolution opens idle
+/// and resumes by itself only when it knows it crashed, so without this the
+/// bee would stand still until someone pressed Start.
 struct Resume {
-    started: Instant,                  // when the macro was restarted
+    started: Instant,                  // when the macro was opened
     started_at: std::time::SystemTime, // the same moment, to compare file dates
     loaded: Option<Instant>,           // when Revolution's log first said "Macro Loaded"
+    after_crash: bool,                 // restarted by `watch_crash`, not opened on request
+}
+
+impl Resume {
+    /// Starts following a macro opened just now; `after_crash` only changes
+    /// the messages `watch_resume` writes.
+    fn now(after_crash: bool) -> Self {
+        Self {
+            started: Instant::now(),
+            started_at: std::time::SystemTime::now(),
+            loaded: None,
+            after_crash,
+        }
+    }
 }
 
 /// How long `watch_resume` waits for a restarted macro before it presses
@@ -196,7 +214,7 @@ impl Agent {
         match Plan::read(&self.user) {
             Ok(plan) => Some(plan),
             Err(e) => {
-                self.message = format!("No plan for this bee: {e:#}");
+                self.message = format!("No plan for this session: {e:#}");
                 None
             }
         }
@@ -276,6 +294,7 @@ impl Agent {
         }
         if plan.start_macro {
             self.start_macro();
+            self.follow_start();
         }
     }
 
@@ -315,6 +334,7 @@ impl Agent {
                 }
                 if after.start_macro {
                     self.start_macro();
+                    self.follow_start();
                 }
             }
             Ok(Err(e)) => self.message = format!("Roblox install failed: {e:#}"),
@@ -344,6 +364,7 @@ impl Agent {
             AgentCommand::StartMacro => {
                 if !self.macro_running() {
                     self.start_macro();
+                    self.follow_start();
                 }
             }
             AgentCommand::RestartMacro => {
@@ -411,6 +432,17 @@ impl Agent {
         }
     }
 
+    /// Has `watch_resume` press the macro's Start key once the macro just
+    /// opened has loaded, when the plan's `start_gathering` asks for it
+    /// ("Start macro when opened" in Queenbee). A macro that failed to open,
+    /// or an unreadable plan, starts nothing.
+    fn follow_start(&mut self) {
+        let gather = Plan::read(&self.user).is_ok_and(|plan| plan.start_gathering);
+        if gather && self.macro_running() {
+            self.resume = Some(Resume::now(false));
+        }
+    }
+
     /// Closes the macro and everything it started, and marks it as not
     /// wanted so `watch_crash` leaves it closed.
     fn stop_macro(&mut self) {
@@ -436,20 +468,19 @@ impl Agent {
         if self.wanted && !self.macro_running() && !recently_started {
             self.start_macro();
             if self.macro_running() {
-                self.message = "The macro closed (often: it reached the bee's memory limit).                                 Restarted it."
-                    .into();
-                self.resume = Some(Resume {
-                    started: Instant::now(),
-                    started_at: std::time::SystemTime::now(),
-                    loaded: None,
-                });
+                self.message =
+                    "The macro closed (often: it reached the session's memory limit). Restarted it."
+                        .into();
+                self.resume = Some(Resume::now(true));
+                self.restarts += 1;
             }
         }
     }
 
-    /// Presses the macro's Start key once a restarted macro is ready, unless
-    /// it started running by itself. Called every two seconds; it does
-    /// nothing when no restart is being followed.
+    /// Presses the macro's Start key once the macro `resume` follows (one
+    /// restarted after a crash, or one opened with `start_gathering`) is
+    /// ready, unless it started running by itself. Called every two
+    /// seconds; it does nothing when no macro is being followed.
     ///
     /// Revolution writes a new log at each start. Once that log says "Macro
     /// Loaded", Revolution gets `REVOLUTION_GRACE` to resume on its own
@@ -469,10 +500,16 @@ impl Agent {
             return;
         };
         let give_up = resume.started.elapsed() >= RESUME_GIVE_UP;
+        let after_crash = resume.after_crash;
         let key = {
             let log = revolution::latest_log(&self.user, resume.started_at).unwrap_or_default();
             if log.contains("Starting Macro") {
-                self.message = "The macro restarted and resumed by itself.".into();
+                self.message = if after_crash {
+                    "The macro restarted and resumed by itself."
+                } else {
+                    "The macro started."
+                }
+                .into();
                 self.resume = None;
                 return;
             }
@@ -490,11 +527,19 @@ impl Agent {
         let pressed = hotkey::parse(&key).and_then(|key| hotkey::press(&key));
         match pressed {
             Ok(()) => {
-                self.message = format!("The macro restarted: pressed {key} to start it again.");
+                self.message = if after_crash {
+                    format!("The macro restarted: pressed {key} to start it again.")
+                } else {
+                    format!("Pressed {key}: the macro started.")
+                };
                 self.resume = None;
             }
             Err(e) if give_up => {
-                self.message = format!("The macro restarted but could not be started: {e:#}");
+                self.message = if after_crash {
+                    format!("The macro restarted but could not be started: {e:#}")
+                } else {
+                    format!("Revolution opened but the macro could not be started: {e:#}")
+                };
                 self.resume = None;
             }
             // Tried again at the next check.
@@ -521,6 +566,7 @@ impl Agent {
                 memory_limit_mb: self.bee_job.limit_mb(),
                 message: self.message.clone(),
                 revolution_window: Some(macroview::window_open()),
+                macro_restarts: self.restarts,
             },
         );
     }
