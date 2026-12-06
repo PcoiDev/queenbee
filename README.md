@@ -2,7 +2,7 @@
   <img src="assets/queenbee.png" alt="Queenbee" width="256" height="256" />
   <h1>Queenbee</h1>
   <p>Run your Bee Swarm Simulator alts on one PC, each with its own Revolution Macro.</p>
-  <img src="assets/preview.webp" alt="Queenbee starting a session, its Revolution Macro, the live view and the settings" width="732" />
+  <img src="assets/preview.webp" alt="Queenbee starting a session, its Revolution Macro, the live view and the settings" width="720" />
 </div>
 
 ## What it does
