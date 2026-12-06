@@ -165,14 +165,14 @@ fn termservice_running() -> windows::core::Result<bool> {
 /// (the rest is ignored).
 #[derive(Deserialize)]
 struct GithubRelease {
-    tag_name: String, // release's version tag, shown to the user
+    tag_name: String,         // release's version tag, shown to the user
     assets: Vec<GithubAsset>, // files attached to the release
 }
 
 /// GithubAsset is one file attached to a release, as GitHub describes it.
 #[derive(Deserialize)]
 struct GithubAsset {
-    name: String, // file name, compared with SETUP_ASSET_NAME
+    name: String,                 // file name, compared with SETUP_ASSET_NAME
     browser_download_url: String, // direct download address
     /// Fingerprint computed by GitHub, e.g. "sha256:1d09b4…". `None` when
     /// GitHub gives none, and the installation is then refused.

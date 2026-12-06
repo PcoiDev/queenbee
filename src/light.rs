@@ -193,7 +193,9 @@ pub fn drop_shortcut() {
         return;
     };
     // A `file:///` link needs forward slashes.
-    let folder = crate::shared::drop_dir().to_string_lossy().replace('\\', "/");
+    let folder = crate::shared::drop_dir()
+        .to_string_lossy()
+        .replace('\\', "/");
     let _ = std::fs::write(
         std::path::Path::new(&profile).join(r"Desktop\Queenbee Drop.url"),
         format!("[InternetShortcut]\r\nURL=file:///{folder}\r\n"),
