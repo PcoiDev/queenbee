@@ -3,21 +3,20 @@
 // fixed size:
 //
 //
-//   Hive · Macro · System .................................. [New bee]
+//   Sessions · System ........................................ [New session]
 //   info bars (task running, RDPWrapKit, macro not set)
 //   page of the selected tab
-//     Hive: numbers at a glance, then the bees; click one to open its
-//     settings right under it
-//     Macro: the selected bee's macro settings (bee picker on the right)
-//     System: Queenbee's own settings, in four sections
+//     Sessions: numbers at a glance, then the sessions ("bees" in the code);
+//     click one to open its settings right under it
+//     System: Queenbee's own settings, in five sections
 //   ----------------------------------------------------------------
-//   [Start all F1] [Pause all F2] [Stop all F3] ....... 2 of 3 running
+//   [Start all] [Pause all] [Stop all] ....... 2 of 3 running
 //
 //
 // Rust owns the state. Every 250 ms, and after each callback, app.rs pushes the
 // whole state into App (Slint ignores values that did not change), so this file
 // mostly reads App. Clicks go back through App.act(kind, arg) and the few
-// specific callbacks (bee-changed, natro-set, dialog-ok, dialog-cancel); the
+// specific callbacks (bee-changed, dialog-ok, dialog-cancel); the
 // business logic stays in Rust.
 //
 // Some `in-out` properties are written on both sides, and each has one owner at
@@ -54,23 +53,7 @@ export struct BeeRow {
     // memory-tone turns to warning from 80% of the bee's memory limit and to
     // error from 95%, and stays normal when there is no limit.
     memory-tone: Tone,
-    revolution: bool, // runs Revolution Macro, otherwise Natro
     agent: bool, // its agent answers (the session is open and ready)
-}
-
-// NatroRow is one Natro setting on the Macro page, copied from Rust's list of
-// the settings in the bee's nm_config.ini. Rust rebuilds the visible rows on
-// each sync, filtered by the chosen section or by the search text.
-export struct NatroRow {
-    // index is the row's place in Rust's full settings list, which differs from
-    // its place on screen once a section or a search filters the rows.
-    // natro-set sends it back so Rust edits the right setting.
-    index: int,
-    key: string, // setting name in the file
-    value: string, // current value; trimmed for switches
-    changed: bool, // differs from the value read
-    switch: bool, // a 0/1 setting, shown as a switch
-    section: string, // ini section it belongs to
 }
 
 // PresetRow is a Revolution Macro preset: its name and what its AI does ("AI ·
@@ -90,29 +73,20 @@ export struct CopyTarget {
     on: bool, // ticked; Rust flips it on act("rc-target")
 }
 
-// NatroCopy is one Natro bee's own copy of Natro, listed in System > Folders.
-export struct NatroCopy {
-    user: string, // the bee's Windows account
-    // check says whether the copy only closes its own Roblox: 0 fixed, 1 closes
-    // every Roblox (Fix changes that), 2 unknown version, 3 not copied yet
-    // (Queenbee copies it at the bee's first start). b-natro-check uses the
-    // same codes.
-    check: int,
-}
-
 // App is the global that app.rs fills and reads: every value the window shows
 // and every callback it sends to Rust. Only Rust writes the `in` properties;
 // the window may also write the `in-out` ones, which Rust reads back.
 export global App {
     // ----- Frame -----
-    in-out property <int> page; // tab shown: 0 Hive, 1 Macro, 2 System
-    // bee-section is the BeeEditor section shown (0 Account, 1 Macro, 2
-    // Session, 3 Live). The SelectorBar sets it; Rust reads it and only takes
-    // live pictures while it is 3.
+    in-out property <int> page; // tab shown: 0 Sessions, 1 System
+    // bee-section is the BeeEditor section shown (0 Account, 1 Performance, 2
+    // Macro, 3 Live). The SelectorBar sets it; Rust reads it and only takes
+    // pictures of Revolution's window while it is 2, and live pictures of the
+    // screen while it is 3.
     in-out property <int> bee-section;
-    // system-section is the System section shown (0 General, 1 Macros, 2 Remote
-    // Desktop, 3 Folders). Rust sets 1 when the "Choose" button of the macro
-    // bar opens the System tab.
+    // system-section is the System section shown (0 General, 1 Alerts, 2
+    // Schedule, 3 Remote Desktop, 4 Folders). Rust sets 4 when the "Choose"
+    // button of the macro bar opens the System tab.
     in-out property <int> system-section;
     in property <[BeeRow]> bees; // rows of the Hive list
     in property <[string]> bee-names; // names for the bee picker
@@ -121,13 +95,12 @@ export global App {
     // act("select").
     in-out property <int> selected-index;
     in property <string> selected-user; // selected bee's account, "" when none
-    in property <string> running-text; // "2 of 3 running · 5 GB", or "No bees yet"
-    // can-start, can-pause and can-stop enable the bottom bar buttons, their
-    // keys (F1, F2, F3) and the matching entries of the page menu.
+    in property <string> running-text; // "2 of 3 running · 5 GB", or "No sessions yet"
+    // can-start, can-pause and can-stop enable the bottom bar buttons and the
+    // matching entries of the page menu.
     in property <bool> can-start; // some bee is not running
     in property <bool> can-pause; // some macro is running
     in property <bool> can-stop; // some session is on
-    in property <bool> start-macros: true; // Start all also starts the macros
     // Info bars above the page. Each string hides its bar while it is "", and
     // macro-missing shows its bar while true; config-error is red text instead
     // of a bar.
@@ -135,7 +108,7 @@ export global App {
     in property <string> install-step; // RDPWrapKit install step, with a spinner
     in property <string> rdp-message; // RDPWrapKit missing or its service stopped
     in property <string> rdp-button; // "Install" or "Repair"
-    in property <bool> macro-missing; // neither macro location is set
+    in property <bool> macro-missing; // RevolutionMacro.exe is not chosen
     in property <string> config-error; // why the config file is invalid
     // The toast, a short message at the bottom right. Rust keeps toast-shown
     // true for 3.5 s after a message, or 8 s after an error, then the toast
@@ -175,13 +148,11 @@ export global App {
     // Rust writes them from its edited copy of the bee on every sync, and saves
     // the bee 600 ms after the last change reported through bee-changed.
     in-out property <string> b-roblox; // Roblox username, only a reminder
-    in-out property <int> b-macro; // 0 Natro, 1 Revolution
     in property <bool> b-start-macro; // start the macro with the session
-    in property <bool> b-open-roblox; // also open the game
+    in property <bool> b-start-gathering; // press the macro's Start once it opened at startup
     in-out property <int> b-res; // index in resolutions, -1 for another size
     in property <[string]> resolutions; // choices of the Resolution box
     in property <int> b-memory; // limit in MB, 0 for none
-    in property <int> b-natro-check; // copy state, codes as NatroCopy.check
     in property <bool> b-low-ram; // Low RAM mode is on
     in-out property <int> b-fps; // index in config::FPS_CAPS, -1 for another cap
 
@@ -199,16 +170,33 @@ export global App {
     in property <bool> live-has-frame; // a picture has arrived
     in property <string> live-text; // "Live", the age of the picture, or why there is none
 
-    // ----- Natro settings -----
-    // Natro settings of the selected bee. Rust only updates these while the
-    // Macro page shows a Natro bee.
-    in property <bool> n-loaded; // nm_config.ini was read
-    in property <string> n-error; // why it could not be read; "" if it does not exist yet
-    in property <[string]> n-sections; // ini sections, for the picker
-    in-out property <int> n-section; // index of the section shown
-    in-out property <string> n-search; // search text, across every section
-    in property <[NatroRow]> n-rows; // rows shown now
-    in property <int> n-changed; // rows changed and not applied
+    // ----- Revolution Macro windows of the selected bee -----
+    // Rust only fills these while the Hive shows the Macro section of an open
+    // bee; its agent then sends about 11 pictures a second, more right after a
+    // click.
+    in property <image> macro-frame; // latest picture of the window shown
+    in property <bool> macro-has-frame; // a picture of an open window is shown
+    // macro-width and macro-height are the agent's picture size in pixels, the
+    // window's real size: pointer positions are sent in those pixels.
+    // macro-frame may be smaller, averaged down by Rust to where it is drawn.
+    in property <int> macro-width;
+    in property <int> macro-height;
+    // macro-area-width and macro-area-height are the size of the picture's
+    // area; the shown MacroScreen sets them, and Rust shrinks the picture to
+    // the size it is drawn at.
+    in-out property <length> macro-area-width;
+    in-out property <length> macro-area-height;
+    in property <string> macro-text; // "Live", the age of the picture, or why there is none
+    in property <bool> macro-can-open; // Revolution is closed: offer to open it
+    // macro-windows holds the titles of Revolution's windows (main window, AI
+    // Studio, a dialog…), shown as tabs when there are several. Rust sets
+    // macro-window to the one the agent shows whenever that list changes; a
+    // tab click sets it here first and asks Rust with act("macro-window").
+    in property <[string]> macro-windows;
+    in-out property <int> macro-window;
+    // macro-big is true while the Macro section fills the whole window. The
+    // window sets it; Rust turns it off when the section is no longer shown.
+    in-out property <bool> macro-big;
 
     // ----- System -----
     in property <int> theme-choice; // 0 System, 1 Light, 2 Dark
@@ -216,8 +204,6 @@ export global App {
     in property <bool> stop-on-close; // close the sessions when Queenbee closes
     in property <bool> windows-in-taskbar; // session windows in the taskbar
     in property <bool> warn-freeze; // warn before a freeze
-    in property <string> natro-path; // last part of the Natro folder
-    in property <string> natro-path-full; // whole path, for the tooltip
     in property <string> rev-path; // file name of RevolutionMacro.exe
     in property <string> rev-path-full; // whole path, for the tooltip
     in property <bool> rdp-ready; // RDPWrapKit installed and its service running
@@ -225,8 +211,31 @@ export global App {
     in property <string> rdp-details; // tooltip of the RDPWrapKit badge
     in property <string> rdp-port; // Remote Desktop port number
     in property <bool> rdp-files-allowed; // sessions open without a click
-    in property <[NatroCopy]> natro-copies; // each Natro bee's copy (System tab only)
     in property <bool> has-app-dir; // the settings folder can be found
+
+    // ----- Alerts (System > Alerts) -----
+    // alert-rows lists every kind of alert (title, when it alerts, on or off)
+    // in the order of alerts::Kind::ALL; act("alert", "index:1") turns one on.
+    in property <[CopyTarget]> alert-rows;
+    in property <bool> alert-windows; // alerts shown as Windows notifications
+    // alert-webhook is the Discord webhook link as typed; every edit is sent
+    // with act("alert-webhook") and saved, so Rust writes back the same text.
+    in-out property <string> alert-webhook;
+    in property <string> alert-webhook-note; // what the link field says under its title
+
+    // ----- Schedule (System > Schedule) -----
+    in property <bool> sched-start-on; // the schedule starts the sessions
+    in property <bool> sched-stop-on; // the schedule stops them
+    // The times as indexes of the time pickers: hours 0-23, minutes in steps
+    // of 5 (index 3 = :15). The pickers set them, then send act("sched-time")
+    // and Rust reads all four.
+    in-out property <int> sched-start-hour;
+    in-out property <int> sched-start-minute;
+    in-out property <int> sched-stop-hour;
+    in-out property <int> sched-stop-minute;
+    in property <[bool]> sched-days; // days it runs, Monday first
+    in property <[CopyTarget]> sched-bees; // each session, ticked if it follows the schedule
+    in property <string> sched-summary; // the schedule in words, and its next event
 
     // ----- Dialogs ("" = none) -----
     // dialog names the dialog shown: "new", "delete", "warn", "quit", "copy" or
@@ -241,7 +250,6 @@ export global App {
     in-out property <string> nb-user; // Windows account name
     in-out property <string> nb-password; // its password, existing account only
     in-out property <string> nb-roblox; // Roblox username, optional
-    in-out property <int> nb-macro; // 0 Natro, 1 Revolution
     in-out property <int> nb-res; // index in resolutions
     in-out property <int> nb-memory: 6144; // limit in MB, 0 for none
     in property <string> nb-error; // why creating the bee failed
@@ -294,10 +302,6 @@ export global App {
     // switches as text ("1" or "0"). Rust saves the bee 600 ms after the last
     // change.
     callback bee-changed(string, string);
-    // natro-set changes the value of the Natro setting at NatroRow.index in
-    // Rust's list. The file itself only changes when Apply sends
-    // act("apply-natro").
-    callback natro-set(int, string);
     // dialog-ok runs a dialog's main button, named as in App.dialog or
     // "password" or "install". Rust reads the dialog's fields, then closes it,
     // or keeps it open with an error when the action failed.
@@ -305,6 +309,14 @@ export global App {
     // dialog-cancel closes the named dialog without doing anything, from Cancel
     // or Escape.
     callback dialog-cancel(string);
+    // macro-mouse sends one thing done on the picture of the Macro section, as
+    // written in the bee's queue (see src/macroview.rs), in picture pixels:
+    // "move 10 20", "down l 10 20", "up r 10 20", "wheel 10 20 0 240", "leave".
+    // No full sync follows.
+    callback macro-mouse(string);
+    // macro-key sends a key pressed while that picture has the focus (Slint's
+    // text for it, Ctrl held, Alt held) and returns whether it was sent.
+    callback macro-key(string, bool, bool) -> bool;
 }
 
 // NavTab is a top tab: icon and label, with an accent mark under the selected
@@ -356,8 +368,8 @@ component NavTab {
     }
 }
 
-// NoBee fills a page that needs a bee while there is none, with a New bee
-// button.
+// NoBee fills the Sessions tab while there is no session yet, with a New
+// session button.
 component NoBee {
     VerticalLayout {
         alignment: center;
@@ -368,14 +380,14 @@ component NoBee {
             color: Theme.text-secondary;
         }
         Text {
-            text: "No bees yet";
+            text: "No sessions yet";
             font-size: 17px;
             font-weight: 600;
             color: Theme.text;
             horizontal-alignment: center;
         }
         Text {
-            text: "A bee is a Windows account that plays Bee Swarm Simulator\nwith its own macro, in its own session.";
+            text: "A session is a Windows account that plays Bee Swarm Simulator\nwith its own macro, on this PC.";
             color: Theme.text-secondary;
             horizontal-alignment: center;
         }
@@ -383,69 +395,10 @@ component NoBee {
             alignment: center;
             padding-top: 8px;
             Btn {
-                text: "New bee";
+                text: "New session";
                 primary: true;
                 clicked => { App.act("new-bee", ""); }
             }
-        }
-    }
-}
-
-// PageHeader is the top line of the Macro page: its children on the left, the
-// bee picker on the right.
-component PageHeader {
-    height: 36px;
-    HorizontalLayout {
-        spacing: 8px;
-        HorizontalLayout {
-            horizontal-stretch: 1;
-            alignment: start;
-            @children
-        }
-        VerticalLayout {
-            alignment: center;
-            ComboBox {
-                width: 160px;
-                model: App.bee-names;
-                current-index <=> App.selected-index;
-                // Picking a bee by name makes it the selected bee in Rust, for
-                // every page.
-                selected(name) => { App.act("select", name); }
-            }
-        }
-    }
-}
-
-// NatroFolderCard shows one bee's own copy of Natro, whether it is fixed, and
-// its Update, Open and Fix buttons. It appears in the bee's Macro section, on
-// the Macro page while Natro has no settings yet, and in System > Folders.
-component NatroFolderCard inherits SettingCard {
-    in property <string> user; // the bee's Windows account
-    in property <int> check; // NatroCopy.check code of its copy
-    title: user + "'s Natro";
-    description: "Its own copy, which only closes its own Roblox";
-    more: "Each bee runs its own copy of Natro, changed so it only closes its own Roblox (never the other bees' or yours). Update copies your Natro folder again, keeping this bee's settings.";
-
-    // Update and Open need a copy, which a bee only gets at its first start
-    // (code 3 means not copied yet).
-    if root.check != 3: LinkButton {
-        text: "Update";
-        clicked => { App.act("update-natro", root.user); }
-    }
-    if root.check != 3: LinkButton {
-        text: "Open";
-        clicked => { App.act("open-natro", root.user); }
-    }
-    // Only a copy that closes every Roblox (code 1) has something to fix.
-    if root.check == 1: Btn {
-        text: "Fix";
-        clicked => { App.act("fix-natro", root.user); }
-    }
-    Badge {
-        text: root.check == 0 ? "Own copy · fixed" : root.check == 1 ? "Closes every Roblox" : root.check == 2 ? "Unknown version" : "Copied at first start";
-        tone: root.check == 0 ? Tone.success : root.check == 3 ? Tone.secondary : Tone.warning;
-        Tooltip {
-            text: @markdown("\{root.check == 0 ? "This copy only closes this bee's Roblox" : root.check == 1 ? "Fix changes it so it only closes this bee's Roblox" : root.check == 2 ? "Queenbee didn't find Natro's Roblox-closing code to fix" : "Queenbee copies your Natro folder when this bee first starts"}");
         }
     }
 }
@@ -550,7 +503,7 @@ component BeeRowView inherits Rectangle {
                 on: root.bee.on;
                 toggled(on) => { App.act(on ? "start" : "stop", root.bee.user); }
                 Tooltip {
-                    text: @markdown("\{root.bee.on ? "Stop this bee" : "Start this bee"}");
+                    text: @markdown("\{root.bee.on ? "Stop this session" : "Start this session"}");
                 }
             }
         }
@@ -565,7 +518,8 @@ component BeeRowView inherits Rectangle {
 
 // LiveView shows the selected bee's screen, small and live, from pictures its
 // agent takes. To use the bee with your mouse and keyboard, open its Remote
-// Desktop window with Window, or maximized with Full screen or a double-click.
+// Desktop window maximized with Full screen or a double-click (Show, in the
+// Session card above it, opens it as a window).
 component LiveView {
     VerticalLayout {
         spacing: 6px;
@@ -574,30 +528,43 @@ component LiveView {
             border-radius: 4px;
             background: #000000;
             clip: true;
-            if App.live-has-frame: Image {
+            if App.live-has-frame && App.sel.on: Image {
                 width: 100%;
                 height: 100%;
                 source: App.live-frame;
                 image-fit: contain;
                 image-rendering: smooth;
             }
-            if !App.live-has-frame: Text {
-                text: App.live-text;
-                color: #FFFFFFB0;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            // Double click: full screen.
-            TouchArea {
-                mouse-cursor: App.sel.on ? MouseCursor.pointer : MouseCursor.default;
-                double-clicked => {
-                    if App.sel.on { App.act("fullscreen", App.sel.user); }
+            if !App.live-has-frame || !App.sel.on: VerticalLayout {
+                alignment: center;
+                spacing: 12px;
+                padding: 16px;
+                Text {
+                    text: App.live-text;
+                    color: #FFFFFFB0;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
                 }
+                if !App.sel.on: HorizontalLayout {
+                    alignment: center;
+                    Btn {
+                        text: "Start session";
+                        glyph: "\u{E768}";
+                        primary: true;
+                        clicked => { App.act("start", App.sel.user); }
+                    }
+                }
+            }
+            // Double click: full screen. Only while on, so it never covers
+            // the Start session button of a session that is off.
+            if App.sel.on: TouchArea {
+                mouse-cursor: MouseCursor.pointer;
+                double-clicked => { App.act("fullscreen", App.sel.user); }
             }
         }
         HorizontalLayout {
             spacing: 8px;
-            if App.live-has-frame: VerticalLayout {
+            if App.live-has-frame && App.sel.on: VerticalLayout {
                 alignment: center;
                 Badge {
                     text: App.live-text;
@@ -610,11 +577,6 @@ component LiveView {
                 horizontal-stretch: 1;
             }
             Btn {
-                text: "Window";
-                enabled: App.sel.on;
-                clicked => { App.act("open-window", App.sel.user); }
-            }
-            Btn {
                 text: "Full screen";
                 glyph: "\u{E740}";
                 primary: true;
@@ -625,8 +587,188 @@ component LiveView {
     }
 }
 
-// BeeEditor holds the selected bee's settings, opened under its row in the
-// Hive, in four sections (Account, Macro, Session, Live). Changes go to Rust
+// MacroScreen is the picture of the selected bee's Revolution window, as large
+// as its area allows without changing its shape, centered on black. What you do
+// on the picture (move, click, drag, double-click; once it has the focus, the
+// wheel and the keys) goes to that window only, as window messages: the bee's
+// real mouse and keyboard, which Roblox and the macro use, are never touched.
+// Function keys and Ctrl or Alt shortcuts are not sent (F1 to F3 would start,
+// pause or stop the macro); Ctrl+V types your clipboard's text.
+component MacroScreen inherits Rectangle {
+    // veil dims the picture with "Hover to edit" while the pointer is not on
+    // it; the big view, which is only there to be used, has none.
+    in property <bool> veil: true;
+    // scale is how much the picture is enlarged or shrunk to fit the area.
+    property <float> scale: App.macro-has-frame
+        ? min(self.width / 1px / App.macro-width, self.height / 1px / App.macro-height)
+        : 1;
+    border-radius: 4px;
+    background: #000000;
+    clip: true;
+    init => {
+        App.macro-area-width = self.width;
+        App.macro-area-height = self.height;
+    }
+    changed width => { App.macro-area-width = self.width; }
+    changed height => { App.macro-area-height = self.height; }
+
+    // The picture's own box, so pointer positions map to picture pixels.
+    Rectangle {
+        width: App.macro-width * root.scale * 1px;
+        height: App.macro-height * root.scale * 1px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        if App.macro-has-frame: Image {
+            width: 100%;
+            height: 100%;
+            source: App.macro-frame;
+            image-fit: fill;
+            image-rendering: smooth;
+        }
+        // Until the pointer comes over the picture, a veil says it can be
+        // used; it fades out under the pointer and back in after. It takes no
+        // input, so the TouchArea below still gets the pointer that removes
+        // it.
+        if root.veil && App.macro-has-frame: Rectangle {
+            background: #00000080;
+            opacity: touch.has-hover ? 0 : 1;
+            animate opacity { duration: 180ms; easing: ease-out; }
+            Text {
+                text: "Hover to edit";
+                color: #FFFFFF;
+                font-size: 15px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        keys := FocusScope {
+            key-pressed(event) => {
+                if App.macro-has-frame && App.macro-key(event.text, event.modifiers.control, event.modifiers.alt) {
+                    return accept;
+                }
+                reject
+            }
+            touch := TouchArea {
+                enabled: App.macro-has-frame;
+                // The picture pixel under the pointer.
+                property <int> px: self.mouse-x / self.width * App.macro-width;
+                property <int> py: self.mouse-y / self.height * App.macro-height;
+                property <string> at: " " + px + " " + py;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.move {
+                        App.macro-mouse("move" + at);
+                    }
+                    if (event.kind == PointerEventKind.down || event.kind == PointerEventKind.up)
+                        && (event.button == PointerEventButton.left || event.button == PointerEventButton.right || event.button == PointerEventButton.middle) {
+                        if event.kind == PointerEventKind.down {
+                            keys.focus();
+                        }
+                        App.macro-mouse((event.kind == PointerEventKind.down ? "down " : "up ")
+                            + (event.button == PointerEventButton.left ? "l" : event.button == PointerEventButton.right ? "r" : "m") + at);
+                    }
+                }
+                // Without the focus, the wheel scrolls the Hive.
+                scroll-event(event) => {
+                    if !keys.has-focus {
+                        return reject;
+                    }
+                    // Slint: 60 px a notch; Windows: 120 a notch.
+                    App.macro-mouse("wheel" + at + " " + round(event.delta-x / 1px * 2) + " " + round(event.delta-y / 1px * 2));
+                    accept
+                }
+                // Leaving the picture ends its use: the wheel and the keys go
+                // back to Queenbee until the next click on it.
+                changed has-hover => {
+                    if !self.has-hover {
+                        App.macro-mouse("leave");
+                        keys.clear-focus();
+                    }
+                }
+            }
+        }
+    }
+    if !App.macro-has-frame: VerticalLayout {
+        alignment: center;
+        spacing: 12px;
+        padding: 16px;
+        Text {
+            text: App.macro-text;
+            color: #FFFFFFB0;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        if App.macro-can-open: HorizontalLayout {
+            alignment: center;
+            Btn {
+                text: "Open Revolution";
+                primary: true;
+                // Starts Revolution Macro in the session, not its gathering,
+                // whatever "Open Revolution at startup" says.
+                clicked => { App.act("open-macro", App.sel.user); }
+            }
+        }
+    }
+    // The focus: keys and the wheel go to Revolution.
+    Rectangle {
+        border-radius: 4px;
+        border-width: keys.has-focus ? 2px : 0px;
+        border-color: Theme.accent;
+    }
+}
+
+// MacroView shows the selected bee's Revolution Macro windows, from pictures its
+// agent takes: tabs when Revolution shows several windows (AI Studio, a
+// dialog…), the one shown (MacroScreen), and whether its picture is live. In
+// the bee's settings it takes the width available at the window's own shape;
+// the copy with `big` fills the whole Queenbee window, and while it is open the
+// section's own picture gives way to it, so only one of them takes the keys.
+component MacroView {
+    in property <bool> big; // fills its area (the big view) instead of following the picture's shape
+    VerticalLayout {
+        spacing: 6px;
+        if App.macro-windows.length > 1: HorizontalLayout {
+            alignment: start;
+            SelectorBar {
+                items: App.macro-windows;
+                current <=> App.macro-window;
+                picked(index) => { App.act("macro-window", index); }
+            }
+        }
+        if root.big: MacroScreen {
+            veil: false;
+            vertical-stretch: 1;
+        }
+        // Before the first picture, the height of the Live section.
+        if !root.big && !App.macro-big: MacroScreen {
+            height: App.macro-has-frame ? self.width * App.macro-height / App.macro-width : 270px;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            if App.macro-has-frame: VerticalLayout {
+                alignment: center;
+                Badge {
+                    text: App.macro-text;
+                    tone: App.macro-text == "Live" ? Tone.success : Tone.secondary;
+                }
+            }
+            Note {
+                text: App.macro-has-frame ? "Click it to scroll and type. Ctrl+V pastes; F keys and shortcuts aren't sent." : "";
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            Btn {
+                text: root.big ? "Back" : "Big view";
+                glyph: root.big ? "\u{E73F}" : "\u{E740}";
+                primary: root.big;
+                clicked => { App.macro-big = !root.big; }
+            }
+        }
+    }
+}
+
+// BeeEditor holds the selected session's settings, opened under its row in the
+// Sessions tab, in four sections (Account, Performance, Macro, Live). Changes go to Rust
 // through bee-changed or act and are saved as you change them.
 component BeeEditor inherits Rectangle {
     border-radius: 4px;
@@ -639,7 +781,7 @@ component BeeEditor inherits Rectangle {
         HorizontalLayout {
             alignment: start;
             SelectorBar {
-                items: ["Account", "Macro", "Session", "Live"];
+                items: ["Account", "Performance", "Macro", "Live"];
                 current <=> App.bee-section;
             }
         }
@@ -690,7 +832,7 @@ component BeeEditor inherits Rectangle {
                 }
             }
             SettingCard {
-                title: "Delete this bee";
+                title: "Delete this session";
                 description: "Asks for administrator rights";
                 Btn {
                     text: "Delete";
@@ -701,86 +843,6 @@ component BeeEditor inherits Rectangle {
         }
         if App.bee-section == 1: VerticalLayout {
             spacing: 3px;
-            SettingCard {
-                title: "Macro";
-                description: "Changing it restarts the macro";
-                ComboBox {
-                    width: 180px;
-                    model: ["Natro Macro", "Revolution Macro"];
-                    current-index <=> App.b-macro;
-                    selected => { App.bee-changed("macro", App.b-macro); }
-                }
-            }
-            if App.b-macro == 1: SettingCard {
-                title: "Revolution settings";
-                description: App.r-pending ? "New settings waiting: applied when this bee starts" : App.r-line;
-                LinkButton {
-                    text: "Details";
-                    clicked => { App.act("macro-settings", App.sel.user); }
-                }
-                Btn {
-                    text: "Import";
-                    glyph: "\u{E8B5}";
-                    clicked => { App.act("rev-copy-to", App.sel.user); }
-                }
-            }
-            if App.b-macro == 0: SettingCard {
-                title: "Natro settings";
-                description: "Fields, hive, planters… of this bee's Natro";
-                Btn {
-                    text: "Open";
-                    clicked => { App.act("macro-settings", App.sel.user); }
-                }
-            }
-            SettingCard {
-                title: "Start with the session";
-                description: "Starts the macro as soon as the session opens";
-                ToggleSwitch {
-                    on: App.b-start-macro;
-                    toggled(on) => { App.bee-changed("start-macro", on ? "1" : "0"); }
-                }
-            }
-            SettingCard {
-                title: "Open Bee Swarm";
-                description: "Also opens the game, for macros that don't do it themselves";
-                ToggleSwitch {
-                    on: App.b-open-roblox;
-                    toggled(on) => { App.bee-changed("open-roblox", on ? "1" : "0"); }
-                }
-            }
-            if App.b-macro == 0: NatroFolderCard {
-                user: App.sel.user;
-                check: App.b-natro-check;
-            }
-        }
-        if App.bee-section == 2: VerticalLayout {
-            spacing: 3px;
-            SettingCard {
-                title: "Session";
-                description: "Opening or closing it freezes this PC for about a second";
-                if App.sel.running: LinkButton {
-                    text: "Pause";
-                    clicked => { App.act("pause", App.sel.user); }
-                    Tooltip {
-                        text: @markdown("Stop the macro, keep the session open");
-                    }
-                }
-                if App.sel.on: LinkButton {
-                    text: "Show";
-                    clicked => { App.act("open-window", App.sel.user); }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    Badge {
-                        text: App.sel.state;
-                        tone: App.sel.state-tone;
-                    }
-                }
-                ToggleSwitch {
-                    on: App.sel.on;
-                    toggled(on) => { App.act(on ? "start" : "stop", App.sel.user); }
-                }
-            }
             SettingCard {
                 title: "Resolution";
                 description: "Applies the next time the session opens";
@@ -804,7 +866,7 @@ component BeeEditor inherits Rectangle {
             }
             SettingCard {
                 title: "FPS cap";
-                description: "Fewer frames leave more CPU for the other bees";
+                description: "Fewer frames leave more CPU for the other sessions";
                 more: "Applied to Roblox (and Revolution's own FPS setting) the next time the session opens.";
                 ComboBox {
                     width: 150px;
@@ -817,11 +879,11 @@ component BeeEditor inherits Rectangle {
             SettingCard {
                 title: "Low RAM mode";
                 description: "Lowest Roblox graphics, unused memory given back";
-                more: "Roblox at its lowest graphics and textures (from the next time the session opens), and every minute the bee's programs give back the memory they aren't using. If the macro misses things, turn it off.";
+                more: "Roblox at its lowest graphics and textures (from the next time the session opens), and every minute the session's programs give back the memory they aren't using. If the macro misses things, turn it off.";
                 LinkButton {
-                    text: "All bees";
+                    text: "All sessions";
                     clicked => { App.act("low-ram-all", ""); }
-                    Tooltip { text: @markdown("Turn it on for every bee"); }
+                    Tooltip { text: @markdown("Turn it on for every session"); }
                 }
                 ToggleSwitch {
                     on: App.b-low-ram;
@@ -838,7 +900,83 @@ component BeeEditor inherits Rectangle {
                 }
             }
         }
-        if App.bee-section == 3: LiveView { }
+        if App.bee-section == 2: VerticalLayout {
+            spacing: 3px;
+            MacroView { }
+            Rectangle { height: 3px; }
+            SettingCard {
+                title: "Open Revolution at startup";
+                description: "Opens Revolution Macro as soon as the session starts";
+                more: "On: Start and Start all open Revolution Macro in this session. Off: the session opens without it, and Open Revolution (on the picture) starts it when you want.";
+                ToggleSwitch {
+                    on: App.b-start-macro;
+                    toggled(on) => { App.bee-changed("start-macro", on ? "1" : "0"); }
+                }
+            }
+            SettingCard {
+                title: "Start macro when opened";
+                description: App.b-start-macro ? "Presses Revolution's Start once it has loaded" : "Needs Open Revolution at startup";
+                more: "Once Revolution opened at startup (or with Open Revolution) has loaded, Queenbee presses its Start key, so the session gathers without you.";
+                ToggleSwitch {
+                    // Locked while Revolution doesn't open at startup.
+                    enabled: App.b-start-macro;
+                    on: App.b-start-macro && App.b-start-gathering;
+                    toggled(on) => { App.bee-changed("start-gathering", on ? "1" : "0"); }
+                }
+            }
+            SettingCard {
+                title: "Import and export";
+                description: App.r-pending ? "New settings waiting: applied when this session starts" : App.r-line;
+                more: "Presets with their AI and hive color, app settings, hotbar, movement profiles. From or to your PC, another session, or a saved export.";
+                LinkButton {
+                    text: "Saved exports";
+                    clicked => { App.act("open-rev-exports", ""); }
+                    Tooltip { text: @markdown("Open the folder of saved exports (in the Drop folder, which every session can reach)"); }
+                }
+                Btn {
+                    text: "Export";
+                    glyph: "\u{EDE1}";
+                    enabled: App.r-has-settings;
+                    clicked => { App.act("rev-copy-from", App.sel.user); }
+                }
+                Btn {
+                    text: "Import";
+                    glyph: "\u{E8B5}";
+                    primary: true;
+                    clicked => { App.act("rev-copy-to", App.sel.user); }
+                }
+            }
+        }
+        // The bee's switch and state are on its row, just above: this card
+        // only holds what the row lacks.
+        if App.bee-section == 3: VerticalLayout {
+            spacing: 6px;
+            SettingCard {
+                title: "Session";
+                description: App.sel.on ? "Pause stops the macro and keeps the session open" : "This session is off";
+                if !App.sel.on: Btn {
+                    text: "Start session";
+                    glyph: "\u{E768}";
+                    primary: true;
+                    clicked => { App.act("start", App.sel.user); }
+                }
+                if App.sel.running: LinkButton {
+                    text: "Pause";
+                    clicked => { App.act("pause", App.sel.user); }
+                    Tooltip {
+                        text: @markdown("Stop the macro, keep the session open");
+                    }
+                }
+                if App.sel.on: LinkButton {
+                    text: "Show";
+                    clicked => { App.act("open-window", App.sel.user); }
+                    Tooltip {
+                        text: @markdown("Open the session's window");
+                    }
+                }
+            }
+            LiveView { }
+        }
     }
 }
 
@@ -895,7 +1033,7 @@ component HivePage {
                     glyph: "\u{E768}";
                     label: "Running";
                     value: App.stat-running;
-                    Note { text: App.some-off ? "Some bees are off" : "Every bee is on"; }
+                    Note { text: App.some-off ? "Some sessions are off" : "Every session is on"; }
                 }
                 StatTile {
                     glyph: "\u{E9D9}";
@@ -922,12 +1060,12 @@ component HivePage {
                     label: "Limits allowed";
                     value: App.stat-allowed;
                     tone: App.mem-warning ? Tone.warning : Tone.normal;
-                    Note { text: App.mem-warning ? "More than this PC can spare" : "The bees' limits added up"; }
+                    Note { text: App.mem-warning ? "More than this PC can spare" : "The sessions' limits added up"; }
                 }
             }
             SectionHeader {
-                text: "Bees";
-                hint: "Click a bee to change its settings";
+                text: "Sessions";
+                hint: "Click a session to change its settings";
             }
             for row in App.bees: VerticalLayout {
                 spacing: 3px;
@@ -942,205 +1080,8 @@ component HivePage {
             if App.some-off: VerticalLayout {
                 padding-top: 6px;
                 Tip {
-                    text: "Start your bees before you play, and leave them on: opening or closing a session freezes this PC for about a second.";
+                    text: "Start your sessions before you play, and leave them on: opening or closing a session freezes this PC for about a second.";
                 }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Macro
-// ---------------------------------------------------------------------------
-
-// RevolutionPage is the Macro tab for a Revolution Macro bee: its state, import
-// and export, and the presets its settings hold.
-component RevolutionPage {
-    VerticalLayout {
-        spacing: 8px;
-        PageHeader {
-            SelectorBar {
-                items: ["Revolution Macro"];
-                current: 0;
-            }
-        }
-        ScrollView {
-            vertical-stretch: 1;
-            VerticalLayout {
-                // Room for the scroll bar, right of the cards.
-                padding-right: 14px;
-                alignment: start;
-                spacing: 3px;
-                SettingCard {
-                    title: "Revolution Macro";
-                    description: "This bee runs its own copy, with its own settings";
-                    VerticalLayout {
-                        alignment: center;
-                        Badge {
-                            text: App.sel.state;
-                            tone: App.sel.running ? Tone.success : Tone.secondary;
-                        }
-                    }
-                    Btn {
-                        text: App.sel.on ? "Show window" : "Start";
-                        primary: true;
-                        clicked => { App.act(App.sel.on ? "open-window" : "start", App.sel.user); }
-                    }
-                }
-                if App.r-pending: InfoBar {
-                    text: "New settings are waiting: " + App.sel.user + " applies them when it starts.";
-                    caution: false;
-                }
-                SettingCard {
-                    title: "Import and export";
-                    description: "Presets with their AI, hotbar, profiles…";
-                    more: "Presets with their AI and hive color, app settings, hotbar, movement profiles. From or to your PC, another bee, or a saved export.";
-                    Btn {
-                        text: "Export";
-                        glyph: "\u{EDE1}";
-                        enabled: App.r-has-settings;
-                        clicked => { App.act("rev-copy-from", App.sel.user); }
-                    }
-                    Btn {
-                        text: "Import";
-                        glyph: "\u{E8B5}";
-                        primary: true;
-                        clicked => { App.act("rev-copy-to", App.sel.user); }
-                    }
-                }
-                SectionHeader {
-                    text: "Presets";
-                    hint: App.r-has-settings ? "What " + App.sel.user + "'s Revolution has now" : "";
-                }
-                if !App.r-has-settings: SettingCard {
-                    title: "No settings yet";
-                    description: "Revolution creates them the first time it runs here. Or import yours.";
-                }
-                for preset in App.r-presets: SettingCard {
-                    title: preset.name;
-                    strong: true;
-                    description: preset.details;
-                    if preset.is-default: Badge {
-                        text: "Default";
-                        tone: Tone.accent;
-                    }
-                }
-                if App.r-profiles != "": SettingCard {
-                    title: "Movement profiles";
-                    description: App.r-profiles;
-                }
-                SettingCard {
-                    title: "Saved exports";
-                    description: "In the Drop folder, so every bee can reach them too";
-                    Btn {
-                        text: "Open";
-                        clicked => { App.act("open-rev-exports", ""); }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// NatroSetting is one Natro setting on the Macro page: a switch for 0/1
-// settings, a text box otherwise. A dot after the name marks a value changed
-// since the file was read.
-component NatroSetting inherits SettingCard {
-    in property <NatroRow> setting; // the row to show
-    in property <bool> searching; // a search is active: show "In <section>"
-    min-height: 40px;
-    title: root.setting.key + (root.setting.changed ? "  •" : "");
-    description: searching ? "In " + root.setting.section : "";
-
-    if root.setting.switch: ToggleSwitch {
-        on: root.setting.value == "1";
-        toggled(on) => { App.natro-set(root.setting.index, on ? "1" : "0"); }
-    }
-    if !root.setting.switch: LineEdit {
-        width: 170px;
-        text: root.setting.value;
-        edited(text) => { App.natro-set(root.setting.index, text); }
-    }
-}
-
-// NatroPage is the Macro tab for a Natro bee: section picker, search, Undo and
-// Apply, then the settings of the chosen section or every match of the search.
-// Until Natro has written its settings file, it shows the bee's Natro copy and
-// a hint instead.
-component NatroPage {
-    VerticalLayout {
-        spacing: 8px;
-        PageHeader {
-            if App.n-loaded: ComboBox {
-                width: 190px;
-                model: App.n-sections;
-                current-index <=> App.n-section;
-                selected => { App.act("natro-section", App.n-section); }
-            }
-            if !App.n-loaded: SelectorBar {
-                items: ["Natro Macro"];
-                current: 0;
-            }
-        }
-        if App.n-loaded: HorizontalLayout {
-            spacing: 8px;
-            LineEdit {
-                width: 230px;
-                placeholder-text: "Search every section";
-                text <=> App.n-search;
-                edited(text) => { App.act("natro-search", text); }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            LinkButton {
-                text: "Backups";
-                clicked => { App.act("open-backups", App.sel.user); }
-            }
-            VerticalLayout {
-                alignment: center;
-                Badge {
-                    text: App.n-changed > 0 ? App.n-changed + " changed" : "Saved";
-                    tone: App.n-changed > 0 ? Tone.warning : Tone.success;
-                    Tooltip {
-                        text: @markdown("\{App.n-changed > 0 ? "Applying saves them (with a backup) and restarts Natro" : "These are the values in the bee's nm_config.ini"}");
-                    }
-                }
-            }
-            if App.n-changed > 0: Btn {
-                text: "Undo";
-                clicked => { App.act("undo-natro", ""); }
-            }
-            if App.n-changed > 0: Btn {
-                text: "Apply";
-                primary: true;
-                clicked => { App.act("apply-natro", ""); }
-            }
-        }
-        ScrollView {
-            vertical-stretch: 1;
-            VerticalLayout {
-                // Room for the scroll bar, right of the cards.
-                padding-right: 14px;
-                alignment: start;
-                spacing: 3px;
-                if !App.n-loaded: NatroFolderCard {
-                    user: App.sel.user;
-                    check: App.b-natro-check;
-                }
-                if !App.n-loaded: SettingCard {
-                    title: "No Natro settings yet";
-                    description: "Natro creates them the first time it runs";
-                    Badge { text: "Start this bee once"; }
-                }
-                if !App.n-loaded && App.n-error != "": Text {
-                    text: App.n-error;
-                    color: Theme.error;
-                    wrap: word-wrap;
-                }
-                for row in App.n-rows: NatroSetting {
-                    setting: row;
-                    searching: App.n-search != "";
-                }
-                if App.n-loaded && App.n-rows.length == 0: Tip { text: "No setting matches."; }
             }
         }
     }
@@ -1171,8 +1112,71 @@ component PathLabel {
     }
 }
 
-// SystemPage is the System tab: Queenbee's own settings in four sections
-// (General, Macros, Remote Desktop, Folders).
+// TimePick picks a time of day with two lists: the hour, then the minutes in
+// steps of 5. `hour` and `minute` are list indexes; `edited` runs after either
+// changes.
+component TimePick {
+    in-out property <int> hour; // 0-23
+    in-out property <int> minute; // index of the minutes: value / 5
+    in property <bool> enabled: true; // false grays both lists
+    callback edited();
+    HorizontalLayout {
+        spacing: 4px;
+        ComboBox {
+            width: 72px;
+            enabled: root.enabled;
+            model: ["00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23"];
+            current-index <=> root.hour;
+            selected => { root.edited(); }
+        }
+        Text {
+            text: ":";
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+        ComboBox {
+            width: 72px;
+            enabled: root.enabled;
+            model: ["00", "05", "10", "15", "20", "25", "30", "35", "40", "45", "50", "55"];
+            current-index <=> root.minute;
+            selected => { root.edited(); }
+        }
+    }
+}
+
+// DayChips shows the seven days of the schedule, Monday first, filled with the
+// accent color when ticked. A click sends act("sched-day", index); the chips
+// show App.sched-days, as Rust saved it.
+component DayChips {
+    HorizontalLayout {
+        spacing: 4px;
+        for name[i] in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]: Rectangle {
+            property <bool> on: App.sched-days[i];
+            width: 42px;
+            height: 30px;
+            border-radius: 4px;
+            background: on ? (touch.has-hover ? Theme.accent-hover : Theme.accent) : (touch.has-hover ? Theme.control-hover : Theme.control);
+            border-width: on ? 0 : 1px;
+            border-color: Theme.control-stroke;
+            animate background { duration: 90ms; }
+            Text {
+                text: name;
+                font-size: 12px;
+                color: on ? Theme.accent-text : Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { App.act("sched-day", i); }
+            }
+        }
+    }
+}
+
+// SystemPage is the System tab: Queenbee's own settings in five sections
+// (General, Alerts, Schedule, Remote Desktop, Folders). Folders also holds
+// where RevolutionMacro.exe is.
 component SystemPage {
     VerticalLayout {
         spacing: 8px;
@@ -1180,7 +1184,7 @@ component SystemPage {
             height: 36px;
             alignment: start;
             SelectorBar {
-                items: ["General", "Macros", "Remote Desktop", "Folders"];
+                items: ["General", "Alerts", "Schedule", "Remote Desktop", "Folders"];
                 current <=> App.system-section;
             }
         }
@@ -1204,59 +1208,19 @@ component SystemPage {
                     }
                     SettingCard {
                         title: "Ask before closing";
-                        description: "Asks first when you close Queenbee while bees are on";
+                        description: "Asks first when you close Queenbee while sessions are on";
                         ToggleSwitch {
                             on: App.ask-close;
                             toggled(on) => { App.act("ask-close", on ? "1" : "0"); }
                         }
                     }
                     SettingCard {
-                        title: "Stop the bees when closing";
+                        title: "Stop the sessions when closing";
                         description: "Closes their sessions when Queenbee closes";
-                        more: "Off: the bees keep running without Queenbee.";
+                        more: "Off: the sessions keep running without Queenbee.";
                         ToggleSwitch {
                             on: App.stop-on-close;
                             toggled(on) => { App.act("stop-on-close", on ? "1" : "0"); }
-                        }
-                    }
-                    SettingCard {
-                        title: "Close Queenbee";
-                        Btn {
-                            text: "Close";
-                            danger: true;
-                            clicked => { App.act("quit", ""); }
-                        }
-                    }
-                }
-                if App.system-section == 1: VerticalLayout {
-                    spacing: 3px;
-                    SettingCard {
-                        title: "Natro Macro";
-                        description: "The folder from Natro's zip (with START.bat)";
-                        more: "The folder you extracted from Natro's zip (it contains START.bat). Each bee gets its own copy.";
-                        PathLabel {
-                            short: App.natro-path;
-                            full: App.natro-path-full;
-                        }
-                        LinkButton {
-                            text: "Download";
-                            clicked => { App.act("natro-download", ""); }
-                        }
-                        Btn {
-                            text: "Browse";
-                            clicked => { App.act("browse-natro", ""); }
-                        }
-                    }
-                    SettingCard {
-                        title: "Revolution Macro";
-                        description: "RevolutionMacro.exe";
-                        PathLabel {
-                            short: App.rev-path;
-                            full: App.rev-path-full;
-                        }
-                        Btn {
-                            text: "Browse";
-                            clicked => { App.act("browse-revolution", ""); }
                         }
                     }
                     SettingCard {
@@ -1268,9 +1232,167 @@ component SystemPage {
                             toggled(on) => { App.act("warn-freeze", on ? "1" : "0"); }
                         }
                     }
+                    SectionHeader {
+                        text: "Danger zone";
+                    }
+                    SettingCard {
+                        title: "Close Queenbee";
+                        description: "The sessions keep running unless set otherwise above";
+                        Btn {
+                            text: "Close";
+                            danger: true;
+                            clicked => { App.act("quit", ""); }
+                        }
+                    }
+                    SettingCard {
+                        title: "Uninstall Queenbee";
+                        description: "Removes the app; the sessions' Windows accounts stay";
+                        more: "Runs Queenbee's uninstaller and closes Queenbee. Delete your sessions first to remove their Windows accounts too.";
+                        Btn {
+                            text: "Uninstall";
+                            danger: true;
+                            clicked => { App.act("uninstall", ""); }
+                        }
+                    }
+                }
+                if App.system-section == 1: VerticalLayout {
+                    spacing: 3px;
+                    SettingCard {
+                        title: "Windows notifications";
+                        description: "Shown in the corner of your screen";
+                        ToggleSwitch {
+                            on: App.alert-windows;
+                            toggled(on) => { App.act("alert-windows", on ? "1" : "0"); }
+                        }
+                    }
+                    SettingCard {
+                        title: "Discord";
+                        description: App.alert-webhook-note;
+                        more: "In Discord: Edit channel > Integrations > Webhooks > New Webhook > Copy Webhook URL. The alerts are posted in that channel, on your phone too.";
+                        LineEdit {
+                            width: 230px;
+                            placeholder-text: "Webhook link";
+                            text <=> App.alert-webhook;
+                            edited(text) => { App.act("alert-webhook", text); }
+                        }
+                        Btn {
+                            text: "Test";
+                            clicked => { App.act("alert-test", ""); }
+                        }
+                    }
+                    SectionHeader {
+                        text: "Alert me when";
+                    }
+                    for row[i] in App.alert-rows: SettingCard {
+                        title: row.label;
+                        description: row.note;
+                        ToggleSwitch {
+                            on: row.on;
+                            toggled(on) => { App.act("alert", i + (on ? ":1" : ":0")); }
+                        }
+                    }
                 }
                 if App.system-section == 2: VerticalLayout {
                     spacing: 3px;
+                    SettingCard {
+                        title: "Start the sessions";
+                        description: "At this time, on the days below";
+                        TimePick {
+                            enabled: App.sched-start-on;
+                            hour <=> App.sched-start-hour;
+                            minute <=> App.sched-start-minute;
+                            edited => { App.act("sched-time", ""); }
+                        }
+                        // Centered on the time lists, which are taller.
+                        VerticalLayout {
+                            alignment: center;
+                            ToggleSwitch {
+                                on: App.sched-start-on;
+                                toggled(on) => { App.act("sched-start-on", on ? "1" : "0"); }
+                            }
+                        }
+                    }
+                    SettingCard {
+                        title: "Stop the sessions";
+                        description: "At or before the start time: the next day";
+                        TimePick {
+                            enabled: App.sched-stop-on;
+                            hour <=> App.sched-stop-hour;
+                            minute <=> App.sched-stop-minute;
+                            edited => { App.act("sched-time", ""); }
+                        }
+                        // Centered on the time lists, which are taller.
+                        VerticalLayout {
+                            alignment: center;
+                            ToggleSwitch {
+                                on: App.sched-stop-on;
+                                toggled(on) => { App.act("sched-stop-on", on ? "1" : "0"); }
+                            }
+                        }
+                    }
+                    SettingCard {
+                        title: "Days";
+                        description: "The days it starts";
+                        DayChips { }
+                    }
+                    Note {
+                        text: App.sched-summary;
+                        wrap: word-wrap;
+                    }
+                    SectionHeader {
+                        text: "Sessions it starts and stops";
+                    }
+                    Rectangle {
+                        border-radius: 4px;
+                        background: Theme.card;
+                        border-width: 1px;
+                        border-color: Theme.card-stroke;
+                        VerticalLayout {
+                            padding: 6px;
+                            if App.sched-bees.length == 0: Note {
+                                text: "No sessions yet.";
+                            }
+                            for row in App.sched-bees: CheckLine {
+                                text: row.label;
+                                checked: row.on;
+                                toggled => { App.act("sched-bee", row.label); }
+                            }
+                        }
+                    }
+                }
+                if App.system-section == 3: VerticalLayout {
+                    spacing: 3px;
+                    SettingCard {
+                        title: "Sessions open without a click";
+                        description: App.rdp-files-allowed ? "Windows no longer stops the sessions" : "Queenbee clicks Connect for the sessions";
+                        more: "Since April 2026, Windows shows \"Unknown remote connection\" each time a session opens. Queenbee clicks Connect on it for its sessions, with the clipboard allowed, so they open without you. Optional: Fix brings back the warning of before on this PC (admin rights), which Queenbee remembers per session. Other .rdp files you open get that older warning too.";
+                        if App.rdp-files-allowed: Badge {
+                            text: "On";
+                            tone: Tone.success;
+                        }
+                        if !App.rdp-files-allowed: Btn {
+                            text: "Fix";
+                            caution: true;
+                            clicked => { App.act("allow-rdp-files", ""); }
+                        }
+                    }
+                    SettingCard {
+                        title: "Show them in the taskbar";
+                        description: "Off: minimized session windows stay hidden";
+                        more: "Off: minimized \"Remote Desktop Connection\" windows stay out of the taskbar. Open one from its session: Live section, or right-click > Show session window.";
+                        ToggleSwitch {
+                            on: App.windows-in-taskbar;
+                            toggled(on) => { App.act("windows-in-taskbar", on ? "1" : "0"); }
+                        }
+                    }
+                    SettingCard {
+                        title: "Remote Desktop port";
+                        Text {
+                            text: App.rdp-port;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                    }
                     SettingCard {
                         title: "RDPWrapKit";
                         description: "Lets Windows Home open several sessions at once";
@@ -1289,42 +1411,12 @@ component SystemPage {
                         }
                     }
                     SettingCard {
-                        title: "Sessions open without a click";
-                        description: App.rdp-files-allowed ? "Windows no longer stops the bees" : "Queenbee clicks Connect for the bees";
-                        more: "Since April 2026, Windows shows \"Unknown remote connection\" each time a session opens. Queenbee clicks Connect on it for its bees, with the clipboard allowed, so they open without you. Optional: Fix brings back the warning of before on this PC (admin rights), which Queenbee remembers per bee. Other .rdp files you open get that older warning too.";
-                        if App.rdp-files-allowed: Badge {
-                            text: "On";
-                            tone: Tone.success;
-                        }
-                        if !App.rdp-files-allowed: Btn {
-                            text: "Fix";
-                            clicked => { App.act("allow-rdp-files", ""); }
-                        }
-                    }
-                    SettingCard {
-                        title: "Remote Desktop port";
-                        Text {
-                            text: App.rdp-port;
-                            color: Theme.text-secondary;
-                            vertical-alignment: center;
-                        }
-                    }
-                    SettingCard {
                         title: "Windows open minimized";
                         description: "Never take the focus from your game";
                         more: "They never take the focus from your game, and keep drawing so the macros still see.";
                         Badge {
                             text: "On";
                             tone: Tone.success;
-                        }
-                    }
-                    SettingCard {
-                        title: "Show them in the taskbar";
-                        description: "Off: minimized session windows stay hidden";
-                        more: "Off: minimized \"Remote Desktop Connection\" windows stay out of the taskbar. Open one from its bee: Live tab, or right-click > Show session window.";
-                        ToggleSwitch {
-                            on: App.windows-in-taskbar;
-                            toggled(on) => { App.act("windows-in-taskbar", on ? "1" : "0"); }
                         }
                     }
                     SettingCard {
@@ -1336,14 +1428,22 @@ component SystemPage {
                         }
                     }
                 }
-                if App.system-section == 3: VerticalLayout {
+                if App.system-section == 4: VerticalLayout {
                     spacing: 3px;
-                    for copy in App.natro-copies: NatroFolderCard {
-                        user: copy.user;
-                        check: copy.check;
+                    SettingCard {
+                        title: "Revolution Macro";
+                        description: "RevolutionMacro.exe";
+                        PathLabel {
+                            short: App.rev-path;
+                            full: App.rev-path-full;
+                        }
+                        Btn {
+                            text: "Browse";
+                            clicked => { App.act("browse-revolution", ""); }
+                        }
                     }
                     SettingCard {
-                        title: "Shared with the bees";
+                        title: "Shared with the sessions";
                         description: "Agent, macro copies, plans and backups";
                         Btn {
                             text: "Open";
@@ -1352,7 +1452,7 @@ component SystemPage {
                     }
                     SettingCard {
                         title: "Drop folder";
-                        description: "Files shared with every bee (shortcut on their desktop)";
+                        description: "Files shared with every session (shortcut on their desktop)";
                         Btn {
                             text: "Open";
                             clicked => { App.act("open-drop", ""); }
@@ -1360,7 +1460,7 @@ component SystemPage {
                     }
                     if App.has-app-dir: SettingCard {
                         title: "Queenbee settings";
-                        description: "Your bees and .rdp files";
+                        description: "Your sessions and .rdp files";
                         Btn {
                             text: "Open";
                             clicked => { App.act("open-app-dir", ""); }
@@ -1398,7 +1498,7 @@ component Field {
 // NewBeeDialog creates a bee from a new Windows account or an existing one. Its
 // fields live in App's nb-* properties until Create sends dialog-ok("new").
 component NewBeeDialog inherits DialogFrame {
-    title: "New bee";
+    title: "New session";
     dialog-width: 480px;
     ok-text: "Create";
     ok => { App.dialog-ok("new"); }
@@ -1430,14 +1530,6 @@ component NewBeeDialog inherits DialogFrame {
             width: 260px;
             placeholder-text: "Username (optional)";
             text <=> App.nb-roblox;
-        }
-    }
-    Field {
-        label: "Macro";
-        Segmented {
-            items: ["Natro Macro", "Revolution Macro"];
-            current: App.nb-macro;
-            picked(i) => { App.nb-macro = i; }
         }
     }
     Field {
@@ -1600,7 +1692,7 @@ component CopyDialog inherits DialogFrame {
                 text <=> App.rc-export-name;
             }
             Note {
-                text: "Bees apply them with Revolution closed: right away if they are on (the macro restarts), otherwise when they start. Presets with the same name are replaced, the others kept.";
+                text: "Sessions apply them with Revolution closed: right away if they are on (the macro restarts), otherwise when they start. Presets with the same name are replaced, the others kept.";
             }
         }
     }
@@ -1622,7 +1714,7 @@ component RenameDialog inherits DialogFrame {
     cancel => { App.dialog-cancel("rename"); }
 
     Text {
-        text: "The bee and its Windows account get the new name. Its settings, macro and files stay.";
+        text: "The session and its Windows account get the new name. Its settings, macro and files stay.";
         color: Theme.text;
         wrap: word-wrap;
     }
@@ -1658,7 +1750,7 @@ component DeleteDialog inherits DialogFrame {
     cancel => { App.dialog-cancel("delete"); }
 
     Text {
-        text: "Queenbee forgets this bee, its saved password, its macro copy and its settings backups.";
+        text: "Queenbee forgets this session, its saved password, its macro copy and its settings backups.";
         color: Theme.text;
         wrap: word-wrap;
     }
@@ -1686,7 +1778,7 @@ component WarnDialog inherits DialogFrame {
         color: Theme.text;
         wrap: word-wrap;
     }
-    Note { text: "Best: start your bees before you play, and leave them on."; }
+    Note { text: "Best: start your sessions before you play, and leave them on."; }
     SwitchLine {
         text: "Don't warn me again";
         on: App.warn-dont-ask;
@@ -1711,7 +1803,7 @@ component QuitDialog inherits DialogFrame {
     }
     Note { text: "Closing a session freezes this PC for about a second."; }
     SwitchLine {
-        text: "Also stop the bees (close their sessions)";
+        text: "Also stop the sessions (close them)";
         on: App.quit-stop;
         toggled(on) => { App.quit-stop = on; }
     }
@@ -1837,25 +1929,14 @@ export component AppWindow inherits Window {
 
     keys := FocusScope {
         init => { self.focus(); }
-        // F1 / F2 / F3: start, pause, stop every bee. F5: refresh. Ctrl+N: new bee.
+        // F5: refresh. Ctrl+N: new bee.
         key-pressed(event) => {
-            // While a dialog is shown, the shortcuts are off, so F1 or Ctrl+N
+            // While a dialog is shown, the shortcuts are off, so F5 or Ctrl+N
             // never act behind it.
             if root.modal {
                 return reject;
             }
-            if event.text == Key.F1 {
-                if App.can-start { App.act("start-all", ""); }
-                return accept;
-            }
-            if event.text == Key.F2 {
-                if App.can-pause { App.act("pause-all", ""); }
-                return accept;
-            }
-            if event.text == Key.F3 {
-                if App.can-stop { App.act("stop-all", ""); }
-                return accept;
-            }
+
             if event.text == Key.F5 {
                 App.act("refresh", "");
                 return accept;
@@ -1880,28 +1961,22 @@ export component AppWindow inherits Window {
                 spacing: 2px;
                 NavTab {
                     glyph: "\u{E80F}";
-                    text: "Hive";
+                    text: "Sessions";
                     selected: App.page == 0;
                     clicked => { App.act("show", "0"); }
                 }
                 NavTab {
-                    glyph: "\u{E945}";
-                    text: "Macro";
+                    glyph: "\u{E713}";
+                    text: "System";
                     selected: App.page == 1;
                     clicked => { App.act("show", "1"); }
                 }
-                NavTab {
-                    glyph: "\u{E713}";
-                    text: "System";
-                    selected: App.page == 2;
-                    clicked => { App.act("show", "2"); }
-                }
                 Rectangle { horizontal-stretch: 1; }
                 Btn {
-                    text: "New bee";
+                    text: "New session";
                     primary: true;
                     clicked => { App.act("new-bee", ""); }
-                    Tooltip { text: @markdown("New bee (Ctrl+N)"); }
+                    Tooltip { text: @markdown("New session (Ctrl+N)"); }
                 }
             }
 
@@ -1940,7 +2015,7 @@ export component AppWindow inherits Window {
                         clicked => { App.act("install-rdp", ""); }
                     }
                     if App.macro-missing: InfoBar {
-                        text: "Tell Queenbee where your macro is.";
+                        text: "Tell Queenbee where RevolutionMacro.exe is.";
                         button: "Choose";
                         clicked => { App.act("choose-macro", ""); }
                     }
@@ -1957,21 +2032,7 @@ export component AppWindow inherits Window {
                             height: 100%;
                             menu(row, x, y) => { root.show-bee-menu(row, x, y); }
                         }
-                        // The Macro tab shows NoBee without bees, otherwise the
-                        // page of the selected bee's macro.
-                        if App.page == 1 && App.bees.length == 0: NoBee {
-                            width: 100%;
-                            height: 100%;
-                        }
-                        if App.page == 1 && App.bees.length > 0 && App.sel.revolution: RevolutionPage {
-                            width: 100%;
-                            height: 100%;
-                        }
-                        if App.page == 1 && App.bees.length > 0 && !App.sel.revolution: NatroPage {
-                            width: 100%;
-                            height: 100%;
-                        }
-                        if App.page == 2: SystemPage {
+                        if App.page == 1: SystemPage {
                             width: 100%;
                             height: 100%;
                         }
@@ -1996,15 +2057,13 @@ export component AppWindow inherits Window {
                     BarButton {
                         glyph: "\u{E768}";
                         text: "Start all";
-                        key: "F1";
                         enabled: App.can-start;
-                        tooltip: App.start-macros ? "Open every bee's session and start its macro" : "Open every bee's session (macros stay off)";
+                        tooltip: "Open every session, with Revolution where Open Revolution at startup is on";
                         clicked => { App.act("start-all", ""); }
                     }
                     BarButton {
                         glyph: "\u{E769}";
                         text: "Pause all";
-                        key: "F2";
                         enabled: App.can-pause;
                         tooltip: "Stop the macros, keep the sessions open";
                         clicked => { App.act("pause-all", ""); }
@@ -2012,27 +2071,46 @@ export component AppWindow inherits Window {
                     BarButton {
                         glyph: "\u{E71A}";
                         text: "Stop all";
-                        key: "F3";
                         enabled: App.can-stop;
                         tooltip: "Stop the macros and close the sessions";
                         clicked => { App.act("stop-all", ""); }
                     }
-                    CheckLine {
-                        width: 130px;
-                        text: "Start macros";
-                        checked: App.start-macros;
-                        toggled(on) => { App.act("start-all-macros", on ? "1" : "0"); }
-                        Tooltip {
-                            text: @markdown("Start all also starts the macros. Off: it only opens the sessions.");
-                        }
-                    }
+                    // Room kept for "2 of 3 running · 5 GB"; the buttons share the rest.
                     Text {
-                        horizontal-stretch: 1;
+                        min-width: 170px;
+                        horizontal-stretch: 0;
                         text: App.running-text;
                         color: Theme.text-secondary;
                         horizontal-alignment: right;
                         vertical-alignment: center;
                     }
+                }
+            }
+        }
+
+        // The Macro section's big view covers the whole window, under the toast
+        // and the dialogs, for as long as that section stays the one shown.
+        if App.macro-big && App.page == 0 && App.hive-open && App.bee-section == 2: Rectangle {
+            x: 0;
+            y: 0;
+            width: root.width;
+            height: root.height;
+            background: Theme.window;
+            // Clicks on the margins stop here instead of reaching the page below.
+            TouchArea { }
+            VerticalLayout {
+                padding: 12px;
+                padding-top: 8px;
+                spacing: 6px;
+                Text {
+                    text: App.sel.user + " · Revolution Macro";
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Theme.text;
+                }
+                MacroView {
+                    big: true;
+                    vertical-stretch: 1;
                 }
             }
         }
@@ -2096,7 +2174,7 @@ export component AppWindow inherits Window {
         if !modal { keys.focus(); }
     }
 
-    // Right-click menu of a bee.
+    // Right-click menu of a session.
     bee-menu := PopupWindow {
         // The menu is 230px wide: x keeps it 4px inside the right edge, and y
         // keeps its bottom 4px above the window's.
@@ -2127,7 +2205,7 @@ export component AppWindow inherits Window {
             }
             MenuSeparator { }
             MenuEntry {
-                text: "Bee settings";
+                text: "Session settings";
                 glyph: "\u{E77B}";
                 clicked => { App.act("bee-settings", root.menu-bee.user); }
             }
@@ -2137,25 +2215,15 @@ export component AppWindow inherits Window {
                 clicked => { App.act("macro-settings", root.menu-bee.user); }
             }
             MenuSeparator { }
-            if root.menu-bee.revolution: MenuEntry {
+            MenuEntry {
                 text: "Import Revolution settings";
                 glyph: "\u{E8B5}";
                 clicked => { App.act("rev-copy-to", root.menu-bee.user); }
             }
-            if root.menu-bee.revolution: MenuEntry {
+            MenuEntry {
                 text: "Export Revolution settings";
                 glyph: "\u{EDE1}";
                 clicked => { App.act("rev-copy-from", root.menu-bee.user); }
-            }
-            if !root.menu-bee.revolution: MenuEntry {
-                text: "Update Natro copy";
-                glyph: "\u{E895}";
-                clicked => { App.act("update-natro", root.menu-bee.user); }
-            }
-            if !root.menu-bee.revolution: MenuEntry {
-                text: "Open Natro folder";
-                glyph: "\u{E838}";
-                clicked => { App.act("open-natro", root.menu-bee.user); }
             }
             MenuEntry {
                 text: "Open Drop folder";
@@ -2175,7 +2243,7 @@ export component AppWindow inherits Window {
             }
             MenuSeparator { }
             MenuEntry {
-                text: "Delete bee";
+                text: "Delete session";
                 glyph: "\u{E74D}";
                 danger: true;
                 clicked => { App.act("delete", root.menu-bee.user); }
@@ -2191,7 +2259,7 @@ export component AppWindow inherits Window {
         y: min(root.menu-y, root.height - self.height - 4px);
         MenuFrame {
             MenuEntry {
-                text: "New bee";
+                text: "New session";
                 glyph: "\u{E710}";
                 clicked => { App.act("new-bee", ""); }
             }

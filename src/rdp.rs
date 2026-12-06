@@ -63,7 +63,7 @@ pub fn rdp_file_contents(bee: &Bee, port: u16) -> String {
         // Local connection: no need to save bandwidth.
         "connection type:i:6".into(),
         "networkautodetect:i:0".into(),
-        // Copy / paste works (to paste a private server link into Natro)…
+        // Copy / paste works (to paste a private server link into the macro)…
         "redirectclipboard:i:1".into(),
         // …but nothing else of your PC is brought into the session: each of
         // these makes the logon slower and the session heavier.
