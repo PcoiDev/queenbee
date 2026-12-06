@@ -145,7 +145,12 @@ pub fn write_frame(user: &str) -> anyhow::Result<()> {
 
 /// write_frame_file writes one picture (red, green, blue, alpha pixels, top
 /// line first) in the format `read_frame_file` reads, replacing `path`.
-pub fn write_frame_file(path: &Path, width: u32, height: u32, pixels: &[u8]) -> std::io::Result<()> {
+pub fn write_frame_file(
+    path: &Path,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+) -> std::io::Result<()> {
     let mut bytes = Vec::with_capacity(8 + pixels.len());
     bytes.extend(width.to_le_bytes());
     bytes.extend(height.to_le_bytes());
@@ -191,7 +196,10 @@ fn shrink_lines(pixels: &[u8], width: u32, height: u32, new_width: u32) -> Vec<u
         })
         .collect();
     let mut out = Vec::with_capacity(new_width as usize * height as usize * 4);
-    for line in pixels.chunks_exact(width as usize * 4).take(height as usize) {
+    for line in pixels
+        .chunks_exact(width as usize * 4)
+        .take(height as usize)
+    {
         for span in &spans {
             let mut sum = [0f32; 4];
             for &(i, weight) in span {
@@ -356,11 +364,15 @@ mod tests {
     /// on this averaging.
     #[test]
     fn shrink_averages_areas() {
-        let picture = |values: &[u8]| -> Vec<u8> { values.iter().flat_map(|&v| [v, v, 0, 255]).collect() };
+        let picture =
+            |values: &[u8]| -> Vec<u8> { values.iter().flat_map(|&v| [v, v, 0, 255]).collect() };
         let pixels = picture(&[0, 100, 10, 30, 200, 100, 50, 70]);
         assert_eq!(shrink(&pixels, 4, 2, 2, 1), picture(&[100, 40]));
         // 3 -> 2: the new pixels cover 1.5 source pixels each.
-        assert_eq!(shrink(&picture(&[0, 90, 180]), 3, 1, 2, 1), picture(&[30, 150]));
+        assert_eq!(
+            shrink(&picture(&[0, 90, 180]), 3, 1, 2, 1),
+            picture(&[30, 150])
+        );
         assert_eq!(shrink(&pixels, 4, 2, 9, 9), pixels);
     }
 

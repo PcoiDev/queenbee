@@ -70,13 +70,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
     EnumChildWindows, EnumWindows, GCL_STYLE, GWL_EXSTYLE, GetClassLongPtrW, GetClassNameW,
     GetClientRect, GetSystemMetrics, GetWindowLongW, GetWindowPlacement, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId,
-    HWND_BOTTOM, IsIconic, IsWindow, IsWindowVisible, PW_RENDERFULLCONTENT, PostMessageW,
-    SM_CXDOUBLECLK, SM_CYDOUBLECLK, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindowAsync,
-    WINDOWPLACEMENT, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_TOOLWINDOW,
+    GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, IsIconic, IsWindow, IsWindowVisible,
+    PW_RENDERFULLCONTENT, PostMessageW, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
 
@@ -195,11 +195,27 @@ impl Button {
 /// the window's top-left corner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
-    Move { x: i32, y: i32 },
-    Down { button: Button, x: i32, y: i32 },
-    Up { button: Button, x: i32, y: i32 },
+    Move {
+        x: i32,
+        y: i32,
+    },
+    Down {
+        button: Button,
+        x: i32,
+        y: i32,
+    },
+    Up {
+        button: Button,
+        x: i32,
+        y: i32,
+    },
     /// Wheel turned, in Windows units (120 a notch), up and right positive.
-    Wheel { x: i32, y: i32, dx: i32, dy: i32 },
+    Wheel {
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+    },
     /// The pointer left the picture.
     Leave,
     /// A key of `KEYS`, pressed and released.
@@ -369,7 +385,11 @@ fn clean_title(title: &str) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let short: String = line.trim().chars().take(TITLE_LIMIT).collect();
-    if short.is_empty() { "Window".to_owned() } else { short }
+    if short.is_empty() {
+        "Window".to_owned()
+    } else {
+        short
+    }
 }
 
 // ----- Queenbee side -----
@@ -380,7 +400,9 @@ fn clean_title(title: &str) -> String {
 /// as `live::touch` explains. A failed write (no bee folder) is ignored: no
 /// pictures arrive, and the section says so.
 pub fn request(user: &str, pick: Option<Pick>) {
-    let text = pick.map(|pick| format!("{} {}", pick.seq, pick.window)).unwrap_or_default();
+    let text = pick
+        .map(|pick| format!("{} {}", pick.seq, pick.window))
+        .unwrap_or_default();
     let write = || -> std::io::Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -533,12 +555,19 @@ impl Target {
                 return None;
             }
             GetClientRect(window, &mut inner).ok()?;
-            ClientToScreen(window, &mut origin).as_bool().then_some(())?;
+            ClientToScreen(window, &mut origin)
+                .as_bool()
+                .then_some(())?;
         }
         Some(Self {
             window,
             origin: (origin.x, origin.y),
-            client: (origin.x, origin.y, origin.x + inner.right, origin.y + inner.bottom),
+            client: (
+                origin.x,
+                origin.y,
+                origin.x + inner.right,
+                origin.y + inner.bottom,
+            ),
             web_view: find_child(window, WEB_VIEW),
         })
     }
@@ -558,7 +587,13 @@ impl Target {
             let mut rect = RECT::default();
             // SAFETY: plain call with a valid out-pointer.
             if unsafe { GetWindowRect(view, &mut rect) }.is_ok()
-                && client_point(point.0, point.1, (0, 0), (rect.left, rect.top, rect.right, rect.bottom)).is_some()
+                && client_point(
+                    point.0,
+                    point.1,
+                    (0, 0),
+                    (rect.left, rect.top, rect.right, rect.bottom),
+                )
+                .is_some()
             {
                 return Some(view);
             }
@@ -593,7 +628,12 @@ impl Target {
 /// `client` (left, top, right, bottom, on screen), the picture's (0, 0)
 /// being `origin` on screen; points outside (title bar, borders) give
 /// `None`.
-fn client_point(x: i32, y: i32, origin: (i32, i32), client: (i32, i32, i32, i32)) -> Option<(i32, i32)> {
+fn client_point(
+    x: i32,
+    y: i32,
+    origin: (i32, i32),
+    client: (i32, i32, i32, i32),
+) -> Option<(i32, i32)> {
     let (sx, sy) = (origin.0 + x, origin.1 + y);
     ((client.0..client.2).contains(&sx) && (client.1..client.3).contains(&sy)).then_some((sx, sy))
 }
@@ -649,7 +689,9 @@ impl View {
         // A closed window is replaced at once; without any window, the list
         // waits for its usual time, so a closed Revolution costs little.
         // SAFETY: plain call; any handle value is accepted.
-        let gone = self.shown.is_some_and(|w| !unsafe { IsWindow(Some(w)) }.as_bool());
+        let gone = self
+            .shown
+            .is_some_and(|w| !unsafe { IsWindow(Some(w)) }.as_bool());
         if gone || self.scanned_at.is_none_or(|at| at.elapsed() >= SCAN) {
             self.scan(user);
         }
@@ -689,13 +731,21 @@ impl View {
         let known = |list: &[(HWND, String)], window: HWND| list.iter().any(|(w, _)| *w == window);
         // Topmost first, as EnumWindows gives them: of several new windows,
         // the one in front.
-        let opened = found.iter().find(|(w, _)| !known(&self.windows, *w)).map(|(w, _)| *w);
+        let opened = found
+            .iter()
+            .find(|(w, _)| !known(&self.windows, *w))
+            .map(|(w, _)| *w);
         let mut windows: Vec<(HWND, String)> = self
             .windows
             .iter()
             .filter_map(|(w, _)| found.iter().find(|(f, _)| f == w).cloned())
             .collect();
-        windows.extend(found.iter().filter(|(w, _)| !known(&self.windows, *w)).cloned());
+        windows.extend(
+            found
+                .iter()
+                .filter(|(w, _)| !known(&self.windows, *w))
+                .cloned(),
+        );
         self.windows = windows;
 
         let mut shown = self.shown.filter(|w| known(&self.windows, *w));
@@ -708,7 +758,11 @@ impl View {
             && pick.seq != self.pick_seq
         {
             self.pick_seq = pick.seq;
-            if let Some((w, _)) = self.windows.iter().find(|(w, _)| w.0 as isize == pick.window) {
+            if let Some((w, _)) = self
+                .windows
+                .iter()
+                .find(|(w, _)| w.0 as isize == pick.window)
+            {
                 shown = Some(*w);
             }
         }
@@ -731,7 +785,9 @@ impl View {
             // Written aside then renamed, so Queenbee never reads half a
             // list; a failed write is tried again at the next scan.
             let (path, temporary) = (list_path(user), list_path(user).with_extension("tmp"));
-            if std::fs::write(&temporary, &text).is_ok() && std::fs::rename(&temporary, &path).is_ok() {
+            if std::fs::write(&temporary, &text).is_ok()
+                && std::fs::rename(&temporary, &path).is_ok()
+            {
                 self.listed = text;
             }
         }
@@ -774,8 +830,19 @@ impl View {
             let _ = ShowWindowAsync(window, SW_SHOWNOACTIVATE);
             wait_until(|| !IsIconic(window).as_bool());
             let width = placement.rcNormalPosition.right - placement.rcNormalPosition.left;
-            let (left, top) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
-            let _ = SetWindowPos(window, Some(HWND_BOTTOM), left - width - 100, top, 0, 0, quiet);
+            let (left, top) = (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+            );
+            let _ = SetWindowPos(
+                window,
+                Some(HWND_BOTTOM),
+                left - width - 100,
+                top,
+                0,
+                0,
+                quiet,
+            );
             // If Revolution minimizes it again, the first place is kept.
             if !self.restored.iter().any(|(known, _)| *known == window) {
                 self.restored.push((window, placement));
@@ -817,7 +884,11 @@ impl View {
     fn apply(&mut self, target: &Target, at: u64, input: Input) {
         match input {
             Input::Move { x, y } => {
-                let receiver = if self.buttons != 0 { self.pressed } else { target.receiver(x, y) };
+                let receiver = if self.buttons != 0 {
+                    self.pressed
+                } else {
+                    target.receiver(x, y)
+                };
                 // Moving onto another control ends the hover of the one before.
                 if self.hovered != receiver {
                     if let Some(old) = self.hovered {
@@ -826,7 +897,12 @@ impl View {
                     self.hovered = receiver;
                 }
                 if let Some(receiver) = receiver {
-                    target.post(receiver, WM_MOUSEMOVE, self.buttons, pack(target.local(receiver, x, y)));
+                    target.post(
+                        receiver,
+                        WM_MOUSEMOVE,
+                        self.buttons,
+                        pack(target.local(receiver, x, y)),
+                    );
                 }
             }
             Input::Down { button, x, y } => {
@@ -852,8 +928,17 @@ impl View {
                 self.pressed = Some(receiver);
                 self.focus = Some(receiver);
                 let (down, double_click, _) = button.messages();
-                let message = if double && takes_double_clicks(receiver) { double_click } else { down };
-                target.post(receiver, message, self.buttons, pack(target.local(receiver, x, y)));
+                let message = if double && takes_double_clicks(receiver) {
+                    double_click
+                } else {
+                    down
+                };
+                target.post(
+                    receiver,
+                    message,
+                    self.buttons,
+                    pack(target.local(receiver, x, y)),
+                );
             }
             Input::Up { button, x, y } => {
                 // Its press was dropped (outside the client area): nothing to end.
@@ -867,7 +952,12 @@ impl View {
                 if self.buttons == 0 {
                     self.pressed = None;
                 }
-                target.post(receiver, button.messages().2, self.buttons, pack(target.local(receiver, x, y)));
+                target.post(
+                    receiver,
+                    button.messages().2,
+                    self.buttons,
+                    pack(target.local(receiver, x, y)),
+                );
             }
             Input::Wheel { x, y, dx, dy } => {
                 let Some(receiver) = target.receiver(x, y) else {
@@ -896,7 +986,12 @@ impl View {
                 let lparam = 1 | (scan << 16) | (u32::from(extended) << 24);
                 target.post(receiver, WM_KEYDOWN, usize::from(key), lparam as isize);
                 // Bits 30 and 31: the key was down and is being released.
-                target.post(receiver, WM_KEYUP, usize::from(key), (lparam | 0xC000_0000) as i32 as isize);
+                target.post(
+                    receiver,
+                    WM_KEYUP,
+                    usize::from(key),
+                    (lparam | 0xC000_0000) as i32 as isize,
+                );
             }
             Input::Key(_) => {}
             Input::Char(c) if !c.is_control() => {
@@ -913,7 +1008,9 @@ impl View {
     /// or the last one is a second old (so Queenbee sees the view is live).
     fn write_picture(&mut self, user: &str, window: HWND) -> anyhow::Result<()> {
         let picture = capture_window(window)?;
-        let recent = self.written_at.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
+        let recent = self
+            .written_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1));
         if recent && picture == self.last_picture {
             return Ok(());
         }
@@ -959,7 +1056,12 @@ fn capture_window(window: HWND) -> anyhow::Result<(u32, u32, Vec<u8>)> {
         // SAFETY: `memory` is a valid device context during the call.
         unsafe { PrintWindow(window, memory, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)) }.as_bool()
     })?;
-    let area = (origin.x - rect.left, origin.y - rect.top, inner.right, inner.bottom);
+    let area = (
+        origin.x - rect.left,
+        origin.y - rect.top,
+        inner.right,
+        inner.bottom,
+    );
     crop(&pixels, width, height, area).context("the window has no client area")
 }
 
@@ -967,7 +1069,12 @@ fn capture_window(window: HWND) -> anyhow::Result<(u32, u32, Vec<u8>)> {
 /// `height` picture (4 bytes a pixel, top line first), clipped to the
 /// picture. Returns its width, height and pixels, or `None` when nothing of
 /// it is inside.
-fn crop(pixels: &[u8], width: i32, height: i32, (left, top, w, h): (i32, i32, i32, i32)) -> Option<(u32, u32, Vec<u8>)> {
+fn crop(
+    pixels: &[u8],
+    width: i32,
+    height: i32,
+    (left, top, w, h): (i32, i32, i32, i32),
+) -> Option<(u32, u32, Vec<u8>)> {
     let (x0, y0) = (left.clamp(0, width), top.clamp(0, height));
     let (x1, y1) = ((left + w).clamp(0, width), (top + h).clamp(0, height));
     if x1 <= x0 || y1 <= y0 {
@@ -989,7 +1096,13 @@ const HIDDEN_HELPERS: [&str; 1] = ["msedgewebview2.exe"];
 /// itself: links and the Revolution account's sign-in open in the default
 /// browser, which may already run. A bee session runs nothing else that
 /// opens a browser.
-const BROWSERS: [&str; 5] = ["msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe"];
+const BROWSERS: [&str; 5] = [
+    "msedge.exe",
+    "chrome.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+];
 
 /// find_windows returns the windows to show in this session while
 /// Revolution runs, with their tab labels: the visible top-level windows of
@@ -1029,7 +1142,11 @@ fn find_windows() -> Vec<(HWND, String)> {
     if own.is_empty() && others.is_empty() {
         return Vec::new();
     }
-    let mut search = Search { own, others, found: Vec::new() };
+    let mut search = Search {
+        own,
+        others,
+        found: Vec::new(),
+    };
     // SAFETY: the callback only uses `search` during the call.
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut search as *mut Search as isize));
@@ -1038,7 +1155,11 @@ fn find_windows() -> Vec<(HWND, String)> {
     // closes is then Revolution's, not a browser. The sort keeps the order
     // of each group.
     search.found.sort_by_key(|(_, _, own)| !own);
-    search.found.into_iter().map(|(window, title, _)| (window, title)).collect()
+    search
+        .found
+        .into_iter()
+        .map(|(window, title, _)| (window, title))
+        .collect()
 }
 
 /// is_folder_window reports whether `window` is an Explorer folder window
@@ -1062,7 +1183,9 @@ fn listable(window: HWND, own: bool) -> bool {
     // SAFETY: plain calls with valid out-pointers; failures count as "no".
     unsafe {
         let mut cloaked = 0u32;
-        if DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4).is_ok() && cloaked != 0 {
+        if DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4).is_ok()
+            && cloaked != 0
+        {
             return false;
         }
         if !own && GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
@@ -1126,10 +1249,27 @@ mod tests {
     fn events_round_trip() {
         let events = [
             Input::Move { x: 10, y: -3 },
-            Input::Down { button: Button::Left, x: 430, y: 61 },
-            Input::Up { button: Button::Right, x: 1, y: 2 },
-            Input::Down { button: Button::Middle, x: 0, y: 0 },
-            Input::Wheel { x: 5, y: 6, dx: 0, dy: -240 },
+            Input::Down {
+                button: Button::Left,
+                x: 430,
+                y: 61,
+            },
+            Input::Up {
+                button: Button::Right,
+                x: 1,
+                y: 2,
+            },
+            Input::Down {
+                button: Button::Middle,
+                x: 0,
+                y: 0,
+            },
+            Input::Wheel {
+                x: 5,
+                y: 6,
+                dx: 0,
+                dy: -240,
+            },
             Input::Leave,
             Input::Key(0x0D),
             Input::Char('é'),
@@ -1139,7 +1279,15 @@ mod tests {
             let line = format!("1234 {}", event.encode());
             assert_eq!(decode(&line), Some((1234, event)), "{line}");
         }
-        for bad in ["", "12", "12 jump 1 2", "x move 1 2", "12 down q 1 2", "12 move 1", "12 char 55296"] {
+        for bad in [
+            "",
+            "12",
+            "12 jump 1 2",
+            "x move 1 2",
+            "12 down q 1 2",
+            "12 move 1",
+            "12 char 55296",
+        ] {
             assert_eq!(decode(bad), None, "{bad}");
         }
     }
@@ -1151,8 +1299,16 @@ mod tests {
     #[test]
     fn window_list_and_pick_round_trip() {
         let entries = vec![
-            WindowEntry { id: 1_312_024, title: "Revolution Macro".into(), shown: false },
-            WindowEntry { id: -5, title: "AI Studio".into(), shown: true },
+            WindowEntry {
+                id: 1_312_024,
+                title: "Revolution Macro".into(),
+                shown: false,
+            },
+            WindowEntry {
+                id: -5,
+                title: "AI Studio".into(),
+                shown: true,
+            },
         ];
         assert_eq!(decode_list(&encode_list(&entries)), entries);
         assert_eq!(decode_list("12 1\nx 0 Title\n7 0 Ok\n").len(), 1);
@@ -1206,10 +1362,16 @@ mod tests {
         assert!(key_input("a", true, false).is_empty());
         assert!(key_input("\u{8}", false, true).is_empty());
         for f in '\u{F704}'..='\u{F71B}' {
-            assert!(key_input(&f.to_string(), false, false).is_empty(), "F key {f:?}");
+            assert!(
+                key_input(&f.to_string(), false, false).is_empty(),
+                "F key {f:?}"
+            );
         }
         assert!(key_input("\u{10}", false, false).is_empty()); // Shift
-        assert_eq!(typed("a\r\nb\tc"), vec![Input::Char('a'), Input::Char('b'), Input::Char('c')]);
+        assert_eq!(
+            typed("a\r\nb\tc"),
+            vec![Input::Char('a'), Input::Char('b'), Input::Char('c')]
+        );
         assert!(KEYS.iter().all(|key| !(0x70..=0x87).contains(key)));
     }
 
@@ -1222,7 +1384,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("queenbee-queue-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("macro-input.txt");
-        let first = [Input::Down { button: Button::Left, x: 1, y: 2 }, Input::Up { button: Button::Left, x: 1, y: 2 }];
+        let first = [
+            Input::Down {
+                button: Button::Left,
+                x: 1,
+                y: 2,
+            },
+            Input::Up {
+                button: Button::Left,
+                x: 1,
+                y: 2,
+            },
+        ];
         send_to(&path, 7, &first).unwrap();
         send_to(&path, 8, &[Input::Char('z')]).unwrap();
         assert_eq!(
@@ -1270,11 +1443,15 @@ mod tests {
         let mut view = View::default();
         view.show(Some(window));
         // SAFETY: plain call.
-        let foreground = || unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        let foreground =
+            || unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
         let before = foreground();
         view.unminimize(window);
         std::thread::sleep(Duration::from_millis(300));
-        println!("foreground before {before:?}, after restoring {:?}", foreground());
+        println!(
+            "foreground before {before:?}, after restoring {:?}",
+            foreground()
+        );
         let dir = std::env::temp_dir().join("qbmv");
         std::fs::create_dir_all(&dir).unwrap();
         let queue = dir.join("macro-input.txt");
@@ -1309,7 +1486,10 @@ mod tests {
             println!("given back; foreground {:?}", foreground());
         } else if let Some((_, placement)) = view.restored.first() {
             let r = placement.rcNormalPosition;
-            println!("restored; old place {} {} {} {}", r.left, r.top, r.right, r.bottom);
+            println!(
+                "restored; old place {} {} {} {}",
+                r.left, r.top, r.right, r.bottom
+            );
         }
     }
 }

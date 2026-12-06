@@ -64,7 +64,7 @@ const MB: u64 = 1024 * 1024;
 /// All of a bee's programs, with its memory limit. The agent owns exactly one
 /// for the life of its process.
 pub struct BeeJob {
-    job: HANDLE, // job object handle, closed in `Drop`
+    job: HANDLE,   // job object handle, closed in `Drop`
     limit_mb: u32, // limit last applied, in MB (0 = none)
 }
 
@@ -221,9 +221,11 @@ impl BeeJob {
         for pid in job_process_ids(self.job) {
             // SAFETY: plain calls; the handle is closed right after.
             unsafe {
-                if let Ok(process) =
-                    OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-                {
+                if let Ok(process) = OpenProcess(
+                    PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    pid,
+                ) {
                     let _ = EmptyWorkingSet(process);
                     let _ = CloseHandle(process);
                 }
@@ -355,8 +357,8 @@ fn job_process_ids(job: HANDLE) -> Vec<u32> {
     /// JOBOBJECT_BASIC_PROCESS_ID_LIST with room for 512 ids.
     #[repr(C)]
     struct IdList {
-        assigned: u32, // processes in the job
-        listed: u32, // ids actually written in `ids`
+        assigned: u32,     // processes in the job
+        listed: u32,       // ids actually written in `ids`
         ids: [usize; 512], // process ids, as Windows writes them
     }
     // SAFETY: zero is a valid IdList; we pass its real size.
@@ -407,8 +409,8 @@ fn private_bytes(pid: u32) -> u64 {
 
 /// One entry of the process list: what this file needs to find a program.
 struct ProcessInfo {
-    pid: u32, // process id
-    parent: u32, // id of the process that started it (it may have ended since)
+    pid: u32,     // process id
+    parent: u32,  // id of the process that started it (it may have ended since)
     name: String, // executable file name, like "RobloxPlayerBeta.exe"
 }
 
@@ -491,8 +493,13 @@ pub fn family_here(name: &str, skip: &[&str], also: &[&str]) -> (Vec<u32>, Vec<u
         .into_iter()
         .filter(|p| session_of(p.pid) == session)
         .collect();
-    let named = |p: &ProcessInfo, names: &[&str]| names.iter().any(|n| p.name.eq_ignore_ascii_case(n));
-    let roots: Vec<u32> = here.iter().filter(|p| p.name.eq_ignore_ascii_case(name)).map(|p| p.pid).collect();
+    let named =
+        |p: &ProcessInfo, names: &[&str]| names.iter().any(|n| p.name.eq_ignore_ascii_case(n));
+    let roots: Vec<u32> = here
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case(name))
+        .map(|p| p.pid)
+        .collect();
     let mut family = roots.clone();
     // One more generation at each pass, until a pass adds nobody.
     loop {

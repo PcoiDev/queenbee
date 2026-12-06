@@ -65,14 +65,14 @@ use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString,
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use zeroize::Zeroizing;
 
+use crate::alerts::{self, Kind};
 use crate::config::{self, Bee, Config, RESOLUTIONS, ThemeChoice};
+use crate::rdp::Show;
 use crate::rdpwrapkit::{self, InstallEvent};
 use crate::revolution::{self, Location, Parts, Summary};
+use crate::schedule::{self, Moment};
 use crate::sessions::{self, Session, SessionState};
 use crate::shared::{self, AgentCommand, AgentStatus};
-use crate::rdp::Show;
-use crate::alerts::{self, Kind};
-use crate::schedule::{self, Moment};
 use crate::{admin, credentials, jobs, live, macroview, rdp, registry, shell};
 
 /// The window's Rust types (`AppWindow`, the `App` global, the row structs),
@@ -401,10 +401,7 @@ enum Dialog {
     NewBee(NewBeeForm),
     /// Confirm deleting `user`; `delete_account` also deletes its Windows
     /// account (ticked by default for accounts Queenbee made).
-    Delete {
-        user: String,
-        delete_account: bool,
-    },
+    Delete { user: String, delete_account: bool },
     /// Your Roblox / Discord runs and `action` opens or closes sessions.
     /// `apps` names the programs found; `dont_ask` is the "don't ask again"
     /// box, which turns the warning off when ticked.
@@ -416,18 +413,12 @@ enum Dialog {
     /// Closing Queenbee while bees are on. `stop` signs the bees out on the
     /// way out; `dont_ask` skips this dialog next time. `stop` starts from
     /// the saved setting, `dont_ask` unticked; OK saves both.
-    Quit {
-        stop: bool,
-        dont_ask: bool,
-    },
+    Quit { stop: bool, dont_ask: bool },
     /// Copy Revolution Macro settings.
     Copy(Box<CopyForm>),
     /// Rename the bee `user` and its Windows account; `error` says why the
     /// last try was refused.
-    Rename {
-        user: String,
-        error: Option<String>,
-    },
+    Rename { user: String, error: Option<String> },
 }
 
 /// The New bee dialog's fields, as last read from the window or as first
@@ -738,7 +729,10 @@ impl QueenbeeApp {
         if !self.config.general.session_windows_in_taskbar {
             for bee in &self.config.bees {
                 if self.sessions.contains_key(&key(&bee.windows_user)) {
-                    let pid = self.mstsc_windows.get(&key(&bee.windows_user)).map(Child::id);
+                    let pid = self
+                        .mstsc_windows
+                        .get(&key(&bee.windows_user))
+                        .map(Child::id);
                     rdp::taskbar_buttons(pid, bee.host, true);
                 }
             }
@@ -915,7 +909,9 @@ impl QueenbeeApp {
     fn state(&self, bee: &Bee) -> BeeState {
         let user = key(&bee.windows_user);
         match self.sessions.get(&user).map(|session| session.state) {
-            None if self.mstsc_windows.contains_key(&user) || self.preparing.contains_key(&user) => {
+            None if self.mstsc_windows.contains_key(&user)
+                || self.preparing.contains_key(&user) =>
+            {
                 BeeState::Opening
             }
             None => BeeState::Off,
@@ -990,10 +986,12 @@ impl QueenbeeApp {
             Action::StartAll => bees.iter().any(connects),
             Action::Stop(user) => self.bee(user).is_some_and(|bee| self.state(bee).is_on()),
             Action::StopAll => bees.iter().any(|bee| self.state(bee).is_on()),
-            Action::OpenWindow(user) | Action::FullScreen(user) => self.bee(user).is_some_and(|bee| {
-                let pid = self.mstsc_windows.get(&key(user)).map(Child::id);
-                !rdp::has_window(pid, bee.host)
-            }),
+            Action::OpenWindow(user) | Action::FullScreen(user) => {
+                self.bee(user).is_some_and(|bee| {
+                    let pid = self.mstsc_windows.get(&key(user)).map(Child::id);
+                    !rdp::has_window(pid, bee.host)
+                })
+            }
             _ => false,
         };
         if !risky {
@@ -1041,21 +1039,22 @@ impl QueenbeeApp {
                     self.set_status("Refreshed.", false);
                 }
             }
-            Action::AllowRdpFiles => self.run_task(
-                "Changing the Remote Desktop warning".into(),
-                || match admin::allow_rdp_files() {
-                    Ok(()) => TaskResult {
-                        effect: Effect::RdpFilesAllowed,
-                        message: "Done: the sessions open without a click.".into(),
-                        is_error: false,
-                    },
-                    Err(e) => TaskResult {
-                        effect: Effect::None,
-                        message: format!("Cannot change the Remote Desktop warning: {e:#}"),
-                        is_error: true,
-                    },
-                },
-            ),
+            Action::AllowRdpFiles => {
+                self.run_task("Changing the Remote Desktop warning".into(), || {
+                    match admin::allow_rdp_files() {
+                        Ok(()) => TaskResult {
+                            effect: Effect::RdpFilesAllowed,
+                            message: "Done: the sessions open without a click.".into(),
+                            is_error: false,
+                        },
+                        Err(e) => TaskResult {
+                            effect: Effect::None,
+                            message: format!("Cannot change the Remote Desktop warning: {e:#}"),
+                            is_error: true,
+                        },
+                    }
+                })
+            }
             Action::InstallRdpWrapKit => {
                 if matches!(self.install, Install::Idle) {
                     self.install = Install::Confirming;
@@ -1207,7 +1206,10 @@ impl QueenbeeApp {
                 // `poll_states`, which does it at every poll while this is off.
                 if on {
                     for bee in &self.config.bees {
-                        let pid = self.mstsc_windows.get(&key(&bee.windows_user)).map(Child::id);
+                        let pid = self
+                            .mstsc_windows
+                            .get(&key(&bee.windows_user))
+                            .map(Child::id);
                         rdp::taskbar_buttons(pid, bee.host, false);
                     }
                 }
@@ -1723,7 +1725,13 @@ impl QueenbeeApp {
             return;
         };
         if self.state(&bee).is_on() {
-            self.set_status(format!("Stop {} first: it can't be renamed while on.", bee.windows_user), true);
+            self.set_status(
+                format!(
+                    "Stop {} first: it can't be renamed while on.",
+                    bee.windows_user
+                ),
+                true,
+            );
             return;
         }
         self.dialog = Some(Dialog::Rename {
@@ -1857,7 +1865,6 @@ impl QueenbeeApp {
             Err(e) => self.set_status(format!("{name}: saved, but {e:#}"), true),
         }
     }
-
 
     /// Returns the name the copy window shows for a place.
     fn spot_label(spot: &Spot) -> String {
@@ -2139,7 +2146,11 @@ impl QueenbeeApp {
         };
         // Asking once a second keeps the agent's 3-second window open
         // without writing the file at every 250 ms refresh.
-        if agent && live.asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+        if agent
+            && live
+                .asked
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+        {
             live::request(&user);
             live.asked = Some(Instant::now());
         }
@@ -2197,7 +2208,11 @@ impl QueenbeeApp {
             return;
         };
         let user = key(&bee.windows_user);
-        if self.macro_view.as_ref().is_none_or(|view| view.user != user) {
+        if self
+            .macro_view
+            .as_ref()
+            .is_none_or(|view| view.user != user)
+        {
             self.macro_view = Some(MacroView {
                 user: user.clone(),
                 taken: SystemTime::now().checked_sub(Duration::from_secs(2)),
@@ -2217,19 +2232,29 @@ impl QueenbeeApp {
         let Some(view) = self.macro_view.as_mut() else {
             return;
         };
-        if status.is_some() && view.asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+        if status.is_some()
+            && view
+                .asked
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+        {
             macroview::request(&user, view.pick);
             view.asked = Some(Instant::now());
         }
         let open = matches!(status, Some((Some(true), _)));
         // An unreadable list (being replaced) keeps the tabs as they are; a
         // closed Revolution has no tabs.
-        let windows = if open { macroview::windows(&user) } else { Some(Vec::new()) };
+        let windows = if open {
+            macroview::windows(&user)
+        } else {
+            Some(Vec::new())
+        };
         if let Some(windows) = windows
             && windows != view.windows
         {
-            let titles: Vec<slint::SharedString> =
-                windows.iter().map(|entry| entry.title.as_str().into()).collect();
+            let titles: Vec<slint::SharedString> = windows
+                .iter()
+                .map(|entry| entry.title.as_str().into())
+                .collect();
             g.set_macro_windows(slint::ModelRc::new(slint::VecModel::from(titles)));
             if let Some(index) = windows.iter().position(|entry| entry.shown) {
                 g.set_macro_window(index as i32);
@@ -2277,8 +2302,10 @@ impl QueenbeeApp {
             // drawn at, in screen pixels (the picture keeps its shape and
             // fits its area, as MacroScreen draws it).
             let scale = ui.window().scale_factor();
-            let (area_width, area_height) =
-                (g.get_macro_area_width() * scale, g.get_macro_area_height() * scale);
+            let (area_width, area_height) = (
+                g.get_macro_area_width() * scale,
+                g.get_macro_area_height() * scale,
+            );
             let fit = (area_width / frame.width as f32).min(area_height / frame.height as f32);
             let (width, height, pixels) = if fit > 0.0 && fit < 1.0 {
                 let (width, height) = (
@@ -2290,8 +2317,9 @@ impl QueenbeeApp {
             } else {
                 (frame.width, frame.height, frame.pixels)
             };
-            let buffer =
-                slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&pixels, width, height);
+            let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                &pixels, width, height,
+            );
             g.set_macro_frame(slint::Image::from_rgba8(buffer));
             // Pointer positions map to the agent's picture, not the smaller one.
             g.set_macro_width(frame.width as i32);
@@ -2312,7 +2340,10 @@ impl QueenbeeApp {
         };
         if matches!(
             (view.pending.last(), event),
-            (Some(macroview::Input::Move { .. }), macroview::Input::Move { .. })
+            (
+                Some(macroview::Input::Move { .. }),
+                macroview::Input::Move { .. }
+            )
         ) {
             view.pending.pop();
         }
@@ -2334,7 +2365,10 @@ impl QueenbeeApp {
             .and_then(|exe| Some(exe.parent()?.join("unins000.exe")))
             .filter(|path| path.is_file());
         let Some(uninstaller) = uninstaller else {
-            self.set_status("This Queenbee was not installed with its setup: delete its folder to remove it.", true);
+            self.set_status(
+                "This Queenbee was not installed with its setup: delete its folder to remove it.",
+                true,
+            );
             return;
         };
         match Command::new(&uninstaller).spawn() {
@@ -2355,7 +2389,10 @@ impl QueenbeeApp {
             return;
         };
         let seq = view.pick.map_or(1, |pick| pick.seq + 1);
-        view.pick = Some(macroview::Pick { seq, window: entry.id });
+        view.pick = Some(macroview::Pick {
+            seq,
+            window: entry.id,
+        });
         macroview::request(&view.user, view.pick);
         view.asked = Some(Instant::now());
     }
@@ -2367,7 +2404,10 @@ impl QueenbeeApp {
     fn macro_key(&mut self, text: &str, control: bool, alt: bool) -> bool {
         let events = if control && !alt && text.eq_ignore_ascii_case("v") {
             let pasted = clipboard_text().unwrap_or_default();
-            macroview::typed(&pasted).into_iter().take(PASTE_LIMIT).collect()
+            macroview::typed(&pasted)
+                .into_iter()
+                .take(PASTE_LIMIT)
+                .collect()
         } else {
             macroview::key_input(text, control, alt)
         };
@@ -2667,17 +2707,28 @@ impl QueenbeeApp {
             "sched-time" => {
                 let g = ui.global::<App>();
                 // Picker indexes: hours 0-23, minutes in steps of 5.
-                let minutes = |hour: i32, five: i32| (hour.clamp(0, 23) * 60 + five.clamp(0, 11) * 5) as u16;
-                general.schedule.start = minutes(g.get_sched_start_hour(), g.get_sched_start_minute());
+                let minutes =
+                    |hour: i32, five: i32| (hour.clamp(0, 23) * 60 + five.clamp(0, 11) * 5) as u16;
+                general.schedule.start =
+                    minutes(g.get_sched_start_hour(), g.get_sched_start_minute());
                 general.schedule.stop = minutes(g.get_sched_stop_hour(), g.get_sched_stop_minute());
             }
             "sched-day" => {
-                if let Some(day) = arg.parse::<usize>().ok().and_then(|i| general.schedule.days.get_mut(i)) {
+                if let Some(day) = arg
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| general.schedule.days.get_mut(i))
+                {
                     *day = !*day;
                 }
             }
             "sched-bee" => {
-                if let Some(bee) = self.config.bees.iter_mut().find(|bee| key(&bee.windows_user) == key(arg)) {
+                if let Some(bee) = self
+                    .config
+                    .bees
+                    .iter_mut()
+                    .find(|bee| key(&bee.windows_user) == key(arg))
+                {
                     bee.follow_schedule = !bee.follow_schedule;
                     // The open editor holds a copy of this bee: keep it in
                     // step, or its next autosave would undo the tick.
@@ -2718,8 +2769,12 @@ impl QueenbeeApp {
             return;
         }
         let url = settings.discord_webhook;
-        self.run_task("Sending a test alert to Discord".into(), move || {
-            match alerts::post_discord(&url, "**Test**\nAlerts from Queenbee show up like this.") {
+        self.run_task(
+            "Sending a test alert to Discord".into(),
+            move || match alerts::post_discord(
+                &url,
+                "**Test**\nAlerts from Queenbee show up like this.",
+            ) {
                 Ok(()) => TaskResult {
                     effect: Effect::None,
                     message: "Test alert sent to Discord.".into(),
@@ -2730,8 +2785,8 @@ impl QueenbeeApp {
                     message: format!("Discord refused the test alert: {e:#}"),
                     is_error: true,
                 },
-            }
-        });
+            },
+        );
     }
 
     /// Points the editor at the selected bee: `bee_edit` is replaced by a
@@ -3401,9 +3456,9 @@ impl QueenbeeApp {
 /// each one, so `sync` updates their rows in place and the window redraws
 /// only the rows that changed, keeping scroll positions and focus.
 struct Models {
-    bees: Rc<VecModel<BeeRow>>,           // every bee, Hive list
-    names: Rc<VecModel<SharedString>>,    // bee names, Macro page picker
-    presets: Rc<VecModel<PresetRow>>,     // selected Revolution bee's presets
+    bees: Rc<VecModel<BeeRow>>,        // every bee, Hive list
+    names: Rc<VecModel<SharedString>>, // bee names, Macro page picker
+    presets: Rc<VecModel<PresetRow>>,  // selected Revolution bee's presets
     // The copy window's lists: where to copy from (`sources`), the presets
     // the chosen source holds (`copy_presets`) and where to copy to
     // (`targets`), all rebuilt from the open `CopyForm`.
@@ -3413,8 +3468,8 @@ struct Models {
     // System > Alerts and System > Schedule: every kind of alert with its
     // switch (`alerts`), the days the schedule runs (`days`), and every
     // session ticked if it follows the schedule (`schedule_bees`).
-    alerts: Rc<VecModel<CopyTarget>>,        // kinds of alerts, on or off
-    days: Rc<VecModel<bool>>,                // days of the schedule, Monday first
+    alerts: Rc<VecModel<CopyTarget>>, // kinds of alerts, on or off
+    days: Rc<VecModel<bool>>,         // days of the schedule, Monday first
     schedule_bees: Rc<VecModel<CopyTarget>>, // sessions, ticked if they follow it
 }
 
@@ -3610,7 +3665,10 @@ fn clipboard_text() -> Option<String> {
                 return None;
             }
             let units = std::slice::from_raw_parts(start, GlobalSize(memory) / 2);
-            let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+            let end = units
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(units.len());
             let text = String::from_utf16_lossy(&units[..end]);
             let _ = GlobalUnlock(memory);
             Some(text)
