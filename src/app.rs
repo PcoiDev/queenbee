@@ -3267,7 +3267,11 @@ impl QueenbeeApp {
             "alert-test" => return self.test_alert(),
             "sched-start-on" => general.schedule.start_on = arg == "1",
             "sched-stop-on" => general.schedule.stop_on = arg == "1",
-            "sched-shutdown" => general.schedule.shutdown = arg == "1",
+            "sched-shutdown" => {
+                general.schedule.shutdown = arg == "1";
+                // Shutting down follows the stop time: it can only work with it on.
+                general.schedule.stop_on |= general.schedule.shutdown;
+            }
             "sched-time" => {
                 let g = ui.global::<App>();
                 // Picker indexes: hours 0-23, minutes in steps of 5.
