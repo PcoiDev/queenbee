@@ -45,7 +45,7 @@ use windows::core::w;
 
 use crate::jobs::{self, BeeJob, MacroJob};
 use crate::shared::{self, AgentCommand, AgentStatus, Plan};
-use crate::{hotkey, light, live, lowram, macroview, revolution};
+use crate::{hotkey, light, live, lowram, macroview, revolution, robloxlog};
 
 /// Bee Swarm Simulator, opened through the Roblox protocol when the plan asks
 /// the agent to open Roblox.
@@ -91,17 +91,21 @@ pub fn run() -> anyhow::Result<()> {
         after_install: AfterInstall::default(),
         resume: None,
         restarts: 0,
+        disconnect: robloxlog::DisconnectWatch::default(),
     };
     agent.apply_plan_limit();
     // Its own thread: it polls every 10 ms while Queenbee shows the view,
     // and never touches the agent's state.
     let view_user = agent.user.clone();
     std::thread::spawn(move || macroview::serve(&view_user));
+    // The Live section's pictures, in a thread of their own too, so a slow
+    // screen copy never delays the agent's work.
+    let live_user = agent.user.clone();
+    std::thread::spawn(move || live::serve(&live_user));
     agent.on_session_start();
     let started = Instant::now();
     let mut lightened_again = false;
-    // One beat every 250 ms: the usual work every 8 beats (2 seconds), a
-    // picture of the screen at every beat while Queenbee shows it live.
+    // One beat every 250 ms: the usual work every 8 beats (2 seconds).
     let mut beats: u32 = 0;
 
     loop {
@@ -125,12 +129,6 @@ pub fn run() -> anyhow::Result<()> {
             agent.watch_crash();
             agent.watch_resume();
             agent.report();
-        }
-        if live::wanted(&agent.user) {
-            // A missed picture only leaves the previous one on screen for a
-            // quarter of a second more, so the error is dropped and the next
-            // beat retries.
-            let _ = live::write_frame(&agent.user);
         }
         // Wrapping back to 0 after about 34 years of beats is harmless: the
         // counter only decides which work runs on this beat.
@@ -164,6 +162,8 @@ struct Agent {
     resume: Option<Resume>,
     /// Crashed macros `watch_crash` restarted, reported in the status.
     restarts: u32,
+    /// Follows Roblox's log for a lost game server, reported in the status.
+    disconnect: robloxlog::DisconnectWatch,
 }
 
 /// Resume follows a macro that was just opened until it runs: one that
@@ -371,6 +371,15 @@ impl Agent {
                 self.stop_macro();
                 self.start_macro();
             }
+            AgentCommand::RestartRoblox => {
+                // Roblox may run outside the macro's group: close it here
+                // by name, then the macro, which opens Roblox again and
+                // joins the game when it starts.
+                self.stop_macro();
+                jobs::close_here(&[jobs::ROBLOX_PLAYER]);
+                self.start_macro();
+                self.message = "Roblox restarted.".into();
+            }
             AgentCommand::StopMacro => {
                 self.after_install.start_macro = false;
                 self.stop_macro();
@@ -552,6 +561,8 @@ impl Agent {
     /// as a dead agent, so this runs every two seconds.
     fn report(&mut self) {
         let outside = self.bee_job.adopt(jobs::ROBLOX_PLAYER);
+        let roblox_running = self.bee_job.runs(jobs::ROBLOX_PLAYER);
+        let roblox_disconnected = self.disconnect.update(roblox_running);
         if outside > 0 {
             self.message =
                 "Roblox runs outside the memory limit (restart it from the macro).".into();
@@ -561,12 +572,13 @@ impl Agent {
             &AgentStatus {
                 updated: shared::now_seconds(),
                 macro_running: self.macro_running(),
-                roblox_running: self.bee_job.runs(jobs::ROBLOX_PLAYER),
+                roblox_running,
                 memory_used_mb: self.bee_job.memory_used_mb(),
                 memory_limit_mb: self.bee_job.limit_mb(),
                 message: self.message.clone(),
                 revolution_window: Some(macroview::window_open()),
                 macro_restarts: self.restarts,
+                roblox_disconnected,
             },
         );
     }

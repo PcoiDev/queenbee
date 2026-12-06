@@ -54,6 +54,7 @@ export struct BeeRow {
     // error from 95%, and stays normal when there is no limit.
     memory-tone: Tone,
     agent: bool, // its agent answers (the session is open and ready)
+    managed: bool, // account made by Queenbee: its password is random, Reset gives a new one
 }
 
 // PresetRow is a Revolution Macro preset: its name and what its AI does ("AI ·
@@ -71,6 +72,17 @@ export struct CopyTarget {
     label: string, // name of the place
     note: string, // gray text after it
     on: bool, // ticked; Rust flips it on act("rc-target")
+}
+
+// AlertRow is one kind of alert in System > Alerts: its switch and, for the
+// problems Queenbee can fix by itself, the "Fix it" box.
+export struct AlertRow {
+    label: string, // name of the alert
+    note: string, // when it alerts
+    on: bool, // the alert is on
+    fixable: bool, // Queenbee can fix the problem
+    fix: bool, // and does, when it alerts
+    fix-text: string, // what the fix does, for the info tooltip
 }
 
 // App is the global that app.rs fills and reads: every value the window shows
@@ -112,7 +124,7 @@ export global App {
     in property <string> config-error; // why the config file is invalid
     // The toast, a short message at the bottom right. Rust keeps toast-shown
     // true for 3.5 s after a message, or 8 s after an error, then the toast
-    // slides away.
+    // slides away; a click on it hides it sooner.
     in property <string> toast-text; // text of the message
     in property <bool> toast-error; // error icon and color
     in property <bool> toast-shown; // the toast is visible
@@ -165,10 +177,25 @@ export global App {
 
     // ----- Live view of the selected bee -----
     // Rust only fills these while the Hive shows the Live section of an open
-    // bee, and asks the bee's agent for a new picture about once a second.
+    // bee, whose agent then sends about 11 pictures a second of its screen,
+    // Revolution's overlay over Roblox included. Watch only: nothing done on
+    // the picture reaches the session.
     in property <image> live-frame; // latest picture of its screen
     in property <bool> live-has-frame; // a picture has arrived
     in property <string> live-text; // "Live", the age of the picture, or why there is none
+    // live-width and live-height are the agent's picture size in pixels, for
+    // the picture's shape; live-frame may be smaller, averaged down by Rust
+    // to where it is drawn.
+    in property <int> live-width;
+    in property <int> live-height;
+    // live-area-width and live-area-height are the size of the picture's
+    // area; the shown LiveScreen sets them, and Rust shrinks the picture to
+    // fit it.
+    in-out property <length> live-area-width;
+    in-out property <length> live-area-height;
+    // live-big is true while the Live section fills the whole window. Rust
+    // clears it when the section closes or another bee is selected.
+    in-out property <bool> live-big;
 
     // ----- Revolution Macro windows of the selected bee -----
     // Rust only fills these while the Hive shows the Macro section of an open
@@ -200,10 +227,16 @@ export global App {
 
     // ----- System -----
     in property <int> theme-choice; // 0 System, 1 Light, 2 Dark
+    in property <bool> startup-on; // Windows opens Queenbee at sign-in
+    in property <bool> startup-minimized; // ... in the taskbar, not on screen
+    in property <bool> keep-awake; // Windows doesn't sleep while a session is on
+    in property <bool> close-to-tray; // closing the window keeps Queenbee running next to the clock
+    in property <string> app-version; // this Queenbee's version, "0.2.0"
+    in property <string> update-text; // what the look for a newer version found
+    in property <bool> update-available; // a newer version can be installed
     in property <bool> ask-close; // confirm closing while bees are on
     in property <bool> stop-on-close; // close the sessions when Queenbee closes
     in property <bool> windows-in-taskbar; // session windows in the taskbar
-    in property <bool> warn-freeze; // warn before a freeze
     in property <string> rev-path; // file name of RevolutionMacro.exe
     in property <string> rev-path-full; // whole path, for the tooltip
     in property <bool> rdp-ready; // RDPWrapKit installed and its service running
@@ -216,7 +249,7 @@ export global App {
     // ----- Alerts (System > Alerts) -----
     // alert-rows lists every kind of alert (title, when it alerts, on or off)
     // in the order of alerts::Kind::ALL; act("alert", "index:1") turns one on.
-    in property <[CopyTarget]> alert-rows;
+    in property <[AlertRow]> alert-rows;
     in property <bool> alert-windows; // alerts shown as Windows notifications
     // alert-webhook is the Discord webhook link as typed; every edit is sent
     // with act("alert-webhook") and saved, so Rust writes back the same text.
@@ -226,6 +259,7 @@ export global App {
     // ----- Schedule (System > Schedule) -----
     in property <bool> sched-start-on; // the schedule starts the sessions
     in property <bool> sched-stop-on; // the schedule stops them
+    in property <bool> sched-shutdown; // then shuts the PC down once every session is closed
     // The times as indexes of the time pickers: hours 0-23, minutes in steps
     // of 5 (index 3 = :15). The pickers set them, then send act("sched-time")
     // and Rust reads all four.
@@ -516,51 +550,75 @@ component BeeRowView inherits Rectangle {
     }
 }
 
-// LiveView shows the selected bee's screen, small and live, from pictures its
-// agent takes. To use the bee with your mouse and keyboard, open its Remote
-// Desktop window maximized with Full screen or a double-click (Show, in the
-// Session card above it, opens it as a window).
+// LiveScreen is the picture of the selected bee's screen, Roblox with
+// Revolution's overlay on top, as large as its area allows without changing
+// its shape, centered on black. It is only watched: a double-click opens the
+// session's own window (as Open session), where the mouse and keyboard work.
+component LiveScreen inherits Rectangle {
+    border-radius: 4px;
+    background: #000000;
+    clip: true;
+    init => {
+        App.live-area-width = self.width;
+        App.live-area-height = self.height;
+    }
+    changed width => { App.live-area-width = self.width; }
+    changed height => { App.live-area-height = self.height; }
+
+    if App.live-has-frame && App.sel.on: Image {
+        width: 100%;
+        height: 100%;
+        source: App.live-frame;
+        image-fit: contain;
+        image-rendering: smooth;
+    }
+    if !App.live-has-frame || !App.sel.on: VerticalLayout {
+        alignment: center;
+        spacing: 12px;
+        padding: 16px;
+        Text {
+            text: App.live-text;
+            color: #FFFFFFB0;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        if !App.sel.on: HorizontalLayout {
+            alignment: center;
+            Btn {
+                text: "Start session";
+                glyph: "\u{E768}";
+                primary: true;
+                clicked => { App.act("start", App.sel.user); }
+            }
+        }
+    }
+    // Only while on, so it never covers the Start session button of a
+    // session that is off.
+    if App.sel.on: TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        double-clicked => { App.act("fullscreen", App.sel.user); }
+    }
+}
+
+// LiveView shows the selected bee's screen live, from pictures its agent
+// takes, as MacroView shows Revolution: the picture (LiveScreen), whether it is
+// live, Big view, and Open session, which shows the session's Remote Desktop
+// window maximized to use it with your mouse and keyboard. In the bee's
+// settings it takes the width available at the screen's shape; the copy with
+// `big` fills the whole Queenbee window, and while it is open the section's own
+// picture gives way to it.
 component LiveView {
+    in property <bool> big; // fills its area (the big view) instead of following the picture's shape
     VerticalLayout {
         spacing: 6px;
-        screen := Rectangle {
-            height: 270px;
-            border-radius: 4px;
-            background: #000000;
-            clip: true;
-            if App.live-has-frame && App.sel.on: Image {
-                width: 100%;
-                height: 100%;
-                source: App.live-frame;
-                image-fit: contain;
-                image-rendering: smooth;
-            }
-            if !App.live-has-frame || !App.sel.on: VerticalLayout {
-                alignment: center;
-                spacing: 12px;
-                padding: 16px;
-                Text {
-                    text: App.live-text;
-                    color: #FFFFFFB0;
-                    horizontal-alignment: center;
-                    wrap: word-wrap;
-                }
-                if !App.sel.on: HorizontalLayout {
-                    alignment: center;
-                    Btn {
-                        text: "Start session";
-                        glyph: "\u{E768}";
-                        primary: true;
-                        clicked => { App.act("start", App.sel.user); }
-                    }
-                }
-            }
-            // Double click: full screen. Only while on, so it never covers
-            // the Start session button of a session that is off.
-            if App.sel.on: TouchArea {
-                mouse-cursor: MouseCursor.pointer;
-                double-clicked => { App.act("fullscreen", App.sel.user); }
-            }
+        if root.big: LiveScreen {
+            vertical-stretch: 1;
+        }
+        // Before the first picture, the height the section had before.
+        if !root.big && !App.live-big: LiveScreen {
+            height: App.live-has-frame && App.sel.on && App.live-width > 0
+                ? self.width * App.live-height / App.live-width
+                : 270px;
         }
         HorizontalLayout {
             spacing: 8px;
@@ -572,13 +630,18 @@ component LiveView {
                 }
             }
             Note {
-                text: App.sel.on ? "Double-click or Full screen to use it with your mouse and keyboard; minimize it to give it back." : "";
+                text: App.sel.on ? "Watch only. Open session to use it with your mouse and keyboard; minimize it to give it back." : "";
                 vertical-alignment: center;
                 horizontal-stretch: 1;
             }
             Btn {
-                text: "Full screen";
-                glyph: "\u{E740}";
+                text: root.big ? "Back" : "Big view";
+                glyph: root.big ? "\u{E73F}" : "\u{E740}";
+                clicked => { App.live-big = !root.big; }
+            }
+            Btn {
+                text: "Open session";
+                glyph: "\u{E8A7}";
                 primary: true;
                 enabled: App.sel.on;
                 clicked => { App.act("fullscreen", App.sel.user); }
@@ -806,9 +869,17 @@ component BeeEditor inherits Rectangle {
                     clicked => { App.act("rename", App.sel.user); }
                 }
             }
+            // An account Queenbee made has a random password nobody knows:
+            // Reset gives it a new one (admin rights) and saves it. An existing
+            // account keeps your password, which Queenbee only saves.
             SettingCard {
                 title: "Windows password";
-                description: "Saved encrypted in the Windows Credential Manager";
+                description: App.b-managed
+                    ? "Random, saved encrypted in the Windows Credential Manager"
+                    : "Your account's password, saved encrypted in the Credential Manager";
+                more: App.b-managed
+                    ? "Nobody needs to know it. If the session can't connect any more (wrong password, or Windows says the account is locked), Reset password gives the account a new random password, saves it and unlocks the account (asks for admin rights)."
+                    : "Queenbee never changes this account's password. If you changed it in Windows, type the new one here so the session can connect.";
                 VerticalLayout {
                     alignment: center;
                     Badge {
@@ -817,8 +888,8 @@ component BeeEditor inherits Rectangle {
                     }
                 }
                 Btn {
-                    text: "Change";
-                    clicked => { App.act("password", App.sel.user); }
+                    text: App.b-managed ? "Reset password" : "Update saved password";
+                    clicked => { App.act(App.b-managed ? "reset-password" : "password", App.sel.user); }
                 }
             }
             SettingCard {
@@ -1195,8 +1266,32 @@ component SystemPage {
                 padding-right: 14px;
                 alignment: start;
                 spacing: 3px;
+                // General, in groups: the app itself, Windows startup, the
+                // sessions while they run, closing, then what can't be undone.
                 if App.system-section == 0: VerticalLayout {
                     spacing: 3px;
+                    SectionHeader {
+                        text: "Queenbee";
+                    }
+                    SettingCard {
+                        title: "Version " + App.app-version;
+                        description: App.update-text;
+                        more: "Queenbee looks for a newer version on GitHub when it opens and every 6 hours. Install downloads the setup, checks it, closes Queenbee and opens the new one; the sessions and settings stay.";
+                        if App.update-available: LinkButton {
+                            text: "What's new";
+                            clicked => { App.act("update-notes", ""); }
+                        }
+                        if App.update-available: Btn {
+                            text: "Install";
+                            glyph: "\u{E896}";
+                            primary: true;
+                            clicked => { App.act("update-install", ""); }
+                        }
+                        if !App.update-available: Btn {
+                            text: "Check now";
+                            clicked => { App.act("update-check", ""); }
+                        }
+                    }
                     SettingCard {
                         title: "Theme";
                         description: "Light, dark, or the same as Windows";
@@ -1206,40 +1301,77 @@ component SystemPage {
                             picked(i) => { App.act("theme", i); }
                         }
                     }
+                    SectionHeader {
+                        text: "Windows startup";
+                    }
                     SettingCard {
-                        title: "Ask before closing";
-                        description: "Asks first when you close Queenbee while sessions are on";
+                        title: "Open at Windows startup";
+                        description: "Opens Queenbee when you sign in to Windows";
+                        more: "Opened inside a schedule run, Queenbee starts the sessions that follow the schedule, so a PC that restarts at night farms again. For that, Windows must also sign you in by itself after a restart.";
                         ToggleSwitch {
-                            on: App.ask-close;
-                            toggled(on) => { App.act("ask-close", on ? "1" : "0"); }
+                            on: App.startup-on;
+                            toggled(on) => { App.act("startup", on ? "1" : "0"); }
                         }
                     }
                     SettingCard {
-                        title: "Stop the sessions when closing";
-                        description: "Closes their sessions when Queenbee closes";
-                        more: "Off: the sessions keep running without Queenbee.";
+                        title: "Open minimized";
+                        description: App.close-to-tray ? "At Windows startup, Queenbee waits next to the clock" : "At Windows startup, Queenbee waits in the taskbar";
                         ToggleSwitch {
-                            on: App.stop-on-close;
+                            enabled: App.startup-on;
+                            on: App.startup-minimized;
+                            toggled(on) => { App.act("startup-minimized", on ? "1" : "0"); }
+                        }
+                    }
+                    SectionHeader {
+                        text: "While sessions run";
+                    }
+                    SettingCard {
+                        title: "Keep the PC awake";
+                        description: "Windows doesn't sleep while a session is on";
+                        more: "A sleeping PC stops every macro. The screen can still turn off and lock. Shutting down or restarting the PC isn't held off.";
+                        ToggleSwitch {
+                            on: App.keep-awake;
+                            toggled(on) => { App.act("keep-awake", on ? "1" : "0"); }
+                        }
+                    }
+                    SectionHeader {
+                        text: "Closing Queenbee";
+                    }
+                    SettingCard {
+                        title: "Keep running next to the clock";
+                        description: "Closing the window hides Queenbee instead of quitting";
+                        more: "Its icon stays in the notification area, next to the clock: click it to open Queenbee, right-click for Start all, Pause all, Stop all or Quit. Schedule, alerts and fixes keep working.";
+                        ToggleSwitch {
+                            on: App.close-to-tray;
+                            toggled(on) => { App.act("close-to-tray", on ? "1" : "0"); }
+                        }
+                    }
+                    SettingCard {
+                        title: "Stop the sessions when quitting";
+                        description: App.close-to-tray ? "Off while Queenbee keeps running next to the clock" : "Closes their sessions when Queenbee quits";
+                        more: "Off: the sessions keep running without Queenbee. While Queenbee keeps running next to the clock, quitting it leaves them running too: use Stop all first.";
+                        ToggleSwitch {
+                            enabled: !App.close-to-tray;
+                            on: App.stop-on-close && !App.close-to-tray;
                             toggled(on) => { App.act("stop-on-close", on ? "1" : "0"); }
                         }
                     }
                     SettingCard {
-                        title: "Warn before a freeze";
-                        description: "When your Roblox or Discord runs";
-                        more: "Asks first when opening or closing a session while your Roblox or Discord runs: the PC freezes for about a second.";
+                        title: "Ask before quitting";
+                        description: "Asks first when you quit Queenbee while sessions are on";
                         ToggleSwitch {
-                            on: App.warn-freeze;
-                            toggled(on) => { App.act("warn-freeze", on ? "1" : "0"); }
+                            on: App.ask-close;
+                            toggled(on) => { App.act("ask-close", on ? "1" : "0"); }
                         }
                     }
                     SectionHeader {
                         text: "Danger zone";
                     }
                     SettingCard {
-                        title: "Close Queenbee";
+                        title: "Quit Queenbee";
                         description: "The sessions keep running unless set otherwise above";
                         Btn {
-                            text: "Close";
+                            text: "Quit";
                             danger: true;
                             clicked => { App.act("quit", ""); }
                         }
@@ -1286,6 +1418,18 @@ component SystemPage {
                     for row[i] in App.alert-rows: SettingCard {
                         title: row.label;
                         description: row.note;
+                        more: row.fix-text;
+                        // Fixing needs the alert: a fix nobody hears about
+                        // would hide a session that keeps failing.
+                        if row.fixable: VerticalLayout {
+                            alignment: center;
+                            CheckLine {
+                                text: "Fix it";
+                                checked: row.fix && row.on;
+                                enabled: row.on;
+                                toggled(on) => { App.act("alert-fix", i + (on ? ":1" : ":0")); }
+                            }
+                        }
                         ToggleSwitch {
                             on: row.on;
                             toggled(on) => { App.act("alert", i + (on ? ":1" : ":0")); }
@@ -1294,6 +1438,18 @@ component SystemPage {
                 }
                 if App.system-section == 2: VerticalLayout {
                     spacing: 3px;
+                    // Without it, a PC that restarts during a run stays idle
+                    // until the next start time.
+                    if App.sched-start-on && !App.startup-on: SettingCard {
+                        title: "Open Queenbee at Windows startup";
+                        description: "Recommended: after a restart, the schedule starts the sessions again";
+                        more: "The schedule only runs while Queenbee is open. With this on, Queenbee opens when you sign in to Windows and, inside a schedule run, starts the sessions. It's also in System > General.";
+                        Btn {
+                            text: "Turn on";
+                            caution: true;
+                            clicked => { App.act("startup", "1"); }
+                        }
+                    }
                     SettingCard {
                         title: "Start the sessions";
                         description: "At this time, on the days below";
@@ -1331,6 +1487,16 @@ component SystemPage {
                         }
                     }
                     SettingCard {
+                        title: "Shut down the PC";
+                        description: "After the stop, once every session is closed";
+                        more: "Sessions that don't follow the schedule count too: while one is open, the PC stays on. Windows warns 1 minute before; run shutdown /a to cancel. After 15 minutes with a session still open, Queenbee gives up and the PC stays on.";
+                        ToggleSwitch {
+                            enabled: App.sched-stop-on;
+                            on: App.sched-shutdown;
+                            toggled(on) => { App.act("sched-shutdown", on ? "1" : "0"); }
+                        }
+                    }
+                    SettingCard {
                         title: "Days";
                         description: "The days it starts";
                         DayChips { }
@@ -1363,21 +1529,7 @@ component SystemPage {
                 if App.system-section == 3: VerticalLayout {
                     spacing: 3px;
                     SettingCard {
-                        title: "Sessions open without a click";
-                        description: App.rdp-files-allowed ? "Windows no longer stops the sessions" : "Queenbee clicks Connect for the sessions";
-                        more: "Since April 2026, Windows shows \"Unknown remote connection\" each time a session opens. Queenbee clicks Connect on it for its sessions, with the clipboard allowed, so they open without you. Optional: Fix brings back the warning of before on this PC (admin rights), which Queenbee remembers per session. Other .rdp files you open get that older warning too.";
-                        if App.rdp-files-allowed: Badge {
-                            text: "On";
-                            tone: Tone.success;
-                        }
-                        if !App.rdp-files-allowed: Btn {
-                            text: "Fix";
-                            caution: true;
-                            clicked => { App.act("allow-rdp-files", ""); }
-                        }
-                    }
-                    SettingCard {
-                        title: "Show them in the taskbar";
+                        title: "Show session windows in the taskbar";
                         description: "Off: minimized session windows stay hidden";
                         more: "Off: minimized \"Remote Desktop Connection\" windows stay out of the taskbar. Open one from its session: Live section, or right-click > Show session window.";
                         ToggleSwitch {
@@ -1425,6 +1577,20 @@ component SystemPage {
                         Badge {
                             text: "On";
                             tone: Tone.success;
+                        }
+                    }
+                    SettingCard {
+                        title: "Sessions open without a click";
+                        description: App.rdp-files-allowed ? "Windows no longer stops the sessions" : "Queenbee clicks Connect for the sessions";
+                        more: "Since April 2026, Windows shows \"Unknown remote connection\" each time a session opens. Queenbee clicks Connect on it for its sessions, with the clipboard allowed, so they open without you. Optional: Fix brings back the warning of before on this PC (admin rights), which Queenbee remembers per session. Other .rdp files you open get that older warning too.";
+                        if App.rdp-files-allowed: Badge {
+                            text: "On";
+                            tone: Tone.success;
+                        }
+                        if !App.rdp-files-allowed: Btn {
+                            text: "Fix";
+                            caution: true;
+                            clicked => { App.act("allow-rdp-files", ""); }
                         }
                     }
                 }
@@ -1789,9 +1955,9 @@ component WarnDialog inherits DialogFrame {
 // QuitDialog asks before closing Queenbee while bees are on, and whether to
 // stop them.
 component QuitDialog inherits DialogFrame {
-    title: "Close Queenbee?";
+    title: "Quit Queenbee?";
     dialog-width: 440px;
-    ok-text: "Close";
+    ok-text: "Quit";
     ok-danger: true;
     ok => { App.dialog-ok("quit"); }
     cancel => { App.dialog-cancel("quit"); }
@@ -1801,8 +1967,10 @@ component QuitDialog inherits DialogFrame {
         color: Theme.text;
         wrap: word-wrap;
     }
-    Note { text: "Closing a session freezes this PC for about a second."; }
-    SwitchLine {
+    // Kept running next to the clock, quitting never stops the sessions
+    // (System > General): no choice to offer.
+    if !App.close-to-tray: Note { text: "Closing a session freezes this PC for about a second."; }
+    if !App.close-to-tray: SwitchLine {
         text: "Also stop the sessions (close them)";
         on: App.quit-stop;
         toggled(on) => { App.quit-stop = on; }
@@ -1814,8 +1982,9 @@ component QuitDialog inherits DialogFrame {
     }
 }
 
-// PasswordDialog saves a bee's Windows password in the Credential Manager.
-// Enter in the box saves too, when it is not empty.
+// PasswordDialog saves an existing account's current Windows password in the
+// Credential Manager, so its session connects alone. It never changes the
+// account's password. Enter in the box saves too, when it is not empty.
 component PasswordDialog inherits DialogFrame {
     title: "Windows password for " + App.pw-user;
     dialog-width: 430px;
@@ -1824,7 +1993,7 @@ component PasswordDialog inherits DialogFrame {
     ok => { App.dialog-ok("password"); }
     cancel => { App.dialog-cancel("password"); }
 
-    Note { text: "Stored encrypted in the Windows Credential Manager (" + App.pw-target + ")."; }
+    Note { text: "Type the account's current Windows password: Queenbee saves it, encrypted in the Credential Manager (" + App.pw-target + "), but doesn't change it."; }
     field := LineEdit {
         input-type: password;
         placeholder-text: "Password";
@@ -2115,6 +2284,32 @@ export component AppWindow inherits Window {
             }
         }
 
+        // The Live section's big view, as the Macro section's.
+        if App.live-big && App.page == 0 && App.hive-open && App.bee-section == 3: Rectangle {
+            x: 0;
+            y: 0;
+            width: root.width;
+            height: root.height;
+            background: Theme.window;
+            // Clicks on the margins stop here instead of reaching the page below.
+            TouchArea { }
+            VerticalLayout {
+                padding: 12px;
+                padding-top: 8px;
+                spacing: 6px;
+                Text {
+                    text: App.sel.user + " · Live";
+                    font-size: 14px;
+                    font-weight: 600;
+                    color: Theme.text;
+                }
+                LiveView {
+                    big: true;
+                    vertical-stretch: 1;
+                }
+            }
+        }
+
         // Toast, bottom right.
         toast := Rectangle {
             // Hidden, it sits 30px further right and transparent, so showing it
@@ -2153,6 +2348,13 @@ export component AppWindow inherits Window {
                     wrap: word-wrap;
                     max-width: 310px;
                 }
+            }
+
+            // A click anywhere on the toast dismisses it, so a long error
+            // does not have to be waited out.
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { App.act("dismiss-toast", ""); }
             }
         }
 
@@ -2237,9 +2439,9 @@ export component AppWindow inherits Window {
                 clicked => { App.act("rename", root.menu-bee.user); }
             }
             MenuEntry {
-                text: "Change Windows password";
+                text: root.menu-bee.managed ? "Reset Windows password" : "Update saved password";
                 glyph: "\u{E8D7}";
-                clicked => { App.act("password", root.menu-bee.user); }
+                clicked => { App.act(root.menu-bee.managed ? "reset-password" : "password", root.menu-bee.user); }
             }
             MenuSeparator { }
             MenuEntry {

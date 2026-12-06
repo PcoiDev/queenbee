@@ -1,5 +1,5 @@
-//! live.rs passes small pictures of a bee's screen from its agent to the
-//! Queenbee window, for the Live tab. Two processes in different Windows
+//! live.rs passes pictures of a bee's screen from its agent to the
+//! Queenbee window, for the Live section of a bee. Two processes in different Windows
 //! sessions take part, and they only share the bee's folder in
 //! `C:\ProgramData\Queenbee`. The bee's session draws its screen even while
 //! its Remote Desktop window is minimized, so its agent (which runs inside
@@ -7,11 +7,19 @@
 //!
 //! 1. while the Live tab shows a bee, Queenbee touches
 //!    `bees\<user>\live-wanted` once a second (`request`);
-//! 2. while that file is less than `WANTED_FOR` old, the agent writes a
-//!    small picture of its screen into `bees\<user>\live.bin` four times
-//!    a second (`wanted`, `write_frame`);
+//! 2. while that file is less than `WANTED_FOR` old, the agent's live
+//!    thread (`serve`) writes a picture of its screen into
+//!    `bees\<user>\live.bin` about 11 times a second, as the Macro view
+//!    does for Revolution's window (`macroview.rs`);
 //! 3. Queenbee reads the picture again only when its file date is newer
-//!    than the one it shows (`read_frame`).
+//!    than the one it shows (`read_frame`), and shrinks it to the size it is
+//!    drawn at, as the Macro view does.
+//!
+//! The picture is the session's whole screen at its own size (shrunk only
+//! past `MAX_WIDTH`), copied with `CAPTUREBLT`: layered windows, such as the
+//! debug overlay Revolution Macro draws over Roblox (where the tokens are,
+//! stats…), are in it, on top of the game as in the session. It is only
+//! watched: nothing done on it reaches the session.
 //!
 //! The file date of `live-wanted` is the whole request: when the Live tab
 //! closes or Queenbee exits, nothing has to be cancelled, and the agent
@@ -23,18 +31,22 @@
 //! the previous one.
 //!
 //! To use the bee (mouse, keyboard), its Remote Desktop window is shown
-//! instead, maximized ("Full screen" in the Live tab).
+//! instead, maximized ("Open session" in the Live section).
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Graphics::Gdi::HDC;
 
 use crate::shared;
 
 /// Largest width of the pictures, in pixels; the height follows the
-/// screen's shape, and a narrower screen keeps its own width.
-const WIDTH: i32 = 640;
+/// screen's shape, and a narrower screen keeps its own width. A bee's
+/// session is rarely wider, so its pictures are usually at full size.
+const MAX_WIDTH: i32 = 1920;
+/// Time between two pictures while Queenbee watches: about 11 a second, as
+/// the Macro view's.
+const GAP: Duration = Duration::from_millis(90);
 /// The agent stops taking pictures this long after Queenbee last asked.
 /// It is three times Queenbee's one-second request interval, so one late
 /// request does not interrupt the pictures.
@@ -133,14 +145,40 @@ pub fn touched_lately(path: &Path) -> bool {
         .is_some_and(|age| age < WANTED_FOR)
 }
 
-/// write_frame takes a picture of this session's screen and writes it to
-/// the bee's `live.bin`, replacing the previous one. It returns an error
-/// when the screen cannot be copied or the file cannot be written; the
-/// agent ignores it and tries again a quarter of a second later.
-pub fn write_frame(user: &str) -> anyhow::Result<()> {
-    let (width, height, pixels) = capture_screen(WIDTH)?;
-    write_frame_file(&frame_path(user), width, height, &pixels)?;
-    Ok(())
+/// serve is the agent's live thread: it never returns. While Queenbee wants
+/// the pictures it copies the screen every `GAP` and writes it when it
+/// changed, or when the last one is a second old (so Queenbee still sees the
+/// picture is live); otherwise it sleeps. A copy or a write that fails is
+/// tried again at the next picture.
+pub fn serve(user: &str) {
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    };
+    // The screen in real pixels, whatever its scale.
+    // SAFETY: plain call for this thread only.
+    unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let mut last: (u32, u32, Vec<u8>) = (0, 0, Vec::new());
+    let mut written_at: Option<Instant> = None;
+    loop {
+        if !wanted(user) {
+            // Forgotten, so the first picture of the next watch is written.
+            last = (0, 0, Vec::new());
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+        let started = Instant::now();
+        if let Ok(picture) = capture_screen(MAX_WIDTH) {
+            let recent = written_at.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
+            if !(recent && picture == last) {
+                let (width, height, pixels) = &picture;
+                if write_frame_file(&frame_path(user), *width, *height, pixels).is_ok() {
+                    last = picture;
+                    written_at = Some(Instant::now());
+                }
+            }
+        }
+        std::thread::sleep(GAP.saturating_sub(started.elapsed()));
+    }
 }
 
 /// write_frame_file writes one picture (red, green, blue, alpha pixels, top
@@ -229,25 +267,50 @@ fn transpose(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
 
 /// capture_screen copies this session's screen, shrunk to at most
 /// `max_width` pixels wide, with the classic Windows drawing functions
-/// (GDI). Returns width, height and the pixels (red, green, blue, alpha),
-/// top line first. Fails when the session has no screen or the copy fails.
+/// (GDI). `CAPTUREBLT` adds the layered windows, which a plain copy leaves
+/// out: Revolution's overlay over Roblox is one. Returns width, height and
+/// the pixels (red, green, blue, alpha), top line first. Fails when the
+/// session has no screen or the copy fails.
 fn capture_screen(max_width: i32) -> anyhow::Result<(u32, u32, Vec<u8>)> {
-    use windows::Win32::Graphics::Gdi::{HALFTONE, SRCCOPY, SetStretchBltMode, StretchBlt};
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-
-    // SAFETY: plain calls.
-    let (screen_width, screen_height) =
-        unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let (screen_width, screen_height) = screen_size();
     if screen_width <= 0 || screen_height <= 0 {
         anyhow::bail!("this session has no screen");
     }
-    let width = max_width.min(screen_width);
-    // Same shape as the screen; the division rounds the height down.
-    let height = (i64::from(screen_height) * i64::from(width) / i64::from(screen_width)) as i32;
+    capture_area(0, 0, screen_width, screen_height, max_width)
+}
+
+/// screen_size returns the width and height of this session's screen, in
+/// pixels (0 when it has none).
+fn screen_size() -> (i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    // SAFETY: plain calls.
+    unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+}
+
+/// capture_area is `capture_screen` for the `area_width` x `area_height`
+/// part of the screen whose top left corner is at `left`, `top`.
+fn capture_area(
+    left: i32,
+    top: i32,
+    area_width: i32,
+    area_height: i32,
+    max_width: i32,
+) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Gdi::{
+        CAPTUREBLT, HALFTONE, SRCCOPY, SetStretchBltMode, StretchBlt,
+    };
+
+    if area_width <= 0 || area_height <= 0 {
+        anyhow::bail!("nothing to copy");
+    }
+    let width = max_width.min(area_width);
+    // Same shape as the area; the division rounds the height down.
+    let height = (i64::from(area_height) * i64::from(width) / i64::from(area_width)) as i32;
     capture(width, height, |memory, screen| {
         // SAFETY: both device contexts are valid during the call.
         unsafe {
-            // HALFTONE: shrinks smoothly instead of dropping pixels.
+            // HALFTONE: shrinks smoothly instead of dropping pixels (an
+            // area no wider than `max_width` is copied as is).
             SetStretchBltMode(memory, HALFTONE);
             StretchBlt(
                 memory,
@@ -256,11 +319,11 @@ fn capture_screen(max_width: i32) -> anyhow::Result<(u32, u32, Vec<u8>)> {
                 width,
                 height,
                 Some(screen),
-                0,
-                0,
-                screen_width,
-                screen_height,
-                SRCCOPY,
+                left,
+                top,
+                area_width,
+                area_height,
+                SRCCOPY | CAPTUREBLT,
             )
             .as_bool()
         }
@@ -383,8 +446,8 @@ mod tests {
     #[test]
     #[ignore]
     fn captures_this_screen() {
-        let (width, height, pixels) = capture_screen(WIDTH).unwrap();
-        assert!(width > 0 && width <= WIDTH as u32 && height > 0);
+        let (width, height, pixels) = capture_screen(MAX_WIDTH).unwrap();
+        assert!(width > 0 && width <= MAX_WIDTH as u32 && height > 0);
         assert_eq!(pixels.len(), width as usize * height as usize * 4);
         // Opaque, and not all black.
         assert!(pixels.chunks(4).all(|p| p[3] == 255));

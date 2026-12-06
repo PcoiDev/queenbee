@@ -3,6 +3,8 @@
 //! Simulator macros in local Remote Desktop sessions, one hidden Windows
 //! account per bee, and the same executable is used in all of these places:
 //! - `queenbee.exe`            : the window you use (normal rights);
+//!   `queenbee.exe --startup` is the same window, opened by Windows at
+//!   sign-in (see `startup.rs`);
 //! - `queenbee.exe --agent`    : runs hidden inside each bee session and
 //!   starts and watches its macro (see `agent.rs`);
 //! - `queenbee.exe --admin …`  : a short admin task, started through the UAC
@@ -15,6 +17,9 @@
 //! - `shared`      : `C:\ProgramData\Queenbee`, shared with the bee sessions
 //! - `alerts`      : alerts when a session needs you (Windows, Discord)
 //! - `schedule`    : when the schedule starts and stops the sessions
+//! - `startup`     : opening Queenbee when you sign in to Windows
+//! - `update`      : newer Queenbee releases and their setup
+//! - `tray`        : the icon next to the clock and its menu
 //! - `admin`       : Windows accounts (create, rename, delete) and other
 //!   tasks that need admin rights
 //! - `agent`       : the in-session macro starter
@@ -25,6 +30,7 @@
 //! - `live`        : the small live picture of a bee's screen
 //! - `macroview`   : a bee's Revolution Macro windows, shown and used from
 //!   Queenbee (pictures one way, mouse and keyboard events the other)
+//! - `robloxlog`   : Roblox disconnected from its game, from its log
 //! - `revolution`  : copying Revolution Macro settings between your PC,
 //!   the bees and saved exports
 //! - `credentials` : Windows passwords in the Credential Manager
@@ -55,10 +61,14 @@ mod rdp;
 mod rdpwrapkit;
 mod registry;
 mod revolution;
+mod robloxlog;
 mod schedule;
 mod sessions;
 mod shared;
 mod shell;
+mod startup;
+mod tray;
+mod update;
 
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
@@ -88,15 +98,97 @@ fn main() -> Result<(), slint::PlatformError> {
     #[cfg(not(debug_assertions))]
     let preview = false;
     if !preview {
+        // One window only: a second Queenbee wouldn't see the session
+        // windows the first one opened, and would open others, which take
+        // the sessions from them. It brings the first one up instead.
+        if another_window_runs() {
+            // Through its icon's window, which also works while it is hidden
+            // next to the clock; by its title for a Queenbee without one.
+            if !tray::ask_running_to_show() {
+                show_other_window();
+            }
+            return Ok(());
+        }
         prepare_this_pc();
     }
 
     // A fixed-size window (720 x 520, see `ui/app.slint`).
-    app::run()
+    app::run(args.first().is_some_and(|arg| arg == startup::ARG))
+}
+
+/// WINDOW_MUTEX is held by the Queenbee window for as long as it runs.
+/// "Local\" keeps it to this Windows session: the agents in the bee sessions
+/// never take it, and another account signed in on the PC may have its own
+/// Queenbee.
+const WINDOW_MUTEX: windows::core::PCWSTR = windows::core::w!("Local\\Queenbee-window");
+
+/// another_window_runs takes `WINDOW_MUTEX` and reports whether another
+/// Queenbee window already held it. The mutex is never released: Windows
+/// frees it when this process ends, which lets the next Queenbee open. When
+/// it can't be made at all, Queenbee opens anyway.
+fn another_window_runs() -> bool {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    // SAFETY: plain calls; GetLastError is read right after CreateMutexW,
+    // which sets ERROR_ALREADY_EXISTS when it opened an existing mutex.
+    unsafe {
+        CreateMutexW(None, false, WINDOW_MUTEX).is_ok() && GetLastError() == ERROR_ALREADY_EXISTS
+    }
+}
+
+/// show_other_window brings the window of the Queenbee already running up,
+/// restored if it was minimized: the window titled "Queenbee" of another
+/// queenbee.exe of this session. Nothing happens if it can't be found.
+fn show_other_window() {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, SW_RESTORE,
+        SetForegroundWindow, ShowWindow,
+    };
+    use windows::core::BOOL;
+
+    struct Search {
+        pids: Vec<u32>,       // the other queenbee.exe of this session
+        found: Option<HWND>,  // their window
+    }
+    unsafe extern "system" fn each(window: HWND, search: LPARAM) -> BOOL {
+        // SAFETY: `search` points to the Search below, alive during
+        // EnumWindows; the title buffer is big enough for GetWindowTextW.
+        unsafe {
+            let search = &mut *(search.0 as *mut Search);
+            let mut pid = 0;
+            GetWindowThreadProcessId(window, Some(&mut pid));
+            let mut title = [0u16; 16];
+            let len = GetWindowTextW(window, &mut title).max(0) as usize;
+            if search.pids.contains(&pid) && String::from_utf16_lossy(&title[..len]) == "Queenbee"
+            {
+                search.found = Some(window);
+                return BOOL(0); // found: stop
+            }
+        }
+        BOOL(1)
+    }
+    let me = std::process::id();
+    let (pids, _) = jobs::family_here("queenbee.exe", &[], &[]);
+    let mut search = Search {
+        pids: pids.into_iter().filter(|&pid| pid != me).collect(),
+        found: None,
+    };
+    // SAFETY: the callback only uses `search` during the call; the window
+    // calls are plain calls on a window handle.
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut search as *mut Search as isize));
+        if let Some(window) = search.found {
+            if IsIconic(window).as_bool() {
+                let _ = ShowWindow(window, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(window);
+        }
+    }
 }
 
 /// prepare_this_pc applies the per-user settings the bees need at every start
-/// of the window, without admin rights. Both steps are best effort: a failed
+/// of the window, without admin rights. Every step is best effort: a failed
 /// registry write is ignored and a failed agent copy is only printed, so the
 /// window still opens.
 fn prepare_this_pc() {
@@ -114,4 +206,6 @@ fn prepare_this_pc() {
     if let Err(e) = shared::install_agent() {
         eprintln!("cannot update the agent: {e:#}");
     }
+    // Keep the startup entry on this copy of Queenbee, if it is on.
+    startup::refresh();
 }

@@ -65,6 +65,16 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{group}\Queenbee"; Filename: "{app}\queenbee.exe"
 Name: "{autodesktop}\Queenbee"; Filename: "{app}\queenbee.exe"; Tasks: desktopicon
 
+[Registry]
+; Queenbee writes its "Open at Windows startup" entry itself (src/startup.rs);
+; ValueType none writes nothing here, and uninsdeletevalue removes the entry
+; on uninstall, so Windows doesn't try to start a deleted queenbee.exe.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Queenbee"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: none; ValueName: "Queenbee"; Flags: uninsdeletevalue
+
 [Run]
 ; "Launch Queenbee" on the last page; a silent install skips it.
 Filename: "{app}\queenbee.exe"; Description: "{cm:LaunchProgram,Queenbee}"; Flags: nowait postinstall skipifsilent
+; A silent install is Queenbee updating itself (System > General > Install,
+; src/update.rs), which closed itself for it: open the new one.
+Filename: "{app}\queenbee.exe"; Flags: nowait skipifnotsilent

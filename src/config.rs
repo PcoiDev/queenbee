@@ -79,6 +79,19 @@ pub struct General {
     /// leave it: open them from Queenbee).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub session_windows_in_taskbar: bool,
+    /// Quit when the window closes, instead of keeping running next to the
+    /// clock (System > General > Keep running next to the clock off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quit_on_close: bool,
+    /// Let Windows sleep while sessions are on (System > General > Keep the
+    /// PC awake off). By default Queenbee keeps it awake, since a sleeping
+    /// PC stops every macro.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_sleep: bool,
+    /// Show the window when Windows opens Queenbee at sign-in (System >
+    /// General > Open minimized off); by default it opens minimized.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_window_at_startup: bool,
     /// Which alerts are on and where they go (System > Alerts).
     #[serde(default, skip_serializing_if = "AlertSettings::is_default")]
     pub alerts: AlertSettings,
@@ -103,6 +116,11 @@ pub struct AlertSettings {
     /// Alerts turned on or off by you, by key; the others use their default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub choices: BTreeMap<String, bool>,
+    /// Whether Queenbee also fixes what an alert reports (restarts Roblox,
+    /// reopens the session…), by key, where you changed it; the others use
+    /// their default (`alerts::Kind::fixes`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fixes: BTreeMap<String, bool>,
 }
 
 impl Default for AlertSettings {
@@ -112,6 +130,7 @@ impl Default for AlertSettings {
             windows: true,
             discord_webhook: String::new(),
             choices: BTreeMap::new(),
+            fixes: BTreeMap::new(),
         }
     }
 }
@@ -143,6 +162,10 @@ pub struct Schedule {
     /// Stop time, minutes after midnight.
     #[serde(default = "default_schedule_stop")]
     pub stop: u16,
+    /// Shut the PC down once every session is closed after the stop time
+    /// (only with `stop_on`).
+    #[serde(default)]
+    pub shutdown: bool,
     /// Days it runs, Monday first.
     #[serde(default = "every_day")]
     pub days: [bool; 7],
@@ -156,6 +179,7 @@ impl Default for Schedule {
             start: default_schedule_start(),
             stop_on: false,
             stop: default_schedule_stop(),
+            shutdown: false,
             days: every_day(),
         }
     }

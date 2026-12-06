@@ -164,19 +164,19 @@ fn termservice_running() -> windows::core::Result<bool> {
 /// GithubRelease is the part of GitHub's "latest release" answer we need
 /// (the rest is ignored).
 #[derive(Deserialize)]
-struct GithubRelease {
-    tag_name: String,         // release's version tag, shown to the user
-    assets: Vec<GithubAsset>, // files attached to the release
+pub struct GithubRelease {
+    pub tag_name: String,         // release's version tag, shown to the user
+    pub assets: Vec<GithubAsset>, // files attached to the release
 }
 
 /// GithubAsset is one file attached to a release, as GitHub describes it.
 #[derive(Deserialize)]
-struct GithubAsset {
-    name: String,                 // file name, compared with SETUP_ASSET_NAME
-    browser_download_url: String, // direct download address
+pub struct GithubAsset {
+    pub name: String,                 // file name, compared with SETUP_ASSET_NAME
+    pub browser_download_url: String, // direct download address
     /// Fingerprint computed by GitHub, e.g. "sha256:1d09b4…". `None` when
     /// GitHub gives none, and the installation is then refused.
-    digest: Option<String>,
+    pub digest: Option<String>,
 }
 
 /// InstallEvent is what `download_and_install` reports to the interface:
@@ -195,6 +195,11 @@ pub fn http_agent() -> ureq::Agent {
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::NativeTls)
+                // ureq's default (WebPki) turns off Windows' trusted roots
+                // and only accepts its own bundled list, which SChannel
+                // rejects for some sites, Discord among them ("unable to
+                // find any user-specified roots"). Use the system store.
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                 .build(),
         )
         .build()
@@ -298,7 +303,7 @@ fn fetch_latest_release(agent: &ureq::Agent) -> anyhow::Result<Release> {
 /// download that fails midway, or goes over `MAX_DOWNLOAD_BYTES`, also
 /// returns an error but leaves the `.part` file behind; the next attempt
 /// overwrites it.
-fn download_verified(
+pub fn download_verified(
     agent: &ureq::Agent,
     url: &str,
     expected_hex: &str,

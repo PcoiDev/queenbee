@@ -28,15 +28,8 @@ jobs:
       # Keeps the compiled dependencies between runs.
       - uses: Swatinem/rust-cache@v2
 
-      # A release whose tests fail gets no setup.
-      - name: Test
-        run: cargo test --release
-
-      - name: Build
-        run: cargo build --release
-
-      # The version written into the setup: the release tag without its
-      # leading "v" ("v1.2.0" gives "1.2.0"). A run by hand has no tag and
+      # The version written into queenbee.exe and the setup: the release
+      # tag without its leading "v" ("v1.2.0" gives "1.2.0"). A run by hand has no tag and
       # gets "0.0.0-dev".
       - name: Version
         id: version
@@ -45,6 +38,19 @@ jobs:
           $tag = "${{ github.event.release.tag_name }}"
           if (-not $tag) { $tag = "0.0.0-dev" }
           "value=$($tag.TrimStart('v'))" >> $env:GITHUB_OUTPUT
+
+      # A release whose tests fail gets no setup. QUEENBEE_VERSION is the
+      # version queenbee.exe reports, which it compares with the latest
+      # release to offer updates (src/update.rs).
+      - name: Test
+        run: cargo test --release
+        env:
+          QUEENBEE_VERSION: ${{ steps.version.outputs.value }}
+
+      - name: Build
+        run: cargo build --release
+        env:
+          QUEENBEE_VERSION: ${{ steps.version.outputs.value }}
 
       # Uses Inno Setup when the runner already has it, and installs it with
       # Chocolatey otherwise. A failed compile fails the run instead of

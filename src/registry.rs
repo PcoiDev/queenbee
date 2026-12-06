@@ -7,7 +7,7 @@
 
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    HKEY, KEY_QUERY_VALUE, REG_DWORD, RRF_NOEXPAND, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
+    HKEY, KEY_QUERY_VALUE, REG_DWORD, REG_SZ, RRF_NOEXPAND, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
     RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegCloseKey, RegDeleteKeyValueW, RegEnumValueW,
     RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
 };
@@ -88,6 +88,27 @@ pub fn write_dword(root: HKEY, subkey: &str, value: &str, data: u32) -> windows:
             REG_DWORD.0,
             Some((&data as *const u32).cast()),
             size_of::<u32>() as u32,
+        )
+    }
+    .ok()
+}
+
+/// write_string writes a text value (REG_SZ), creating the key if needed
+/// and replacing any value of the same name. Like `write_dword`, it only
+/// works under `HKEY_CURRENT_USER` without admin rights.
+pub fn write_string(root: HKEY, subkey: &str, value: &str, data: &str) -> windows::core::Result<()> {
+    let (subkey, value) = (HSTRING::from(subkey), HSTRING::from(value));
+    // REG_SZ is UTF-16 with its final 0, which the size counts.
+    let data: Vec<u16> = data.encode_utf16().chain([0]).collect();
+    // SAFETY: `data` lives during the call and its size in bytes is given.
+    unsafe {
+        RegSetKeyValueW(
+            root,
+            &subkey,
+            &value,
+            REG_SZ.0,
+            Some(data.as_ptr().cast()),
+            (data.len() * size_of::<u16>()) as u32,
         )
     }
     .ok()

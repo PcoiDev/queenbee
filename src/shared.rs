@@ -576,6 +576,10 @@ pub fn remove_bee(user: &str) -> anyhow::Result<()> {
 pub enum AgentCommand {
     StartMacro,   // start the macro if it isn't running
     RestartMacro, // close the macro and start it again
+    /// Close Roblox and the macro and start the macro again, which opens
+    /// Roblox and joins the game: what fixes a Roblox disconnected from the
+    /// game, or one using too much memory.
+    RestartRoblox,
     StopMacro,    // close the macro and don't restart it
     /// Stop the macro and sign the bee's session out.
     SignOut,
@@ -590,6 +594,7 @@ impl AgentCommand {
         match self {
             AgentCommand::StartMacro => "start-macro",
             AgentCommand::RestartMacro => "restart-macro",
+            AgentCommand::RestartRoblox => "restart-roblox",
             AgentCommand::StopMacro => "stop-macro",
             AgentCommand::SignOut => "sign-out",
             AgentCommand::ImportSettings => "import-settings",
@@ -602,6 +607,7 @@ impl AgentCommand {
         match text.trim() {
             "start-macro" => Some(AgentCommand::StartMacro),
             "restart-macro" => Some(AgentCommand::RestartMacro),
+            "restart-roblox" => Some(AgentCommand::RestartRoblox),
             "stop-macro" => Some(AgentCommand::StopMacro),
             "sign-out" => Some(AgentCommand::SignOut),
             "import-settings" => Some(AgentCommand::ImportSettings),
@@ -658,6 +664,11 @@ pub struct AgentStatus {
     /// Crashed macros the agent restarted since it started; `alerts.rs`
     /// alerts when it grows. Always 0 from older agents.
     pub macro_restarts: u32,
+    /// Roblox lost the game server, with the reason it gave ("Lost
+    /// connection to the game server, please reconnect (Error Code: 277)"),
+    /// until it joins a game again (`robloxlog.rs`). `None` from older
+    /// agents.
+    pub roblox_disconnected: Option<String>,
 }
 
 impl AgentStatus {
@@ -756,6 +767,7 @@ mod tests {
         for command in [
             AgentCommand::StartMacro,
             AgentCommand::RestartMacro,
+            AgentCommand::RestartRoblox,
             AgentCommand::StopMacro,
             AgentCommand::SignOut,
             AgentCommand::ImportSettings,
