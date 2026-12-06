@@ -504,6 +504,8 @@ enum Dialog {
         apps: Vec<String>,
         dont_ask: bool,
     },
+    /// A newer Queenbee was found: offers to install it.
+    Update,
     /// Closing Queenbee while bees are on. `stop` signs the bees out on the
     /// way out; `dont_ask` skips this dialog next time. `stop` starts from
     /// the saved setting, `dont_ask` unticked; OK saves both.
@@ -1096,6 +1098,10 @@ impl QueenbeeApp {
             self.update = match answer {
                 Ok(Some(release)) => {
                     if known.as_deref() != Some(release.version.as_str()) {
+                        // Only over a free window: never replaces a form being filled in.
+                        if self.dialog.is_none() {
+                            self.dialog = Some(Dialog::Update);
+                        }
                         self.set_status(
                             format!(
                                 "Queenbee {} is available: System > General > Install.",
@@ -3496,6 +3502,7 @@ impl QueenbeeApp {
                     });
                 }
             }
+            ("update", Some(Dialog::Update)) => self.install_update(),
             ("quit", Some(Dialog::Quit { .. })) => {
                 // The dialog only offers the choice when quitting can stop
                 // the sessions (`stops_on_quit`).
@@ -3910,6 +3917,7 @@ impl QueenbeeApp {
             Some(Dialog::Delete { .. }) => "delete",
             Some(Dialog::SessionWarning { .. }) => "warn",
             Some(Dialog::Quit { .. }) => "quit",
+            Some(Dialog::Update) => "update",
             Some(Dialog::Copy(_)) => "copy",
             Some(Dialog::Rename { .. }) => "rename",
         }));
@@ -3949,7 +3957,7 @@ impl QueenbeeApp {
                     g.set_rc_p_accounts(form.parts.accounts);
                     g.set_rc_p_profiles(form.parts.profiles);
                 }
-                None => {}
+                None | Some(Dialog::Update) => {}
             }
             if self.password_dialog.is_some() {
                 g.set_pw_text(SharedString::new());
@@ -4034,7 +4042,7 @@ impl QueenbeeApp {
                 )
                 .into(),
             ),
-            None => {}
+            None | Some(Dialog::Update) => {}
         }
         if let Some(dialog) = &self.password_dialog {
             g.set_pw_user(s(&dialog.user));

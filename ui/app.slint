@@ -1980,6 +1980,23 @@ component QuitDialog inherits DialogFrame {
     }
 }
 
+// UpdateDialog offers the newer Queenbee found at start-up: Install downloads
+// it and restarts into the setup, Later closes the dialog.
+component UpdateDialog inherits DialogFrame {
+    title: "Update available";
+    dialog-width: 440px;
+    ok-text: "Install";
+    cancel-text: "Later";
+    ok => { App.dialog-ok("update"); }
+    cancel => { App.dialog-cancel("update"); }
+
+    Text {
+        text: App.update-text + ". Your sessions and settings are kept.";
+        color: Theme.text;
+        wrap: word-wrap;
+    }
+}
+
 // PasswordDialog saves an existing account's current Windows password in the
 // Credential Manager, so its session connects alone. It never changes the
 // account's password. Enter in the box saves too, when it is not empty.
@@ -2362,6 +2379,7 @@ export component AppWindow inherits Window {
         if App.dialog == "delete": DeleteDialog { width: 100%; height: 100%; }
         if App.dialog == "warn": WarnDialog { width: 100%; height: 100%; }
         if App.dialog == "quit": QuitDialog { width: 100%; height: 100%; }
+        if App.dialog == "update": UpdateDialog { width: 100%; height: 100%; }
         if App.dialog == "copy": CopyDialog { width: 100%; height: 100%; }
         if App.dialog == "rename": RenameDialog { width: 100%; height: 100%; }
         if App.install-open: InstallDialog { width: 100%; height: 100%; }
