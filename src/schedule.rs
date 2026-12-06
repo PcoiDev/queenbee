@@ -181,6 +181,29 @@ pub fn summary(schedule: &Schedule, now: Moment) -> String {
     text
 }
 
+/// in_run reports whether `now` falls inside a run of the schedule: its
+/// last start time came and its stop time hasn't yet. Queenbee opened by
+/// Windows at sign-in asks this to start the sessions it would have started
+/// had it been open then (a PC restarted at night). Without a stop time, a
+/// run lasts a day from its start.
+pub fn in_run(schedule: &Schedule, now: Moment) -> bool {
+    // The latest event at or before `now`, within the last 8 days.
+    let latest = (0..=8)
+        .flat_map(|offset| {
+            let day = now.day() - offset;
+            [(Event::Start, schedule.start), (Event::Stop, schedule.stop)]
+                .map(|(event, minute)| (event, Moment(day * MINUTES_PER_DAY + i64::from(minute))))
+        })
+        .filter(|(_, at)| *at <= now)
+        .filter(|(event, at)| events_at(schedule, *at).contains(event))
+        // A start and a stop at the same minute: the stop came last.
+        .max_by_key(|(event, at)| (*at, *event == Event::Stop));
+    match latest {
+        Some((Event::Start, at)) => schedule.stop_on || now.0 - at.0 < MINUTES_PER_DAY,
+        _ => false,
+    }
+}
+
 /// next returns the first event after `now` within 8 days, and its moment.
 fn next(schedule: &Schedule, now: Moment) -> Option<(Event, Moment)> {
     (0..=8)
@@ -205,6 +228,7 @@ mod tests {
             start,
             stop_on: true,
             stop,
+            shutdown: false,
             days,
         }
     }
@@ -252,6 +276,44 @@ mod tests {
         );
         assert!(due(&plan, Moment(nine.0 - 1), Moment(nine.0 + 60)).is_empty());
         assert!(due(&plan, nine, Moment(nine.0 + 1)).is_empty());
+    }
+
+    /// in_run_follows_overnight_runs runs 22:00 to 08:00 on Fridays only: a
+    /// PC that restarts at 03:00 on Saturday is inside the run, one that
+    /// restarts at 09:00 on Saturday or at 03:00 on Friday is not, and the
+    /// minutes of the start and of the stop count as inside and outside.
+    #[test]
+    fn in_run_follows_overnight_runs() {
+        let mut days = [false; 7];
+        days[4] = true; // Friday
+        let plan = schedule(22 * 60, 8 * 60, days);
+        // 2026-12-11 is a Friday.
+        let at = |day, minute: u16| Moment::from_date(2026, 12, day, minute);
+        assert!(in_run(&plan, at(12, 3 * 60)));
+        assert!(in_run(&plan, at(11, 22 * 60)));
+        assert!(!in_run(&plan, at(12, 8 * 60)));
+        assert!(!in_run(&plan, at(12, 9 * 60)));
+        assert!(!in_run(&plan, at(11, 3 * 60)));
+        assert!(!in_run(&plan, at(11, 21 * 60 + 59)));
+    }
+
+    /// in_run_without_stop_lasts_a_day checks a schedule with only a start
+    /// at 09:00 every day: inside right after it, and every later moment
+    /// too, since each day's start begins a new run.
+    #[test]
+    fn in_run_without_stop_lasts_a_day() {
+        let mut plan = schedule(9 * 60, 17 * 60, [true; 7]);
+        plan.stop_on = false;
+        let at = |minute: u16| Moment::from_date(2026, 12, 7, minute);
+        assert!(in_run(&plan, at(9 * 60)));
+        assert!(in_run(&plan, at(20 * 60)));
+        assert!(in_run(&plan, at(8 * 60)), "yesterday's run");
+        // Only Mondays: on Tuesday 10:00 the Monday run is over.
+        plan.days = [true, false, false, false, false, false, false];
+        assert!(!in_run(&plan, Moment::from_date(2026, 12, 8, 10 * 60)));
+        let mut off = plan.clone();
+        off.start_on = false;
+        assert!(!in_run(&off, at(10 * 60)));
     }
 
     /// summary_names_days_and_the_next_event checks the line the Schedule

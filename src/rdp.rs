@@ -408,10 +408,13 @@ fn warning_dialogs(pid: u32, host: Ipv4Addr) -> Vec<HWND> {
 
 /// session_windows lists the visible top-level windows showing the bee at
 /// `host`: those of the mstsc process `pid` if we started it, otherwise any
-/// window whose title starts with the address ("127.0.0.2 - Remote Desktop
-/// Connection", in any language), e.g. opened before Queenbee restarted.
-/// With a `pid`, titles are not checked, so every visible window of that
-/// process counts, including its dialogs.
+/// window whose title names the address (`title_shows`), e.g. opened before
+/// Queenbee restarted. With a `pid`, titles are not checked, so every
+/// visible window of that process counts, including its dialogs.
+///
+/// Missing a window here is costly: Queenbee then opens another one, whose
+/// connection takes the session from the first (Windows disconnects it,
+/// reason 5), so the session's window closes and comes back.
 fn session_windows(pid: Option<u32>, host: Ipv4Addr) -> Vec<HWND> {
     use windows::Win32::Foundation::LPARAM;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -423,7 +426,7 @@ fn session_windows(pid: Option<u32>, host: Ipv4Addr) -> Vec<HWND> {
     /// which only passes one number (`LPARAM`) to the callback.
     struct Search {
         pid: Option<u32>, // mstsc process to match, if known
-        title: String,    // title prefix "<host> - ", used without a pid
+        host: String,     // address the title names, used without a pid
         found: Vec<HWND>, // matching windows, in Windows' order
     }
     /// each is called by EnumWindows for every top-level window and adds it
@@ -444,8 +447,8 @@ fn session_windows(pid: Option<u32>, host: Ipv4Addr) -> Vec<HWND> {
                 }
                 None => {
                     let mut buffer = [0u16; 256];
-                    let len = GetWindowTextW(window, &mut buffer) as usize;
-                    String::from_utf16_lossy(&buffer[..len]).starts_with(&search.title)
+                    let len = GetWindowTextW(window, &mut buffer).max(0) as usize;
+                    title_shows(&String::from_utf16_lossy(&buffer[..len]), &search.host)
                 }
             };
             if matches {
@@ -456,7 +459,7 @@ fn session_windows(pid: Option<u32>, host: Ipv4Addr) -> Vec<HWND> {
     }
     let mut search = Search {
         pid,
-        title: format!("{host} - "),
+        host: host.to_string(),
         found: Vec::new(),
     };
     // SAFETY: the callback only uses `search` during the call.
@@ -464,6 +467,22 @@ fn session_windows(pid: Option<u32>, host: Ipv4Addr) -> Vec<HWND> {
         let _ = EnumWindows(Some(each), LPARAM(&mut search as *mut Search as isize));
     }
     search.found
+}
+
+/// title_shows reports whether a Remote Desktop window title names the
+/// address `host`. mstsc titles a window opened from an .rdp file "<file
+/// name> - <address> - Remote Desktop Connection" (Queenbee's files are
+/// named after the account: "main-account - 127.0.0.2 - …"), and one opened
+/// without a file "<address> - …", in the language of Windows. The address
+/// may carry a port ("127.0.0.2:3390"). Parts are compared whole, so
+/// 127.0.0.2 never matches 127.0.0.21.
+fn title_shows(title: &str, host: &str) -> bool {
+    title.split(" - ").any(|part| {
+        part == host
+            || part
+                .strip_prefix(host)
+                .is_some_and(|rest| rest.starts_with(':'))
+    })
 }
 
 /// has_window reports whether a visible window shows the bee at `host`,
@@ -611,6 +630,23 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
+    /// titles_name_the_address checks real mstsc titles: opened from
+    /// Queenbee's .rdp file (the account name first, as seen on a French
+    /// Windows), opened by address, with a port, and never another address
+    /// that only begins the same.
+    #[test]
+    fn titles_name_the_address() {
+        let host = "127.0.0.2";
+        assert!(title_shows(
+            "main-account - 127.0.0.2 - Connexion Bureau à distance",
+            host
+        ));
+        assert!(title_shows("127.0.0.2 - Remote Desktop Connection", host));
+        assert!(title_shows("bot1 - 127.0.0.2:3390 - Remote Desktop Connection", host));
+        assert!(!title_shows("bot1 - 127.0.0.21 - Remote Desktop Connection", host));
+        assert!(!title_shows("Remote Desktop Connection", host));
+    }
+
     /// rdp_file_has_address_user_and_resolution builds the file for one bee
     /// on the default port and on port 3390. It protects the settings the
     /// macros depend on (address, user, fixed resolution, minimized light
@@ -674,5 +710,18 @@ mod tests {
         let _ = mstsc.wait();
         assert!(shown, "mstsc showed no warning");
         assert!(answered, "the warning is still open");
+    }
+}
+
+#[cfg(test)]
+mod live_check {
+    /// finds_the_open_session_window looks for the window of the session at
+    /// 127.0.0.2 by its title, as a restarted Queenbee does. Only run it
+    /// while that session's window is open:
+    /// `cargo test finds_the_open_session_window -- --ignored`.
+    #[test]
+    #[ignore]
+    fn finds_the_open_session_window() {
+        assert!(super::has_window(None, "127.0.0.2".parse().unwrap()));
     }
 }

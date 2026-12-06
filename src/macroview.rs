@@ -23,7 +23,9 @@
 //! sign-in and its links. The agent lists them all
 //! (`find_windows`), shows the newest one as soon as it appears, the one picked in
 //! Queenbee's tabs when you pick one, and the first one left when the one
-//! shown closes. A pick carries a number that grows at each click, so
+//! shown closes. Roblox, which Revolution launches, and the overlays it
+//! draws over Roblox are left out: they are watched in the Live section
+//! (`live.rs`). A pick carries a number that grows at each click, so
 //! picking the same window again after a new one opened still counts, and
 //! a pick read again every second is applied once.
 //!
@@ -76,7 +78,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WS_EX_TOOLWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::core::BOOL;
 
@@ -1090,8 +1092,9 @@ fn crop(
 
 /// Programs Revolution starts whose windows are never shown: WebView2, which
 /// draws inside Revolution's own windows, and whose other windows are menus
-/// and tooltips.
-const HIDDEN_HELPERS: [&str; 1] = ["msedgewebview2.exe"];
+/// and tooltips, and Roblox, which Revolution launches: the game and the
+/// overlay drawn over it are watched in the Live section, not used here.
+const HIDDEN_HELPERS: [&str; 2] = ["msedgewebview2.exe", jobs::ROBLOX_PLAYER];
 /// Browsers, whose windows are shown even when Revolution did not start them
 /// itself: links and the Revolution account's sign-in open in the default
 /// browser, which may already run. A bee session runs nothing else that
@@ -1179,6 +1182,12 @@ fn is_folder_window(window: HWND) -> bool {
 /// size is the minimized one, and `unminimize` brings the real one back).
 /// Windows of other programs than Revolution (`own` false) must also not be
 /// tool windows, which browsers use for their popups and menus.
+///
+/// Overlays are never listed either: the windows Revolution draws over
+/// Roblox (tokens, stats…) let the clicks through (`WS_EX_TRANSPARENT`) or
+/// never take the focus (`WS_EX_NOACTIVATE`), which a window meant to be
+/// used never does. They are part of the game's picture, in the Live
+/// section.
 fn listable(window: HWND, own: bool) -> bool {
     // SAFETY: plain calls with valid out-pointers; failures count as "no".
     unsafe {
@@ -1188,7 +1197,11 @@ fn listable(window: HWND, own: bool) -> bool {
         {
             return false;
         }
-        if !own && GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
+        let style = GetWindowLongW(window, GWL_EXSTYLE) as u32;
+        if style & (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) != 0 {
+            return false;
+        }
+        if !own && style & WS_EX_TOOLWINDOW.0 != 0 {
             return false;
         }
         let mut class = [0u16; 64];
