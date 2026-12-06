@@ -18,11 +18,11 @@ Windows asks for admin rights only when Queenbee creates a session's account or 
 
 ## Features
 
-- **Sessions in one click.** Queenbee creates the Windows account and keeps its password in the Windows Credential Manager. You can also use an account you already have.
+- **Sessions in one click.** Queenbee creates the Windows account and keeps its password in the Windows Credential Manager. You can also use an account you already have. If you lose access to an account Queenbee made, **Reset password** gives it a new one and unlocks it.
 - **Start all, Pause all, Stop all**, or a switch per session. Start all opens the sessions one at a time, so your PC never freezes. Session windows open minimized and never take focus from your game.
 - **Revolution Macro inside Queenbee.** Each session's Macro tab shows its Revolution window. You can click, scroll and type in it, open it full size, and switch between its other windows (AI Studio, sign-in, dialogs). Your real mouse and keyboard are never used.
-- **Live view** shows each session's screen, with Revolution's overlay on top of the game (where the tokens are). Open the session when you want to take over.
-- **Alerts** when a session needs you: it closed, the macro stopped, Roblox is gone or disconnected (error 277, kicked), or it stopped responding. Tick **Fix it** and Queenbee also fixes it by itself: it reopens the session, restarts the macro or Roblox, up to 3 times an hour per session. Pick the ones you want. They show up as Windows notifications and, if you add a webhook, in a Discord channel with a picture of the session's game.
+- **Live view** shows each session's screen, with Revolution's overlay on top of the game (where the tokens are), in a big view if you want. It is view only: open the session when you want to take over.
+- **Alerts** when a session needs you: it closed, the macro stopped, Roblox is gone or disconnected (error 277, kicked), or it stopped responding. Tick **Fix it** and Queenbee also fixes it by itself: it reopens the session, restarts the macro or Roblox, up to 3 times an hour per session. Pick the ones you want. They show up as Windows notifications and, if you add a webhook, in a Discord channel as an embed with the session's name, the problem and a picture of its game, colored red, orange or green by how bad it is.
 - **Schedule** to start and stop the sessions at set times, like 22:00 to 08:00 on weeknights, and shut the PC down once they are all closed. Queenbee can open when you sign in to Windows, so the schedule starts the sessions again after a restart.
 - **Light on your PC.** Each session has a memory cap (6 GB by default) and an FPS cap (30 by default). There is also a low RAM mode, and the accounts Queenbee creates run without OneDrive, Edge, Teams and other background apps.
 - **The macro keeps running.** If it crashes, Queenbee restarts it and presses Start, and the PC doesn't go to sleep while a session is on.
