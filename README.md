@@ -1,73 +1,51 @@
-# Queenbee
+<div align="center">
+  <img src="assets/queenbee.png" alt="Queenbee" width="256" height="256" />
+  <h1>Queenbee</h1>
+  <p>Run your Bee Swarm Simulator alts on one PC, each with its own Revolution Macro.</p>
+</div>
 
-Queenbee runs your Bee Swarm Simulator macros ([Natro Macro](https://github.com/NatroTeam/NatroMacro) or Revolution Macro) on alt accounts. Each alt is a bee (session): its own Windows account and Remote Desktop session on your PC. Queenbee gives you one window to start, stop and watch them all.
+## What it does
 
-## Features
-
-- **New bee in one click.** Queenbee creates a hidden Windows account for the bee, with a random password kept in the Windows Credential Manager. You can also use an account you already have, and rename a bee later along with its account.
-- **Start all, Pause all, Stop all** (F1, F2, F3), or a switch per bee. Session windows open minimized, never take the focus from your game, and stay out of the taskbar.
-- **No clicks needed.** Queenbee answers Windows' "Unknown remote connection" warning by itself, so the bees start while you play.
-- **One macro per bee.** Each bee runs its own copy of Natro (patched so it only closes its own Roblox) or of Revolution, with its own settings.
-- **Copy Revolution settings** between your PC, your bees and saved exports: presets, movement profiles, app settings, hotbar, accounts.
-- **Edit Natro settings live** from Queenbee. It keeps a backup and restarts the macro.
-- **Memory cap per bee** (6 GB by default) and a **low RAM mode** that puts Roblox on its lowest graphics and frees unused memory every minute.
-- **The macro keeps running.** If it crashes, the bee's agent restarts it and presses its Start key.
-- **FPS cap per bee** (30 by default), so the bees leave CPU for each other.
-- **Live view** of each bee's screen, 4 pictures a second. Full screen opens the real session so you can use it with your mouse and keyboard.
-- **Light sessions.** In the accounts Queenbee made, only Roblox and the macro run: no OneDrive, Edge, Teams or background apps.
-- **RDPWrapKit** (needed on Windows Home to open several sessions) is detected, and Queenbee installs it for you.
-- Light or dark theme, like Windows.
+Each alt gets its own session: a hidden Windows account with its own Remote Desktop screen, Roblox and a copy of Revolution Macro. You keep playing on your own screen while the alts farm in the background. Queenbee lets you start, stop and watch all of them from one window.
 
 ## Install
 
-1. Go to [Releases](https://github.com/PcoiDev/queenbee/releases) and download the latest `Queenbee-Setup-<version>.exe`.
-2. Run it. It installs Queenbee for your account only, without admin rights.
-3. Open Queenbee, choose your macro in System > Macros, then click **New bee**.
+1. Download `Queenbee-Setup-<version>.exe` from [Releases](https://github.com/PcoiDev/queenbee/releases) and run it. No admin rights needed.
+2. Open Queenbee and pick your `RevolutionMacro.exe` in **System > Folders**.
+3. Click **New session**.
 
-Windows asks for admin rights only when you create a bee account or install RDPWrapKit.
+Windows asks for admin rights only when Queenbee creates a session's account or installs RDPWrapKit. Windows Home needs RDPWrapKit to run several sessions at once, and Queenbee installs it for you.
 
-## Optimizing your PC for bees
+## Features
 
-These tips come from a [community guide on Discord](https://discord.gg/revolutionmacro). If you run into problems, ask in the Discord's support forums (Macro help).
+- **Sessions in one click.** Queenbee creates the Windows account and keeps its password in the Windows Credential Manager. You can also use an account you already have.
+- **Start all, Pause all, Stop all**, or a switch per session. Session windows open minimized and never take focus from your game.
+- **Revolution Macro inside Queenbee.** Each session's Macro tab shows its Revolution window. You can click, scroll and type in it, open it full size, and switch between its other windows (AI Studio, sign-in, dialogs). Your real mouse and keyboard are never used.
+- **Live view** shows each session's screen. Open it full screen when you want to take over.
+- **Alerts** when a session needs you: it closed, the macro stopped, Roblox is gone, or it stopped responding. Pick the ones you want. They show up as Windows notifications and, if you add a webhook, in a Discord channel.
+- **Schedule** to start and stop the sessions at set times, like 22:00 to 08:00 on weeknights.
+- **Light on your PC.** Each session has a memory cap (6 GB by default) and an FPS cap (30 by default). There is also a low RAM mode, and the accounts Queenbee creates run without OneDrive, Edge, Teams and other background apps.
+- **The macro keeps running.** If it crashes, Queenbee restarts it and presses Start.
+- **Copy Revolution settings** between your PC, your sessions and saved exports.
 
-### What Queenbee does for you
+## How many sessions can I run?
 
-In every bee (session), before Roblox starts:
+RAM is the real limit. Plan on about 6 GB per session, plus what you need for yourself. The Sessions tab shows how much memory your sessions use and how much their caps add up to.
 
-- **FPS cap** (30 FPS by default, per bee in Session settings): written into Roblox's `GlobalBasicSettings_13.xml` and into Revolution's own Roblox FPS setting.
-- **Lowest graphics** with low RAM mode: lowest graphics quality and textures, no anti-aliasing, and unused memory given back every minute.
-- **Windows visual effects** set to best performance, no transparency, no tips or background apps (in the bee accounts Queenbee creates).
-- **Debloat**: OneDrive, Edge, Teams, Copilot, Xbox, news… removed from the bee accounts Queenbee creates, without touching your own account.
-- **Light Remote Desktop**: fixed resolution, no sound, no wallpaper, no shared drives or printers (no need for Remote Desktop Plus).
+For the CPU, open Task Manager > Performance > CPU and note the number of logical processors. Keep 4 for Windows and your own game, then divide the rest by 2. With 16 logical processors, that's 6 sessions. If your base speed is under 2.5 GHz, run fewer.
 
-### How many bees (sessions) can my PC run?
+## Tips
 
-RAM is the hard limit: your CPU may allow more bees, but not without enough memory. Queenbee's Hive shows your RAM and what the bees' memory caps add up to (6 GB per bee by default).
+- **Eco mode** in Revolution (Settings > AI gather) uses less CPU and GPU, but gathers slightly worse.
+- **A private server** cuts lag and keeps you in your region.
+- **On your own PC**, Queenbee changes nothing. [O&O ShutUp10++](https://www.oo-software.com/en/shutup10) and restarting now and then can also help.
 
-For the CPU, look at Task Manager > Performance > CPU:
-
-- **Base speed.** Above 2.5 GHz, your CPU should handle one bee per 2 logical processors. Below 2.5 GHz it may still work, but the bees will be slower and you can run fewer of them.
-- **Logical processors.** Keep 4 for Windows and your own game, then divide by 2. Example: 16 logical processors give (16 − 4) ÷ 2 = 6 bees.
-
-### What is left to you
-
-- **Revolution's Eco mode** (Settings > AI gather) makes the macro use less GPU and CPU, at the cost of slightly worse gathering. It's your call, so Queenbee leaves it alone.
-- **Private servers.** A Bee Swarm Simulator private server lowers lag and keeps you in your region. It isn't free; skip it if you don't want to spend money.
-- **Your own PC** (Queenbee never changes it):
-  - [O&O ShutUp10++](https://www.oo-software.com/en/shutup10) turns off background data collection and updates, which can lower RAM and CPU use.
-  - A Windows debloater (search "Windows debloater" on GitHub, "Quick method", in PowerShell as administrator) removes apps it considers useless, including apps of the other accounts on your PC. Check what it removes before you run it.
-  - Visual effects: System Properties (Windows 11: search "View advanced system settings"; Windows 10: right-click This PC > Properties > Advanced system settings) > Performance > Settings.
-  - [Process Lasso](https://bitsum.com/) with ProBalance turned on for every user can keep the PC responsive. It is not known whether it works with RDPWrapKit.
-  - Delete files you don't need and restart your PC whenever you can.
-
-### Rotation (not in Revolution Macro yet)
-
-With two private servers and guiding alts, the alts wait in the second server until their guiding passive is almost ready, then join the first one, where you and the other alts are. If they make it in time they stay; otherwise they go back to the second server. This keeps the main server from lagging.
+These tips come from the [Revolution Macro Discord](https://discord.gg/revolutionmacro). Ask there if something doesn't work.
 
 ## Build from source
 
 ```powershell
-cargo run              # development build
+cargo run
 cargo build --release
 cargo test
 ```

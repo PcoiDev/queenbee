@@ -408,10 +408,12 @@ fn private_bytes(pid: u32) -> u64 {
 /// One entry of the process list: what this file needs to find a program.
 struct ProcessInfo {
     pid: u32, // process id
+    parent: u32, // id of the process that started it (it may have ended since)
     name: String, // executable file name, like "RobloxPlayerBeta.exe"
 }
 
-/// Every process of the PC (id and file name), from a Toolhelp snapshot.
+/// Every process of the PC (id, parent and file name), from a Toolhelp
+/// snapshot.
 /// Returns an empty list if the snapshot cannot be taken.
 fn processes() -> Vec<ProcessInfo> {
     let mut list = Vec::new();
@@ -433,6 +435,7 @@ fn processes() -> Vec<ProcessInfo> {
                 .unwrap_or(entry.szExeFile.len());
             list.push(ProcessInfo {
                 pid: entry.th32ProcessID,
+                parent: entry.th32ParentProcessID,
                 name: String::from_utf16_lossy(&entry.szExeFile[..len]),
             });
             more = Process32NextW(snapshot, &mut entry).is_ok();
@@ -471,6 +474,46 @@ pub fn running_here(names: &[&str]) -> Vec<String> {
         }
     }
     found
+}
+
+/// family_here returns the programs of this session that belong to the
+/// program `name`, as two lists of ids: the programs named `name`, then the
+/// others, which are the programs they started (and those started in turn,
+/// at any depth) and the programs named in `also`. Programs named in `skip`
+/// are left out with everything they started.
+///
+/// A parent id can belong to a program that ended and whose id Windows gave
+/// to a new one; the session check keeps such a mix-up inside this session,
+/// where it only adds a window to look at.
+pub fn family_here(name: &str, skip: &[&str], also: &[&str]) -> (Vec<u32>, Vec<u32>) {
+    let session = current_session();
+    let here: Vec<ProcessInfo> = processes()
+        .into_iter()
+        .filter(|p| session_of(p.pid) == session)
+        .collect();
+    let named = |p: &ProcessInfo, names: &[&str]| names.iter().any(|n| p.name.eq_ignore_ascii_case(n));
+    let roots: Vec<u32> = here.iter().filter(|p| p.name.eq_ignore_ascii_case(name)).map(|p| p.pid).collect();
+    let mut family = roots.clone();
+    // One more generation at each pass, until a pass adds nobody.
+    loop {
+        let children: Vec<u32> = here
+            .iter()
+            .filter(|p| !family.contains(&p.pid) && family.contains(&p.parent) && !named(p, skip))
+            .map(|p| p.pid)
+            .collect();
+        if children.is_empty() {
+            break;
+        }
+        family.extend(children);
+    }
+    let mut others: Vec<u32> = family.split_off(roots.len());
+    let browsers: Vec<u32> = here
+        .iter()
+        .filter(|p| named(p, also) && !roots.contains(&p.pid) && !others.contains(&p.pid))
+        .map(|p| p.pid)
+        .collect();
+    others.extend(browsers);
+    (roots, others)
 }
 
 /// Closes the programs in `names` running in this session (never another

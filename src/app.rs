@@ -3,7 +3,7 @@
 //! 11 Fluent style) into actions, and pushes the state back into the window.
 //! The window has no logic of its own. It shows what `sync` writes into the
 //! `App` global and sends clicks back through the `act`, `bee-changed`,
-//! `natro-set`, `dialog-ok` and `dialog-cancel` callbacks.
+//! `dialog-ok` and `dialog-cancel` callbacks.
 //!
 //! Layout (a fixed-size window):
 //! ```text
@@ -11,18 +11,19 @@
 //! │ page of the selected tab                              │
 //! │   Macro page: sections on the left, bee picker right  │
 //! ├───────────────────────────────────────────────────────┤
-//! │ ▶ Start all F1  ⏸ Pause all F2  ■ Stop all F3   2 of 3 │
+//! │ ▶ Start all  ⏸ Pause all  ■ Stop all   2 of 3 │
 //! └───────────────────────────────────────────────────────┘
 //! ```
 //! - Hive: running bees and memory at a glance, then every bee with an
 //!   on/off switch; click one to open its settings right under it (saved
-//!   as you change them), in four sections: Account, Macro, Session and
-//!   Live (a picture of the bee's screen);
-//! - Macro: the selected bee's Natro settings (applied live), or its
-//!   Revolution presets and the copy window;
-//! - System: General, Macros (where your Natro and Revolution are),
-//!   Remote Desktop (RDPWrapKit, the Remote Desktop warning, session
-//!   windows), Folders.
+//!   as you change them), in four sections: Account, Session, Macro (the
+//!   bee's Revolution Macro window, used from here) and Live (a picture of
+//!   the bee's screen);
+//! - Macro: the selected bee's Revolution presets and the copy window;
+//! - System: General, Alerts (which alerts, Windows and Discord), Schedule
+//!   (when the sessions start and stop), Remote Desktop (RDPWrapKit, the
+//!   Remote Desktop warning, session windows), Folders (where
+//!   RevolutionMacro.exe is, and the shared folders).
 //!
 //! Everything here runs on the window's thread, so a slow job would freeze
 //! the window. Admin tasks (with their UAC prompt), copying a bee's macro
@@ -64,26 +65,23 @@ use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString,
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use zeroize::Zeroizing;
 
-use crate::config::{self, Bee, Config, MacroKind, RESOLUTIONS, ThemeChoice};
-use crate::ini::Setting;
-use crate::natro::OwnerCheck;
+use crate::config::{self, Bee, Config, RESOLUTIONS, ThemeChoice};
 use crate::rdpwrapkit::{self, InstallEvent};
 use crate::revolution::{self, Location, Parts, Summary};
 use crate::sessions::{self, Session, SessionState};
 use crate::shared::{self, AgentCommand, AgentStatus};
 use crate::rdp::Show;
-use crate::{admin, credentials, jobs, live, natro, rdp, registry, shell};
+use crate::alerts::{self, Kind};
+use crate::schedule::{self, Moment};
+use crate::{admin, credentials, jobs, live, macroview, rdp, registry, shell};
 
 /// The window's Rust types (`AppWindow`, the `App` global, the row structs),
 /// generated from `ui/app.slint` by `build.rs`.
 mod ui {
     slint::include_modules!();
 }
-use ui::{App, AppWindow, BeeRow, CopyTarget, NatroCopy, PresetRow, Tone};
+use ui::{App, AppWindow, BeeRow, CopyTarget, PresetRow, Tone};
 
-/// Natro Macro's releases page, opened in the browser by the "natro-download"
-/// click so you can get Natro before choosing its folder.
-const NATRO_DOWNLOAD_URL: &str = "https://github.com/NatroTeam/NatroMacro/releases";
 /// How often `poll_states` reads the sessions, the agents' statuses and the
 /// Windows theme again. Setting `last_poll` to `None` skips the wait once.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -109,10 +107,8 @@ fn key(user: &str) -> String {
 /// The tabs at the top of the window, in the order the window shows them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
-    /// The bees, their switches and their settings.
+    /// The sessions ("bees" in the code), their switches and their settings.
     Hive,
-    /// The selected bee's Natro settings or Revolution presets.
-    Macro,
     /// Queenbee's own settings, macro locations, Remote Desktop, folders.
     System,
 }
@@ -120,7 +116,7 @@ enum Page {
 impl Page {
     /// Every tab, in tab order: the window's `show` click and its `page`
     /// property use the position in this array.
-    const ALL: [Page; 3] = [Page::Hive, Page::Macro, Page::System];
+    const ALL: [Page; 2] = [Page::Hive, Page::System];
 
     /// Returns the page's position in `ALL`, which is also its tab's index
     /// in the window.
@@ -133,8 +129,7 @@ impl Page {
     #[cfg(debug_assertions)]
     fn label(self) -> &'static str {
         match self {
-            Page::Hive => "Hive",
-            Page::Macro => "Macro",
+            Page::Hive => "Sessions",
             Page::System => "System",
         }
     }
@@ -228,11 +223,6 @@ pub struct QueenbeeApp {
     page: Page,
     /// The selected bee's settings being edited (saved automatically).
     bee_edit: Option<BeeEdit>,
-    /// The selected bee's Natro settings.
-    natro: Option<NatroEditor>,
-    /// Is each bee's Natro copy fixed to close only its own Roblox? (read
-    /// again on refresh and after a change: the scripts are big)
-    natro_checks: HashMap<String, OwnerCheck>,
     /// The open dialog, if any.
     dialog: Option<Dialog>,
     /// Password dialog (can open on top of another one).
@@ -255,12 +245,6 @@ pub struct QueenbeeApp {
     close_now: bool,
     /// A dialog just opened: its fields must be filled in the window.
     form_changed: bool,
-    /// `natro_visible` and `natro_reset` decide when `sync` rebuilds the
-    /// Natro rows instead of updating them in place. Rebuilding gives new
-    /// text boxes, which drops text typed in the old ones, so it happens only
-    /// when the shown rows change or after a load or undo sets `natro_reset`.
-    natro_visible: Vec<usize>, // indexes in `natro.rows` shown last time
-    natro_reset: bool, // show the rows again from scratch at the next sync
     /// The selected bee's Revolution settings, read again every few seconds.
     revolution_view: Option<RevolutionView>,
     /// Bees whose macro is being prepared (copied…) before their session
@@ -268,12 +252,19 @@ pub struct QueenbeeApp {
     preparing: HashMap<String, Preparing>,
     /// The bee shown in the Live section of the Hive, if that section is open.
     live: Option<LiveView>,
+    /// The bee shown in the Macro section of the Hive, if that section is open.
+    macro_view: Option<MacroView>,
     /// This PC opens the bees' .rdp files without the April 2026 warning
     /// (see `rdp::rdp_files_allowed`).
     rdp_files_allowed: bool,
-    /// Macro switches being prepared in the background, each with the
-    /// message `poll_saves` shows when it ends.
-    saves: Vec<Receiver<Result<String, String>>>,
+    /// Follows the sessions between polls to tell problems from what you
+    /// asked for (see `alerts.rs`).
+    watcher: alerts::Watcher,
+    /// Shows alerts as Windows notifications.
+    notifier: alerts::Notifier,
+    /// When `run_schedule` last looked at the clock; `None` before the
+    /// first tick.
+    schedule_checked: Option<Moment>,
 }
 
 /// A bee being prepared in a background thread.
@@ -293,6 +284,47 @@ struct LiveView {
     /// When we last asked the agent for pictures.
     asked: Option<Instant>,
 }
+
+/// The Macro section of a bee's settings: its Revolution Macro window,
+/// shown and used from here (see `macroview.rs`).
+struct MacroView {
+    /// The bee shown, as a `key`.
+    user: String,
+    /// When the picture shown was taken.
+    taken: Option<SystemTime>,
+    /// When we last asked the agent for pictures.
+    asked: Option<Instant>,
+    /// Mouse moves not sent yet (sent by the `FAST` timer); presses, wheel
+    /// turns and keys leave at once, with the moves before them.
+    pending: Vec<macroview::Input>,
+    /// Revolution's windows as the agent last listed them, for the tabs.
+    windows: Vec<macroview::WindowEntry>,
+    /// The window last picked in the tabs, passed to the agent with each
+    /// request; its `seq` grows at each pick, starting from 1.
+    pick: Option<macroview::Pick>,
+}
+
+impl MacroView {
+    /// Sends the events waiting in `pending` and empties it. They are sent
+    /// only while the picture is live (under 2 seconds old), so they land on
+    /// what you see; others are dropped. A lost event is like a click the
+    /// window missed: nothing to undo.
+    fn send_pending(&mut self) {
+        let live = self
+            .taken
+            .and_then(|taken| taken.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(2));
+        if live && !self.pending.is_empty() {
+            let _ = macroview::send(&self.user, &self.pending);
+        }
+        self.pending.clear();
+    }
+}
+
+/// How often the Macro section sends its moves and shows a new picture.
+const FAST: Duration = Duration::from_millis(15);
+/// At most this many characters are typed by one Ctrl+V in that section.
+const PASTE_LIMIT: usize = 1000;
 
 /// What a Revolution bee's settings hold, as last read.
 struct RevolutionView {
@@ -409,8 +441,6 @@ struct NewBeeForm {
     password: Zeroizing<String>,
     /// Roblox username (may stay empty).
     roblox: String,
-    /// Natro or Revolution.
-    macro_kind: MacroKind,
     /// Session width in pixels.
     width: u32,
     /// Session height in pixels.
@@ -431,30 +461,6 @@ struct BeeEdit {
     /// When the first unsaved change was made (`None`: nothing to save).
     /// `autosave_bee_edit` saves once `SAVE_DELAY` has passed since then.
     dirty_since: Option<Instant>,
-}
-
-/// The selected Natro bee's settings file, as the Macro page edits it.
-struct NatroEditor {
-    /// The bee whose file this is, as a `key`.
-    user: String,
-    /// Every setting, or why the file could not be read.
-    rows: Result<Vec<NatroRow>, String>,
-    /// Sections of the file, in order.
-    sections: Vec<String>,
-    /// Index of the section shown in `sections`.
-    section: usize,
-    /// Search text (empty = show the selected section).
-    search: String,
-}
-
-/// A Natro setting being edited, and its value in the file.
-struct NatroRow {
-    /// Section, key and the value being edited.
-    setting: Setting,
-    /// Value in the file when it was loaded (a row differs = changed).
-    original: String,
-    /// An on/off setting (shown as a switch).
-    switch: bool,
 }
 
 /// The dialog that saves a bee's Windows password in the Credential Manager.
@@ -526,8 +532,6 @@ enum Action {
     AllowRdpFiles,
     /// Open the New bee dialog.
     NewBee,
-    /// Choose your Natro Macro folder.
-    BrowseNatro,
     /// Choose your RevolutionMacro.exe.
     BrowseRevolution,
     /// Select this bee.
@@ -536,13 +540,17 @@ enum Action {
     Show(Page),
     /// Select a bee and show one of its pages.
     OpenPage(String, Page),
-    /// Open the session and start the macro.
+    /// Open the session, and start the macro if the bee's "Open Revolution
+    /// at startup" setting is on.
     Start(String),
+    /// Start the macro, opening the session first if needed, whatever that
+    /// setting says ("Open Revolution" in the Macro section).
+    OpenMacro(String),
     /// Stop the macro, keep the session.
     Pause(String),
     /// Stop the macro and sign the session out.
     Stop(String),
-    /// Start every bee that isn't running (macros too, unless set otherwise).
+    /// Start every bee that isn't running, each as `Start` does.
     StartAll,
     /// Stop every running macro, keep the sessions.
     PauseAll,
@@ -564,14 +572,6 @@ enum Action {
         from: Option<String>,
         to: Option<String>,
     },
-    /// Save the changed Natro settings of the selected bee.
-    ApplyNatro,
-    /// Put the Natro settings back to their values in the file.
-    UndoNatro,
-    /// Copy your Natro folder again into the bee's own copy.
-    UpdateNatro(String),
-    /// Fix the bee's Natro copy so it only closes its own Roblox.
-    FixNatro(String),
     /// Warn before opening or closing a session while Roblox or Discord runs.
     SetSessionWarning(bool),
     /// Follow Windows, or always light or dark.
@@ -580,14 +580,14 @@ enum Action {
     SetConfirmClose(bool),
     /// Sign the bees out when Queenbee closes.
     SetStopOnClose(bool),
-    /// Start all also starts the macros (otherwise: the sessions only).
-    SetStartAllMacros(bool),
     /// Low RAM mode for every bee.
     LowRamAll,
     /// Minimized session windows stay in the taskbar (`true`) or leave it.
     SetWindowsInTaskbar(bool),
     /// Close the window (asks first if bees are on).
     Quit,
+    /// Run Queenbee's uninstaller, then close (asking first if bees are on).
+    Uninstall,
 }
 
 impl QueenbeeApp {
@@ -611,8 +611,6 @@ impl QueenbeeApp {
             selected: None,
             page: Page::Hive,
             bee_edit: None,
-            natro: None,
-            natro_checks: HashMap::new(),
             dialog: None,
             password_dialog: None,
             task: None,
@@ -623,13 +621,14 @@ impl QueenbeeApp {
             quitting: false,
             close_now: false,
             form_changed: false,
-            natro_visible: Vec::new(),
-            natro_reset: false,
             revolution_view: None,
             preparing: HashMap::new(),
             live: None,
+            macro_view: None,
             rdp_files_allowed: rdp::rdp_files_allowed(),
-            saves: Vec::new(),
+            watcher: alerts::Watcher::default(),
+            notifier: alerts::Notifier::default(),
+            schedule_checked: None,
         };
         app.reload_config();
         app.selected = app.config.bees.first().map(|bee| key(&bee.windows_user));
@@ -641,7 +640,7 @@ impl QueenbeeApp {
     /// Loads the settings file again. On failure the previous settings stay
     /// in memory and `config_error` holds the reason for the info bar. Either
     /// way the bee being edited is dropped without saving, and the saved
-    /// passwords and Natro checks are read again.
+    /// passwords are read again.
     fn reload_config(&mut self) {
         let Some(path) = &self.config_path else {
             self.config_error = Some("%APPDATA% folder not found".into());
@@ -657,9 +656,6 @@ impl QueenbeeApp {
         }
         self.bee_edit = None;
         self.refresh_credentials();
-        // The checks read each bee's Natro scripts; after a reload they may
-        // be stale, and `natro_check` reads them again when next shown.
-        self.natro_checks.clear();
     }
 
     /// Writes `config` to the settings file and reports whether it worked.
@@ -760,10 +756,110 @@ impl QueenbeeApp {
         if std::env::var_os("QUEENBEE_DEMO").is_some() {
             self.fake_states();
         }
+        self.watch_alerts();
+    }
+
+    /// Hands every bee's new state to the alert watcher and sends the
+    /// alerts it returns. Called after each poll, so the watcher sees the
+    /// sessions every `POLL_INTERVAL`.
+    fn watch_alerts(&mut self) {
+        let now = Instant::now();
+        let snapshots: Vec<(String, alerts::Snapshot)> = self
+            .config
+            .bees
+            .iter()
+            .map(|bee| {
+                let user = key(&bee.windows_user);
+                let session = self.sessions.get(&user).map(|session| session.state);
+                let status = self.statuses.get(&user);
+                let fresh = self.agent_status(&bee.windows_user);
+                let snapshot = alerts::Snapshot {
+                    on: self.state(bee).is_on(),
+                    session_open: session.is_some(),
+                    connected: session == Some(SessionState::Connected),
+                    has_status: status.is_some(),
+                    answering: fresh.is_some(),
+                    macro_running: fresh.is_some_and(|s| s.macro_running),
+                    roblox_running: fresh.is_some_and(|s| s.roblox_running),
+                    restarts: status.map_or(0, |s| s.macro_restarts),
+                    memory_used_mb: fresh.map_or(0, |s| s.memory_used_mb),
+                    memory_limit_mb: fresh.map_or(0, |s| s.memory_limit_mb),
+                };
+                (bee.windows_user.clone(), snapshot)
+            })
+            .collect();
+        for (user, snapshot) in snapshots {
+            for (kind, text) in self.watcher.observe(&user, snapshot, now) {
+                self.alert(kind, &text);
+            }
+        }
+    }
+
+    /// Sends one alert where System > Alerts says, if its kind is on: a
+    /// Windows notification and the Discord webhook. Nothing waits: the
+    /// webhook is posted on its own thread.
+    fn alert(&mut self, kind: Kind, text: &str) {
+        let settings = &self.config.general.alerts;
+        if !kind.enabled(settings) {
+            return;
+        }
+        if settings.windows {
+            self.notifier
+                .notify(kind.title(), text, kind != Kind::Schedule);
+        }
+        if alerts::is_discord_webhook(&settings.discord_webhook) {
+            alerts::send_discord(
+                settings.discord_webhook.clone(),
+                format!("**{}**\n{text}", kind.title()),
+            );
+        }
+    }
+
+    /// Starts and stops the sessions that follow the schedule when one of
+    /// its times has come since the previous tick (see `schedule::due`).
+    /// The first tick only notes the time. Sessions already in the wanted
+    /// state are left alone, the freeze warning is skipped (nobody may be
+    /// there to answer it), and stopped sessions don't raise alerts.
+    fn run_schedule(&mut self) {
+        let now = Moment::now();
+        let Some(previous) = self.schedule_checked.replace(now) else {
+            return;
+        };
+        for event in schedule::due(&self.config.general.schedule, previous, now) {
+            let start = event == schedule::Event::Start;
+            let users: Vec<String> = self
+                .config
+                .bees
+                .iter()
+                .filter(|bee| bee.follow_schedule && self.state(bee).is_on() != start)
+                .map(|bee| bee.windows_user.clone())
+                .collect();
+            if users.is_empty() {
+                continue;
+            }
+            for user in &users {
+                if start {
+                    self.perform(Action::Start(user.clone()));
+                } else {
+                    self.stop(user);
+                }
+            }
+            let text = format!(
+                "Schedule: {} {}.",
+                if start { "starting" } else { "stopping" },
+                users.join(", ")
+            );
+            // A start that failed already put its reason in the corner.
+            if !self.status.as_ref().is_some_and(|s| s.is_error) {
+                self.set_status(text.clone(), false);
+            }
+            self.alert(Kind::Schedule, &text);
+        }
     }
 
     /// Debug builds only, with `QUEENBEE_DEMO` set: pretend the bees are in
-    /// various states, to see what the interface looks like.
+    /// various states, to see what the interface looks like
+    /// (`QUEENBEE_DEMO=idle`: sessions open, no macro running).
     #[cfg(debug_assertions)]
     fn fake_states(&mut self) {
         let states = [
@@ -771,7 +867,9 @@ impl QueenbeeApp {
             (SessionState::Connected, true, 3850, "Macro running."),
             (SessionState::Disconnected, true, 1700, "Macro running."),
         ];
+        let idle = std::env::var("QUEENBEE_DEMO").is_ok_and(|demo| demo == "idle");
         for (bee, (state, running, used, message)) in self.config.bees.iter().zip(states) {
+            let running = running && !idle;
             let user = key(&bee.windows_user);
             self.sessions
                 .insert(user.clone(), Session { id: 99, state });
@@ -784,6 +882,8 @@ impl QueenbeeApp {
                     memory_used_mb: used,
                     memory_limit_mb: bee.memory_limit_mb,
                     message: message.into(),
+                    revolution_window: Some(running),
+                    macro_restarts: 0,
                 },
             );
         }
@@ -886,7 +986,7 @@ impl QueenbeeApp {
         let connects = |bee: &Bee| matches!(self.state(bee), BeeState::Off | BeeState::NoWindow);
         let bees = &self.config.bees;
         let risky = match action {
-            Action::Start(user) => self.bee(user).is_some_and(connects),
+            Action::Start(user) | Action::OpenMacro(user) => self.bee(user).is_some_and(connects),
             Action::StartAll => bees.iter().any(connects),
             Action::Stop(user) => self.bee(user).is_some_and(|bee| self.state(bee).is_on()),
             Action::StopAll => bees.iter().any(|bee| self.state(bee).is_on()),
@@ -935,10 +1035,8 @@ impl QueenbeeApp {
                 self.rdp_files_allowed = rdp::rdp_files_allowed();
                 self.reload_config();
                 self.rdpwrapkit = rdpwrapkit::check();
-                // Read the sessions at the next tick, and the Natro file
-                // when the Macro page shows it again.
+                // Read the sessions at the next tick.
                 self.last_poll = None;
-                self.natro = None;
                 if self.config_error.is_none() {
                     self.set_status("Refreshed.", false);
                 }
@@ -948,7 +1046,7 @@ impl QueenbeeApp {
                 || match admin::allow_rdp_files() {
                     Ok(()) => TaskResult {
                         effect: Effect::RdpFilesAllowed,
-                        message: "Done: the bees' sessions open without a click.".into(),
+                        message: "Done: the sessions open without a click.".into(),
                         is_error: false,
                     },
                     Err(e) => TaskResult {
@@ -964,25 +1062,6 @@ impl QueenbeeApp {
                 }
             }
             Action::NewBee => self.open_new_bee(),
-            Action::BrowseNatro => {
-                // The Windows folder picker (blocks until it closes).
-                let picked = rfd::FileDialog::new()
-                    .set_title("Natro Macro folder (the one containing START.bat)")
-                    .pick_folder();
-                if let Some(folder) = picked {
-                    if folder.join("START.bat").exists() {
-                        self.config.general.natro_folder = Some(folder);
-                        if self.save_config() {
-                            self.set_status("Natro Macro folder saved.", false);
-                        }
-                    } else {
-                        self.set_status(
-                            "This folder has no START.bat. Pick the folder you extracted from Natro's zip.",
-                            true,
-                        );
-                    }
-                }
-            }
             Action::BrowseRevolution => {
                 let picked = rfd::FileDialog::new()
                     .set_title("Revolution Macro")
@@ -1003,10 +1082,15 @@ impl QueenbeeApp {
                 self.flush_bee_edit();
                 self.page = page;
             }
-            Action::Start(user) => self.start(&user, true),
+            Action::Start(user) => {
+                let with_macro = self.bee(&user).is_some_and(|bee| bee.start_macro);
+                self.start(&user, with_macro);
+            }
+            Action::OpenMacro(user) => self.start(&user, true),
             Action::Pause(user) => {
                 // Without an agent nothing runs a macro to stop.
                 if self.agent_status(&user).is_some() {
+                    self.watcher.expect(&user);
                     match shared::send_command(&user, AgentCommand::StopMacro) {
                         Ok(()) => self.set_status(
                             format!("Pausing {user}: the macro stops, the session stays open."),
@@ -1021,22 +1105,20 @@ impl QueenbeeApp {
             }
             Action::Stop(user) => self.stop(&user),
             Action::StartAll => {
-                let users: Vec<String> = self
+                let users: Vec<(String, bool)> = self
                     .config
                     .bees
                     .iter()
                     .filter(|bee| self.state(bee) != BeeState::Running)
-                    .map(|bee| bee.windows_user.clone())
+                    .map(|bee| (bee.windows_user.clone(), bee.start_macro))
                     .collect();
-                let with_macro = !self.config.general.start_all_without_macros;
-                for user in &users {
-                    self.start(user, with_macro);
+                for (user, with_macro) in &users {
+                    self.start(user, *with_macro);
                 }
                 // One summary line for several bees, unless a start already
                 // put an error in the corner: hiding it would lose the reason.
                 if users.len() > 1 && !self.status.as_ref().is_some_and(|s| s.is_error) {
-                    let what = if with_macro { "" } else { " (sessions only)" };
-                    self.set_status(format!("Starting {} bees{what}…", users.len()), false);
+                    self.set_status(format!("Starting {} sessions…", users.len()), false);
                 }
             }
             Action::PauseAll => {
@@ -1050,6 +1132,7 @@ impl QueenbeeApp {
                 // A bee whose order can't be written keeps running and its
                 // badge still says so; one message covers all the bees.
                 for user in users {
+                    self.watcher.expect(&user);
                     let _ = shared::send_command(&user, AgentCommand::StopMacro);
                 }
                 self.set_status("Pausing: the macros stop, the sessions stay open.", false);
@@ -1100,46 +1183,6 @@ impl QueenbeeApp {
                 self.perform(Action::Select(user));
                 self.perform(Action::Show(page));
             }
-            Action::ApplyNatro => self.apply_natro(),
-            Action::UndoNatro => {
-                if let Some(NatroEditor { rows: Ok(rows), .. }) = &mut self.natro {
-                    for row in rows {
-                        row.setting.value = row.original.clone();
-                    }
-                }
-                self.natro_reset = true;
-            }
-            Action::UpdateNatro(user) => {
-                match shared::recopy_natro(&user, &self.config.general) {
-                    Ok(()) => {
-                        let mut message = format!("{user}'s Natro copy updated.");
-                        // A running bee restarts its macro to use the new copy.
-                        // The copy is done either way, so a failed order only
-                        // means the old macro keeps running until the next start.
-                        if self.agent_status(&user).is_some() {
-                            let _ = shared::send_command(&user, AgentCommand::RestartMacro);
-                            message.push_str(" Restarting the macro…");
-                        }
-                        self.set_status(message, false);
-                    }
-                    Err(e) => self.set_status(format!("Cannot update {user}'s Natro: {e:#}"), true),
-                }
-                // The scripts changed (even a failed copy may have written
-                // some): check them again when the window next shows them.
-                self.natro_checks.remove(&key(&user));
-            }
-            Action::FixNatro(user) => {
-                match natro::patch_owner_check(&shared::natro_dir(&user)) {
-                    Ok(_) => self.set_status(
-                        format!("{user}'s Natro now only closes {user}'s Roblox."),
-                        false,
-                    ),
-                    Err(e) => self.set_status(format!("{e:#}"), true),
-                }
-                // The patch rewrote the scripts: drop the cached check so the
-                // badge shows the new result.
-                self.natro_checks.remove(&key(&user));
-            }
             Action::SetSessionWarning(warn) => {
                 self.config.general.skip_session_warning = !warn;
                 self.save_config();
@@ -1179,46 +1222,25 @@ impl QueenbeeApp {
                 }
                 if self.save_config() {
                     self.set_status(
-                        "Low RAM mode on for every bee (graphics: next time each session opens).",
+                        "Low RAM mode on for every session (graphics: next time each one opens).",
                         false,
                     );
                 }
             }
-            Action::SetStartAllMacros(on) => {
-                self.config.general.start_all_without_macros = !on;
-                self.save_config();
-            }
             Action::Quit => self.close_now = self.close_requested(),
+            Action::Uninstall => self.uninstall(),
         }
-    }
-
-    /// Is the bee's Natro copy fixed? (cached: the scripts are big). The
-    /// first call reads the scripts; later calls return the cached result
-    /// until a reload, a start, a rename or a Natro update or fix removes it.
-    fn natro_check(&mut self, user: &str) -> OwnerCheck {
-        *self
-            .natro_checks
-            .entry(key(user))
-            .or_insert_with(|| natro::owner_check(&shared::natro_dir(user)))
     }
 
     /// Opens the New bee dialog with suggested values: the next free "botN"
     /// name, 1920x1080 (`config::DEFAULT_RESOLUTION`) and the default
     /// memory limit.
     fn open_new_bee(&mut self) {
-        let general = &self.config.general;
-        // Suggest the macro that is set up.
-        let macro_kind = if general.natro_folder.is_none() && general.revolution_exe.is_some() {
-            MacroKind::Revolution
-        } else {
-            MacroKind::Natro
-        };
         self.dialog = Some(Dialog::NewBee(NewBeeForm {
             existing: false,
             user: self.config.next_free_user(),
             password: Zeroizing::new(String::new()),
             roblox: String::new(),
-            macro_kind,
             width: config::DEFAULT_RESOLUTION.0,
             height: config::DEFAULT_RESOLUTION.1,
             memory_limit_mb: config::DEFAULT_MEMORY_LIMIT_MB,
@@ -1298,7 +1320,11 @@ impl QueenbeeApp {
             self.preparing.remove(&user);
             match result {
                 Ok(()) => self.finish_start(&user, with_macro),
-                Err(e) => self.set_status(format!("Cannot start {user}: {e}"), true),
+                Err(e) => {
+                    let text = format!("Cannot start {user}: {e}");
+                    self.alert(Kind::StartFailed, &text);
+                    self.set_status(text, true);
+                }
             }
         }
     }
@@ -1316,12 +1342,11 @@ impl QueenbeeApp {
         if with_macro
             && let Err(e) = shared::send_command(&bee.windows_user, AgentCommand::StartMacro)
         {
-            self.set_status(format!("{e:#}"), true);
+            let text = format!("Cannot start {}: {e:#}", bee.windows_user);
+            self.alert(Kind::StartFailed, &text);
+            self.set_status(text, true);
             return;
         }
-        // `prepare_bee` may have copied or patched the bee's Natro: check
-        // its scripts again.
-        self.natro_checks.remove(&key(user));
         // A connected session just gets the order: opening a window again
         // would reconnect it, and freeze the PC for nothing.
         let connected = matches!(
@@ -1356,6 +1381,7 @@ impl QueenbeeApp {
             return;
         };
         let name = bee.windows_user.clone();
+        self.watcher.expect(&name);
         let Some(session) = self.sessions.get(&key(&name)).copied() else {
             // Not open yet: just close the window being opened. The window
             // is forgotten even if `kill` fails: there is no other way to
@@ -1514,6 +1540,7 @@ impl QueenbeeApp {
                 {
                     bee.windows_user = new.clone();
                 }
+                self.watcher.forget(&old);
                 self.save_config();
                 // The old name's .rdp file is useless now (the next launch
                 // writes one under the new name). If it can't be deleted it
@@ -1526,22 +1553,20 @@ impl QueenbeeApp {
                 // build it again for the new name.
                 self.selected = Some(key(&new));
                 self.bee_edit = None;
-                self.natro = None;
                 self.revolution_view = None;
                 self.live = None;
-                self.natro_checks.clear();
                 if ask_password {
                     self.perform(Action::Password(new));
                 }
             }
             Effect::RdpFilesAllowed => self.rdp_files_allowed = true,
             Effect::RemoveBee(user) => {
+                self.watcher.forget(&user);
                 self.config
                     .bees
                     .retain(|bee| key(&bee.windows_user) != key(&user));
                 self.save_config();
                 self.bee_edit = None;
-                self.natro = None;
                 self.selected = self.config.bees.first().map(|bee| key(&bee.windows_user));
             }
         }
@@ -1573,11 +1598,11 @@ impl QueenbeeApp {
         let error = if let Err(e) = config::validate_user_name(&user) {
             Some(format!("{e}"))
         } else if self.bee(&user).is_some() {
-            Some(format!("{user} is already a bee."))
+            Some(format!("{user} already has a session."))
         } else if form.existing && form.password.is_empty() {
             Some("Enter the account's Windows password.".into())
         } else {
-            self.missing_macro(form.macro_kind)
+            self.missing_macro()
         };
         if error.is_some() {
             form.error = error;
@@ -1587,7 +1612,6 @@ impl QueenbeeApp {
         let host = self.config.next_free_host();
         let mut bee = Bee::new(user.clone(), host);
         bee.roblox.username = form.roblox.trim().to_owned();
-        bee.roblox.macro_kind = form.macro_kind;
         bee.width = form.width;
         bee.height = form.height;
         bee.memory_limit_mb = form.memory_limit_mb;
@@ -1634,19 +1658,14 @@ impl QueenbeeApp {
         true
     }
 
-    /// Returns the error to show if the chosen macro isn't set up yet in the
-    /// System tab, or `None` when it is.
-    fn missing_macro(&self, kind: MacroKind) -> Option<String> {
-        let general = &self.config.general;
-        match kind {
-            MacroKind::Natro if general.natro_folder.is_none() => {
-                Some("Choose your Natro Macro folder in the System tab first.".into())
-            }
-            MacroKind::Revolution if general.revolution_exe.is_none() => {
-                Some("Choose RevolutionMacro.exe in the System tab first.".into())
-            }
-            _ => None,
-        }
+    /// Returns the error to show if RevolutionMacro.exe isn't chosen yet in
+    /// the System tab, or `None` when it is.
+    fn missing_macro(&self) -> Option<String> {
+        self.config
+            .general
+            .revolution_exe
+            .is_none()
+            .then(|| "Choose RevolutionMacro.exe in the System tab first.".into())
     }
 
     /// Deletes the bee in an admin task: its Windows account if
@@ -1659,6 +1678,8 @@ impl QueenbeeApp {
         let Some(bee) = self.bee(&user).cloned() else {
             return;
         };
+        // Its session closing now was asked for: no alert.
+        self.watcher.expect(&user);
         // The session ends: forget its window. It is forgotten even if
         // `kill` fails, since the bee is going away.
         if let Some(mut child) = self.mstsc_windows.remove(&key(&user)) {
@@ -1730,16 +1751,16 @@ impl QueenbeeApp {
         let new = new.trim().to_owned();
         config::validate_user_name(&new).map_err(|e| format!("{e}"))?;
         let Some(bee) = self.bee(user).cloned() else {
-            return Err("This bee doesn't exist anymore.".into());
+            return Err("This session doesn't exist anymore.".into());
         };
         if new == bee.windows_user {
             return Err("That's already its name.".into());
         }
         if key(&new) != key(user) && self.bee(&new).is_some() {
-            return Err(format!("{new} is already a bee."));
+            return Err(format!("{new} already has a session."));
         }
         if self.state(&bee).is_on() {
-            return Err("Stop this bee first.".into());
+            return Err("Stop this session first.".into());
         }
         self.flush_bee_edit();
         // Close any mstsc window still listed under the old name: after the
@@ -1798,18 +1819,12 @@ impl QueenbeeApp {
     /// settings or move away from them (start, rename, selecting another
     /// bee or tab) call this first so they never act on stale settings.
     ///
-    /// The change is checked before anything is written. Switching to a
-    /// macro that isn't set up puts the old macro back in the form and
-    /// saves nothing. Otherwise the new settings replace the bee in
-    /// `config` and the file is written; if writing fails, the previous
+    /// The new settings replace the bee in `config` and the file is written; if writing fails, the previous
     /// settings go back into `config`, so memory and file stay the same.
     /// The form keeps the unsaved values and is saved again only after the
     /// next change.
     ///
-    /// After a successful save the bee's files follow. A new macro must be
-    /// copied, which can take a while, so a background thread prepares the
-    /// bee and restarts a running macro, and `poll_saves` reports the
-    /// result. Other changes only rewrite the bee's plan, which the agent
+    /// After a successful save the bee's plan is rewritten, which the agent
     /// reads by itself.
     fn flush_bee_edit(&mut self) {
         let Some(edit) = &mut self.bee_edit else {
@@ -1831,45 +1846,9 @@ impl QueenbeeApp {
         if self.config.bees[index] == bee {
             return;
         }
-        let macro_changed = bee.roblox.macro_kind != self.config.bees[index].roblox.macro_kind;
-        if macro_changed && let Some(error) = self.missing_macro(bee.roblox.macro_kind) {
-            // Put the old macro back in the form.
-            if let Some(edit) = &mut self.bee_edit {
-                edit.bee.roblox.macro_kind = self.config.bees[index].roblox.macro_kind;
-            }
-            self.set_status(error, true);
-            return;
-        }
         let previous = std::mem::replace(&mut self.config.bees[index], bee.clone());
         if !self.save_config() {
             self.config.bees[index] = previous;
-            return;
-        }
-        if macro_changed {
-            // The new macro must be copied first: in the background, the
-            // window stays responsive (see `poll_saves`). The Natro editor
-            // belonged to the old macro: drop it so the Macro page reads
-            // the bee's files again.
-            self.natro = None;
-            let restart = self.agent_status(&name).is_some();
-            let general = self.config.general.clone();
-            let (sender, done) = mpsc::channel();
-            let user = name.clone();
-            std::thread::spawn(move || {
-                let name = user;
-                let result = shared::prepare_bee(&bee, &general)
-                    .and_then(|()| {
-                        if restart {
-                            shared::send_command(&name, AgentCommand::RestartMacro)?;
-                        }
-                        Ok(format!("{name}: macro switched."))
-                    })
-                    .map_err(|e| format!("{name}: saved, but {e:#}"));
-                // Fails only once the receiver is gone, as Queenbee closes.
-                let _ = sender.send(result);
-            });
-            self.saves.push(done);
-            self.set_status(format!("{name}: saved, switching macro…"), false);
             return;
         }
         // Only the plan: the agent applies a new memory limit at once.
@@ -1879,99 +1858,6 @@ impl QueenbeeApp {
         }
     }
 
-    /// Shows how each macro switch that finished in the background went, and
-    /// forgets it. Called at every tick. A switch thread that ended without
-    /// a result (a panic) is forgotten without a message.
-    fn poll_saves(&mut self) {
-        let mut results = Vec::new();
-        self.saves.retain(|done| match done.try_recv() {
-            Ok(result) => {
-                results.push(result);
-                false
-            }
-            Err(TryRecvError::Empty) => true,
-            Err(TryRecvError::Disconnected) => false,
-        });
-        for result in results {
-            match result {
-                Ok(text) => self.set_status(text, false),
-                Err(text) => self.set_status(text, true),
-            }
-        }
-    }
-
-    // ----- Natro settings -----
-
-    /// Reads the bee's Natro settings file into `natro`, dropping unsaved
-    /// edits. A file that can't be read is kept as the error to show.
-    /// Reloading the same bee keeps the chosen section and search text;
-    /// another bee starts on the first section. The rows are rebuilt from
-    /// scratch at the next `sync`.
-    fn load_natro(&mut self, user: &str) {
-        let rows: Result<Vec<NatroRow>, String> = natro::load(user)
-            .map(|ini| {
-                ini.settings()
-                    .into_iter()
-                    .map(|setting| NatroRow {
-                        switch: looks_like_switch(&setting),
-                        original: setting.value.clone(),
-                        setting,
-                    })
-                    .collect()
-            })
-            .map_err(|e| format!("{e:#}"));
-        let mut sections: Vec<String> = Vec::new();
-        if let Ok(rows) = &rows {
-            for row in rows {
-                if !sections.contains(&row.setting.section) {
-                    sections.push(row.setting.section.clone());
-                }
-            }
-        }
-        let (section, search) = match self.natro.take() {
-            Some(old) if old.user == key(user) => (old.section, old.search),
-            _ => (0, String::new()),
-        };
-        self.natro = Some(NatroEditor {
-            user: key(user),
-            rows,
-            section: section.min(sections.len().saturating_sub(1)),
-            sections,
-            search,
-        });
-        self.natro_reset = true;
-    }
-
-    /// Saves the Natro settings that differ from the file (after a backup,
-    /// see `natro::save`), restarts the bee's macro when its agent answers
-    /// so Natro reads them, and loads the file again. On failure the edits
-    /// stay in the window and the corner gives the error.
-    fn apply_natro(&mut self) {
-        let Some(editor) = &self.natro else { return };
-        let Ok(rows) = &editor.rows else { return };
-        let user = editor.user.clone();
-        let changes: Vec<Setting> = rows
-            .iter()
-            .filter(|row| row.setting.value != row.original)
-            .map(|row| row.setting.clone())
-            .collect();
-        match natro::save(&user, &changes) {
-            Ok(count) => {
-                let mut message = format!("{count} Natro setting(s) saved (backup kept).");
-                // The file is saved either way: if the order can't be
-                // written, Natro reads the new values at its next start.
-                if self.agent_status(&user).is_some() {
-                    let _ = shared::send_command(&user, AgentCommand::RestartMacro);
-                    message.push_str(" Restarting the macro…");
-                }
-                self.set_status(message, false);
-                self.load_natro(&user);
-            }
-            Err(e) => self.set_status(format!("Cannot save the Natro settings: {e:#}"), true),
-        }
-    }
-
-    // ----- Revolution Macro settings -----
 
     /// Returns the name the copy window shows for a place.
     fn spot_label(spot: &Spot) -> String {
@@ -2004,7 +1890,6 @@ impl QueenbeeApp {
         self.config
             .bees
             .iter()
-            .filter(|bee| bee.roblox.macro_kind == MacroKind::Revolution)
             .map(|bee| bee.windows_user.clone())
             .collect()
     }
@@ -2146,9 +2031,13 @@ impl QueenbeeApp {
         let (mut done, mut errors) = (Vec::new(), Vec::new());
         for spot in chosen {
             let result = match &spot {
-                Spot::Bee(user) => self
-                    .send_revolution(&from, user, form.parts)
-                    .map(|now| format!("{user} ({})", if now { "now" } else { "when it starts" })),
+                Spot::Bee(user) => {
+                    // Applying settings restarts a running macro.
+                    self.watcher.expect(user);
+                    self.send_revolution(&from, user, form.parts).map(|now| {
+                        format!("{user} ({})", if now { "now" } else { "when it starts" })
+                    })
+                }
                 Spot::Pc if !jobs::running_here(&[revolution::EXE_NAME]).is_empty() => {
                     Err(anyhow::anyhow!("close your Revolution Macro first"))
                 }
@@ -2270,7 +2159,7 @@ impl QueenbeeApp {
             .map(|age| age.as_secs());
         g.set_live_text(
             match (on, agent, age) {
-                (false, _, _) => "Start this bee to see it live.".to_owned(),
+                (false, _, _) => "Start this session to see it live.".to_owned(),
                 (true, false, _) => "Waiting for the session to be ready…".to_owned(),
                 (true, true, Some(age)) if age < 2 => "Live".to_owned(),
                 (true, true, Some(age)) => format!("Last picture {age} s ago"),
@@ -2280,10 +2169,218 @@ impl QueenbeeApp {
         );
     }
 
+    /// Keeps the Macro section (section 2 of an open bee) going while it is
+    /// shown: asks the bee's agent for pictures of its Revolution Macro
+    /// window about once a second, as `sync_live` does for the screen, and
+    /// says what the section shows. The pictures and the events go through
+    /// `poll_macro_view`, every `FAST`.
+    ///
+    /// Leaving the section or switching bees clears the picture, the tabs
+    /// of Revolution's windows and the big view. A picture left from before
+    /// the section opened is never shown: you would click on what is no
+    /// longer there. The tabs change only when the agent's list does, so a
+    /// tab just clicked keeps its mark until the agent shows that window.
+    fn sync_macro_view(&mut self, ui: &AppWindow, selected: Option<&Bee>) {
+        let g = ui.global::<App>();
+        // Section 2 of a bee's settings is "Macro" (see `ui/app.slint`).
+        let shown = self.page == Page::Hive && g.get_hive_open() && g.get_bee_section() == 2;
+        let clear = || {
+            g.set_macro_frame(slint::Image::default());
+            g.set_macro_has_frame(false);
+        };
+        let Some(bee) = selected.filter(|_| shown) else {
+            if self.macro_view.take().is_some() {
+                clear();
+                g.set_macro_windows(Default::default());
+            }
+            g.set_macro_big(false);
+            return;
+        };
+        let user = key(&bee.windows_user);
+        if self.macro_view.as_ref().is_none_or(|view| view.user != user) {
+            self.macro_view = Some(MacroView {
+                user: user.clone(),
+                taken: SystemTime::now().checked_sub(Duration::from_secs(2)),
+                asked: None,
+                pending: Vec::new(),
+                windows: Vec::new(),
+                pick: None,
+            });
+            clear();
+            g.set_macro_windows(Default::default());
+        }
+        let on = self.state(bee).is_on();
+        // (Revolution's window is open, Revolution runs), from the agent.
+        let status = self
+            .agent_status(&bee.windows_user)
+            .map(|status| (status.revolution_window, status.macro_running));
+        let Some(view) = self.macro_view.as_mut() else {
+            return;
+        };
+        if status.is_some() && view.asked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            macroview::request(&user, view.pick);
+            view.asked = Some(Instant::now());
+        }
+        let open = matches!(status, Some((Some(true), _)));
+        // An unreadable list (being replaced) keeps the tabs as they are; a
+        // closed Revolution has no tabs.
+        let windows = if open { macroview::windows(&user) } else { Some(Vec::new()) };
+        if let Some(windows) = windows
+            && windows != view.windows
+        {
+            let titles: Vec<slint::SharedString> =
+                windows.iter().map(|entry| entry.title.as_str().into()).collect();
+            g.set_macro_windows(slint::ModelRc::new(slint::VecModel::from(titles)));
+            if let Some(index) = windows.iter().position(|entry| entry.shown) {
+                g.set_macro_window(index as i32);
+            }
+            view.windows = windows;
+        }
+        if !open && g.get_macro_has_frame() {
+            clear();
+        }
+        let age = view
+            .taken
+            .filter(|_| g.get_macro_has_frame())
+            .and_then(|taken| taken.elapsed().ok())
+            .map(|age| age.as_secs());
+        let text = match (on, status) {
+            (false, _) => "Start this session to use its Revolution Macro here.".to_owned(),
+            (true, None) => "Waiting for the session to be ready…".to_owned(),
+            (true, Some((None, _))) => {
+                "This session's agent is older than Queenbee: stop the session and start it again to use Revolution here.".to_owned()
+            }
+            (true, Some((Some(false), false))) => "Revolution Macro is closed.".to_owned(),
+            (true, Some((Some(false), true))) => "Revolution Macro runs but shows no window yet…".to_owned(),
+            (true, Some((Some(true), _))) => match age {
+                Some(age) if age < 2 => "Live".to_owned(),
+                Some(age) => format!("Last picture {age} s ago"),
+                None => "Waiting for the first picture…".to_owned(),
+            },
+        };
+        g.set_macro_text(text.into());
+        g.set_macro_can_open(matches!((on, status), (true, Some((Some(false), false)))));
+    }
+
+    /// Every `FAST` while the Macro section is shown: shows the agent's
+    /// newest picture of Revolution's window, and sends the moves made on
+    /// it since the last call.
+    fn poll_macro_view(&mut self, ui: &AppWindow) {
+        let Some(view) = self.macro_view.as_mut() else {
+            return;
+        };
+        let g = ui.global::<App>();
+        if let Some(frame) = live::read_frame_file(&macroview::frame_path(&view.user), view.taken) {
+            // A window drawn smaller than its size: Slint's smoothing only
+            // blends neighboring pixels, which drops thin strokes of text,
+            // so the picture is first averaged down here to the size it is
+            // drawn at, in screen pixels (the picture keeps its shape and
+            // fits its area, as MacroScreen draws it).
+            let scale = ui.window().scale_factor();
+            let (area_width, area_height) =
+                (g.get_macro_area_width() * scale, g.get_macro_area_height() * scale);
+            let fit = (area_width / frame.width as f32).min(area_height / frame.height as f32);
+            let (width, height, pixels) = if fit > 0.0 && fit < 1.0 {
+                let (width, height) = (
+                    (frame.width as f32 * fit).round() as u32,
+                    (frame.height as f32 * fit).round() as u32,
+                );
+                let pixels = live::shrink(&frame.pixels, frame.width, frame.height, width, height);
+                (width.max(1), height.max(1), pixels)
+            } else {
+                (frame.width, frame.height, frame.pixels)
+            };
+            let buffer =
+                slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&pixels, width, height);
+            g.set_macro_frame(slint::Image::from_rgba8(buffer));
+            // Pointer positions map to the agent's picture, not the smaller one.
+            g.set_macro_width(frame.width as i32);
+            g.set_macro_height(frame.height as i32);
+            g.set_macro_has_frame(true);
+            view.taken = Some(frame.taken);
+        }
+        view.send_pending();
+    }
+
+    /// Queues one event made on the Macro section's picture; a move
+    /// replaces the move before it, if not sent yet. Anything but a move is
+    /// sent at once, with the moves before it, instead of waiting up to
+    /// `FAST` for `poll_macro_view`: a click shows sooner.
+    fn macro_event(&mut self, event: macroview::Input) {
+        let Some(view) = self.macro_view.as_mut() else {
+            return;
+        };
+        if matches!(
+            (view.pending.last(), event),
+            (Some(macroview::Input::Move { .. }), macroview::Input::Move { .. })
+        ) {
+            view.pending.pop();
+        }
+        view.pending.push(event);
+        if !matches!(event, macroview::Input::Move { .. }) {
+            view.send_pending();
+        }
+    }
+
+    /// Runs the uninstaller the setup put next to queenbee.exe
+    /// (`unins000.exe`, which asks for confirmation itself), then closes
+    /// Queenbee as Quit does, so the uninstaller can delete queenbee.exe. A
+    /// Queenbee that was not installed with its setup has no uninstaller:
+    /// it says so and stays open. The sessions' Windows accounts and
+    /// `C:\ProgramData\Queenbee` are not removed.
+    fn uninstall(&mut self) {
+        let uninstaller = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.join("unins000.exe")))
+            .filter(|path| path.is_file());
+        let Some(uninstaller) = uninstaller else {
+            self.set_status("This Queenbee was not installed with its setup: delete its folder to remove it.", true);
+            return;
+        };
+        match Command::new(&uninstaller).spawn() {
+            Ok(_) => self.handle(Action::Quit),
+            Err(e) => self.set_status(format!("Cannot run the uninstaller: {e}"), true),
+        }
+    }
+
+    /// Shows the Revolution window at `index` in the Macro section's tabs:
+    /// the pick is written for the agent at once, which shows that window
+    /// at its next scan (within a quarter of a second). An index past the
+    /// list (it changed meanwhile) is ignored.
+    fn pick_macro_window(&mut self, index: usize) {
+        let Some(view) = self.macro_view.as_mut() else {
+            return;
+        };
+        let Some(entry) = view.windows.get(index) else {
+            return;
+        };
+        let seq = view.pick.map_or(1, |pick| pick.seq + 1);
+        view.pick = Some(macroview::Pick { seq, window: entry.id });
+        macroview::request(&view.user, view.pick);
+        view.asked = Some(Instant::now());
+    }
+
+    /// A key pressed while the Macro section's picture has the focus: the
+    /// key or text sent to Revolution, or for Ctrl+V the text on this PC's
+    /// clipboard (typed: the web view can't see a Ctrl held from here).
+    /// Returns whether anything is sent; other keys go on to the window.
+    fn macro_key(&mut self, text: &str, control: bool, alt: bool) -> bool {
+        let events = if control && !alt && text.eq_ignore_ascii_case("v") {
+            let pasted = clipboard_text().unwrap_or_default();
+            macroview::typed(&pasted).into_iter().take(PASTE_LIMIT).collect()
+        } else {
+            macroview::key_input(text, control, alt)
+        };
+        for event in &events {
+            self.macro_event(*event);
+        }
+        !events.is_empty()
+    }
+
     /// Reads the selected Revolution bee's settings again when the copy
     /// shown is more than 3 seconds old or belongs to another bee, because
-    /// the bee's macro may have changed them since. With no bee selected, or
-    /// a Natro bee, `revolution_view` is cleared instead.
+    /// the bee's macro may have changed them since. With no bee selected,
+    /// `revolution_view` is cleared instead.
     ///
     /// A failed read leaves `summary` empty, which the Macro page shows as
     /// "no settings yet", so a bee that never ran Revolution shows no error.
@@ -2292,10 +2389,6 @@ impl QueenbeeApp {
             self.revolution_view = None;
             return;
         };
-        if bee.roblox.macro_kind != MacroKind::Revolution {
-            self.revolution_view = None;
-            return;
-        }
         let user = key(&bee.windows_user);
         let fresh = self.revolution_view.as_ref().is_some_and(|view| {
             view.user == user && view.read_at.elapsed() < Duration::from_secs(3)
@@ -2440,9 +2533,9 @@ impl QueenbeeApp {
             .retain(|_, child| matches!(child.try_wait(), Ok(None)));
         self.poll_install();
         self.poll_preparing();
-        self.poll_saves();
         self.poll_task();
         self.poll_states();
+        self.run_schedule();
         self.autosave_bee_edit();
         self.ticks = self.ticks.saturating_add(1);
     }
@@ -2453,7 +2546,7 @@ impl QueenbeeApp {
     /// switch). An unknown `kind` is ignored.
     ///
     /// Clicks that only change what the window shows (the copy window's
-    /// ticks, the Natro section and search, links to web pages) are done
+    /// ticks, links to web pages) are done
     /// here and never reach `handle`, so they never show the freeze
     /// warning.
     fn act(&mut self, kind: &str, arg: &str, ui: &AppWindow) {
@@ -2464,10 +2557,11 @@ impl QueenbeeApp {
             "install-rdp" => Action::InstallRdpWrapKit,
             "allow-rdp-files" => Action::AllowRdpFiles,
             "new-bee" => Action::NewBee,
-            "browse-natro" => Action::BrowseNatro,
             "browse-revolution" => Action::BrowseRevolution,
             "choose-macro" => {
-                ui.global::<App>().set_system_section(1);
+                // Section 4 of System is "Folders", where RevolutionMacro.exe
+                // is chosen (see `ui/app.slint`).
+                ui.global::<App>().set_system_section(4);
                 Action::Show(Page::System)
             }
             "select" => Action::Select(user),
@@ -2477,8 +2571,15 @@ impl QueenbeeApp {
                 ui.global::<App>().set_hive_open(true);
                 Action::OpenPage(user, Page::Hive)
             }
-            "macro-settings" => Action::OpenPage(user, Page::Macro),
+            "macro-settings" => {
+                // The Macro section of its settings, under its row.
+                let g = ui.global::<App>();
+                g.set_hive_open(true);
+                g.set_bee_section(2);
+                Action::OpenPage(user, Page::Hive)
+            }
             "start" => Action::Start(user),
+            "open-macro" => Action::OpenMacro(user),
             "pause" => Action::Pause(user),
             "stop" => Action::Stop(user),
             "start-all" => Action::StartAll,
@@ -2486,10 +2587,10 @@ impl QueenbeeApp {
             "stop-all" => Action::StopAll,
             "open-window" => Action::OpenWindow(user),
             "fullscreen" => Action::FullScreen(user),
+            "macro-window" => return self.pick_macro_window(number),
             "delete" => Action::Delete(user),
             "password" => Action::Password(user),
             "rename" => return self.open_rename(&user),
-            "open-natro" => Action::OpenFolder(shared::natro_dir(&user)),
             "open-backups" => Action::OpenFolder(shared::backups_dir(&user)),
             "open-drop" => Action::OpenFolder(shared::drop_dir()),
             "open-rev-exports" => Action::OpenFolder(revolution::exports_dir()),
@@ -2516,23 +2617,6 @@ impl QueenbeeApp {
                 }
                 return;
             }
-            "update-natro" => Action::UpdateNatro(user),
-            "fix-natro" => Action::FixNatro(user),
-            "apply-natro" => Action::ApplyNatro,
-            "undo-natro" => Action::UndoNatro,
-            "natro-section" => {
-                if let Some(editor) = &mut self.natro {
-                    editor.section = number.min(editor.sections.len().saturating_sub(1));
-                }
-                return;
-            }
-            "natro-search" => {
-                if let Some(editor) = &mut self.natro {
-                    editor.search = user;
-                }
-                return;
-            }
-            "natro-download" => return shell::open_url(NATRO_DOWNLOAD_URL),
             "rdp-project" => return shell::open_url(rdpwrapkit::PROJECT_URL),
             "theme" => Action::SetTheme(
                 [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark]
@@ -2542,20 +2626,117 @@ impl QueenbeeApp {
             ),
             "ask-close" => Action::SetConfirmClose(arg == "1"),
             "stop-on-close" => Action::SetStopOnClose(arg == "1"),
-            "start-all-macros" => Action::SetStartAllMacros(arg == "1"),
             "low-ram-all" => Action::LowRamAll,
             "windows-in-taskbar" => Action::SetWindowsInTaskbar(arg == "1"),
             "warn-freeze" => Action::SetSessionWarning(arg == "1"),
+            "alert" | "alert-windows" | "alert-webhook" | "alert-test" | "sched-start-on"
+            | "sched-stop-on" | "sched-time" | "sched-day" | "sched-bee" => {
+                return self.alerts_and_schedule(kind, arg, ui);
+            }
             "quit" => Action::Quit,
+            "uninstall" => Action::Uninstall,
             _ => return,
         };
         self.handle(action);
     }
 
-    /// Points the editors at the selected bee: `bee_edit` is replaced by a
-    /// fresh copy of its settings when another bee is selected, and its
-    /// Natro file is read when the Macro page shows a Natro bee that is not
-    /// loaded yet. With no bee selected, `bee_edit` is cleared.
+    /// Handles the clicks of System > Alerts and System > Schedule, which
+    /// only change settings: each saves them at once, and the window shows
+    /// the saved values at the next sync. `arg` is "index:1" or "index:0"
+    /// for an alert's switch, "1" or "0" for the other switches, the typed
+    /// text for the webhook link, a day's index (Monday = 0), or a
+    /// session's account name. The times are read from the window's
+    /// pickers, as minutes in steps of 5.
+    ///
+    /// The Test button sends a notification at once, and posts to Discord
+    /// in a background task that reports whether Discord took it.
+    fn alerts_and_schedule(&mut self, kind: &str, arg: &str, ui: &AppWindow) {
+        let general = &mut self.config.general;
+        match kind {
+            "alert" => {
+                let (index, on) = arg.split_once(':').unwrap_or((arg, "0"));
+                if let Some(alert) = index.parse::<usize>().ok().and_then(|i| Kind::ALL.get(i)) {
+                    alert.set(&mut general.alerts, on == "1");
+                }
+            }
+            "alert-windows" => general.alerts.windows = arg == "1",
+            "alert-webhook" => general.alerts.discord_webhook = arg.trim().to_owned(),
+            "alert-test" => return self.test_alert(),
+            "sched-start-on" => general.schedule.start_on = arg == "1",
+            "sched-stop-on" => general.schedule.stop_on = arg == "1",
+            "sched-time" => {
+                let g = ui.global::<App>();
+                // Picker indexes: hours 0-23, minutes in steps of 5.
+                let minutes = |hour: i32, five: i32| (hour.clamp(0, 23) * 60 + five.clamp(0, 11) * 5) as u16;
+                general.schedule.start = minutes(g.get_sched_start_hour(), g.get_sched_start_minute());
+                general.schedule.stop = minutes(g.get_sched_stop_hour(), g.get_sched_stop_minute());
+            }
+            "sched-day" => {
+                if let Some(day) = arg.parse::<usize>().ok().and_then(|i| general.schedule.days.get_mut(i)) {
+                    *day = !*day;
+                }
+            }
+            "sched-bee" => {
+                if let Some(bee) = self.config.bees.iter_mut().find(|bee| key(&bee.windows_user) == key(arg)) {
+                    bee.follow_schedule = !bee.follow_schedule;
+                    // The open editor holds a copy of this bee: keep it in
+                    // step, or its next autosave would undo the tick.
+                    if let Some(edit) = &mut self.bee_edit
+                        && edit.user == key(arg)
+                    {
+                        edit.bee.follow_schedule = bee.follow_schedule;
+                    }
+                }
+            }
+            _ => return,
+        }
+        self.save_config();
+    }
+
+    /// Sends a test alert: a Windows notification when they are on, and a
+    /// Discord message when a webhook is set, whose result shows in the
+    /// corner once Discord answers.
+    fn test_alert(&mut self) {
+        let settings = self.config.general.alerts.clone();
+        if settings.windows {
+            self.notifier
+                .notify("Test", "Alerts from Queenbee show up like this.", false);
+        }
+        if settings.discord_webhook.is_empty() {
+            self.set_status(
+                if settings.windows {
+                    "Test notification sent."
+                } else {
+                    "Turn on Windows notifications or add a Discord webhook first."
+                },
+                !settings.windows,
+            );
+            return;
+        }
+        if !alerts::is_discord_webhook(&settings.discord_webhook) {
+            self.set_status("That link isn't a Discord webhook.", true);
+            return;
+        }
+        let url = settings.discord_webhook;
+        self.run_task("Sending a test alert to Discord".into(), move || {
+            match alerts::post_discord(&url, "**Test**\nAlerts from Queenbee show up like this.") {
+                Ok(()) => TaskResult {
+                    effect: Effect::None,
+                    message: "Test alert sent to Discord.".into(),
+                    is_error: false,
+                },
+                Err(e) => TaskResult {
+                    effect: Effect::None,
+                    message: format!("Discord refused the test alert: {e:#}"),
+                    is_error: true,
+                },
+            }
+        });
+    }
+
+    /// Points the editor at the selected bee: `bee_edit` is replaced by a
+    /// fresh copy of its settings when another bee is selected. With no bee
+    /// selected, `bee_edit` is cleared.
     ///
     /// A replaced `bee_edit` is dropped without saving, so callers that
     /// change the selection save it first with `flush_bee_edit`.
@@ -2571,12 +2752,6 @@ impl QueenbeeApp {
                 bee: bee.clone(),
                 dirty_since: None,
             });
-        }
-        if self.page == Page::Macro
-            && bee.roblox.macro_kind == MacroKind::Natro
-            && self.natro.as_ref().is_none_or(|editor| editor.user != user)
-        {
-            self.load_natro(&bee.windows_user);
         }
     }
 
@@ -2599,13 +2774,8 @@ impl QueenbeeApp {
         let index = usize::try_from(number).ok();
         match field {
             "roblox" => b.roblox.username = value.to_owned(),
-            "macro" => {
-                if let Some(kind) = index.and_then(|i| MacroKind::ALL.get(i)) {
-                    b.roblox.macro_kind = *kind;
-                }
-            }
             "start-macro" => b.start_macro = value == "1",
-            "open-roblox" => b.open_roblox = value == "1",
+            "start-gathering" => b.start_gathering = value == "1",
             "resolution" => {
                 if let Some(&(w, h)) = index.and_then(|i| RESOLUTIONS.get(i)) {
                     (b.width, b.height) = (w, h);
@@ -2627,17 +2797,6 @@ impl QueenbeeApp {
         }
     }
 
-    /// Sets the value of the Natro setting at `index` in the editor's rows
-    /// (the window's `natro-set` callback). The file is not written: the
-    /// row only differs from `original`, and "Apply" writes the changes.
-    fn natro_set(&mut self, index: usize, value: &str) {
-        if let Some(NatroEditor { rows: Ok(rows), .. }) = &mut self.natro
-            && let Some(row) = rows.get_mut(index)
-        {
-            row.setting.value = value.to_owned();
-        }
-    }
-
     /// Handles the main button of the dialog `name` (the window's
     /// `dialog-ok` callback), reading the dialog's fields from the window.
     ///
@@ -2656,7 +2815,6 @@ impl QueenbeeApp {
                 form.password = Zeroizing::new(g.get_nb_password().into());
                 form.roblox = g.get_nb_roblox().into();
                 let index = |i: i32| usize::try_from(i).unwrap_or(0);
-                form.macro_kind = MacroKind::ALL[index(g.get_nb_macro()).min(1)];
                 (form.width, form.height) =
                     RESOLUTIONS[index(g.get_nb_res()).min(RESOLUTIONS.len() - 1)];
                 form.memory_limit_mb = u32::try_from(g.get_nb_memory()).unwrap_or(0);
@@ -2789,14 +2947,10 @@ impl QueenbeeApp {
         let (detail, detail_tone) = if state.is_on() {
             self.activity(bee)
         } else if bee.roblox.username.is_empty() {
-            (bee.roblox.macro_kind.label().to_owned(), Tone::Secondary)
+            ("Revolution Macro".to_owned(), Tone::Secondary)
         } else {
             (
-                format!(
-                    "{} · {}",
-                    bee.roblox.username,
-                    bee.roblox.macro_kind.label()
-                ),
+                format!("{} · Revolution Macro", bee.roblox.username),
                 Tone::Secondary,
             )
         };
@@ -2834,7 +2988,6 @@ impl QueenbeeApp {
             detail_tone,
             memory: memory.into(),
             memory_tone,
-            revolution: bee.roblox.macro_kind == MacroKind::Revolution,
             agent: agent.is_some(),
         }
     }
@@ -2844,11 +2997,10 @@ impl QueenbeeApp {
     /// costs almost nothing (Slint ignores it), and `update_model` touches
     /// only the rows that changed, so pushing everything each time is cheap.
     ///
-    /// Two kinds of window values are not overwritten every time, because
-    /// the window owns them while you type: a dialog's fields are filled
-    /// only once, when `form_changed` says the dialog just opened, and the
-    /// Natro rows are rebuilt only when the rows shown change (see
-    /// `natro_visible`). Everything else is shown as `QueenbeeApp` holds it.
+    /// A dialog's fields are not overwritten every time, because the window
+    /// owns them while you type: they are filled only once, when
+    /// `form_changed` says the dialog just opened. Everything else is shown
+    /// as `QueenbeeApp` holds it.
     fn sync(&mut self, ui: &AppWindow, models: &Models) {
         self.ensure_editors();
         let g = ui.global::<App>();
@@ -2885,7 +3037,7 @@ impl QueenbeeApp {
         );
         g.set_running_text(
             match bees.len() {
-                0 => "No bees yet".to_owned(),
+                0 => "No sessions yet".to_owned(),
                 count if used_mb > 0 => {
                     format!("{running} of {count} running · {}", gigabytes(used_mb))
                 }
@@ -2894,7 +3046,6 @@ impl QueenbeeApp {
             .into(),
         );
         g.set_can_start(states.iter().any(|s| *s != BeeState::Running));
-        g.set_start_macros(!self.config.general.start_all_without_macros);
         g.set_can_pause(running > 0);
         g.set_can_stop(states.iter().any(|s| s.is_on()));
 
@@ -2917,7 +3068,7 @@ impl QueenbeeApp {
         g.set_rdp_message(message.into());
         g.set_rdp_button(button.into());
         let general = self.config.general.clone();
-        g.set_macro_missing(general.natro_folder.is_none() && general.revolution_exe.is_none());
+        g.set_macro_missing(general.revolution_exe.is_none());
         g.set_config_error(self.config_error.clone().unwrap_or_default().into());
 
         // Toast: slides in, stays a few seconds, fades out. Errors stay
@@ -2961,28 +3112,14 @@ impl QueenbeeApp {
             g.set_b_host(bee.host.to_string().into());
             g.set_b_managed(bee.managed);
             g.set_b_has_password(self.has_password(bee));
-            // The window's index for `OwnerCheck` (same in the Folders list).
-            let check = match self.natro_check(&bee.windows_user) {
-                OwnerCheck::Patched => 0,
-                OwnerCheck::Unpatched => 1,
-                OwnerCheck::Unknown => 2,
-                OwnerCheck::Missing => 3,
-            };
-            g.set_b_natro_check(check);
         } else {
             g.set_sel(BeeRow::default());
         }
         if let Some(edit) = &self.bee_edit {
             let b = &edit.bee;
             g.set_b_roblox(s(&b.roblox.username));
-            g.set_b_macro(
-                MacroKind::ALL
-                    .iter()
-                    .position(|k| *k == b.roblox.macro_kind)
-                    .unwrap_or(0) as i32,
-            );
             g.set_b_start_macro(b.start_macro);
-            g.set_b_open_roblox(b.open_roblox);
+            g.set_b_start_gathering(b.start_gathering);
             let res = RESOLUTIONS
                 .iter()
                 .position(|&(w, h)| w == b.width && h == b.height);
@@ -2995,6 +3132,7 @@ impl QueenbeeApp {
 
         // ----- Live view of the selected bee -----
         self.sync_live(ui, selected.as_ref());
+        self.sync_macro_view(ui, selected.as_ref());
 
         // ----- Revolution settings of the selected bee -----
         self.refresh_revolution_view();
@@ -3018,90 +3156,6 @@ impl QueenbeeApp {
             .map(|s| s.profiles.join(", "))
             .unwrap_or_default()));
 
-        // ----- Natro settings (Macro page) -----
-        let natro_shown = self.page == Page::Macro
-            && selected
-                .as_ref()
-                .is_some_and(|bee| bee.roblox.macro_kind == MacroKind::Natro);
-        if natro_shown && let Some(editor) = &self.natro {
-            update_model(
-                &models.sections,
-                editor.sections.iter().map(|name| s(name)).collect(),
-            );
-            g.set_n_section(editor.section as i32);
-            g.set_n_search(s(&editor.search));
-            match &editor.rows {
-                Ok(rows) => {
-                    let filter = editor.search.trim().to_lowercase();
-                    let section = editor
-                        .sections
-                        .get(editor.section)
-                        .cloned()
-                        .unwrap_or_default();
-                    let visible: Vec<usize> = rows
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, row)| {
-                            if filter.is_empty() {
-                                row.setting.section == section
-                            } else {
-                                row.setting.key.to_lowercase().contains(&filter)
-                            }
-                        })
-                        .map(|(index, _)| index)
-                        .collect();
-                    let data: Vec<ui::NatroRow> = visible
-                        .iter()
-                        .map(|&index| {
-                            let row = &rows[index];
-                            ui::NatroRow {
-                                index: index as i32,
-                                key: s(&row.setting.key),
-                                value: if row.switch {
-                                    s(row.setting.value.trim())
-                                } else {
-                                    s(&row.setting.value)
-                                },
-                                changed: row.setting.value != row.original,
-                                switch: row.switch,
-                                section: s(&row.setting.section),
-                            }
-                        })
-                        .collect();
-                    g.set_n_loaded(true);
-                    g.set_n_error(SharedString::new());
-                    g.set_n_changed(
-                        rows.iter()
-                            .filter(|row| row.setting.value != row.original)
-                            .count() as i32,
-                    );
-                    if self.natro_reset || visible != self.natro_visible {
-                        // New text boxes: the old ones may hold typed text.
-                        models.natro.set_vec(data);
-                        self.natro_visible = visible;
-                        self.natro_reset = false;
-                    } else {
-                        update_model(&models.natro, data);
-                    }
-                }
-                Err(error) => {
-                    g.set_n_loaded(false);
-                    // A missing file only means Natro never ran for this
-                    // bee, which the page already explains; any other
-                    // problem (unreadable file…) is worth showing.
-                    let shown = if error.contains("doesn't exist yet") {
-                        ""
-                    } else {
-                        error
-                    };
-                    g.set_n_error(s(shown));
-                    g.set_n_changed(0);
-                    models.natro.set_vec(Vec::new());
-                    self.natro_visible.clear();
-                }
-            }
-        }
-
         // ----- System -----
         g.set_theme_choice(match general.theme {
             ThemeChoice::System => 0,
@@ -3122,9 +3176,6 @@ impl QueenbeeApp {
             ),
             None => (String::new(), String::new()),
         };
-        let (short, full) = path_texts(&general.natro_folder);
-        g.set_natro_path(short.into());
-        g.set_natro_path_full(full.into());
         let (short, full) = path_texts(&general.revolution_exe);
         g.set_rev_path(short.into());
         g.set_rev_path_full(full.into());
@@ -3134,23 +3185,58 @@ impl QueenbeeApp {
         g.set_rdp_port(self.rdpwrapkit.rdp_port.to_string().into());
         g.set_rdp_files_allowed(self.rdp_files_allowed);
         g.set_has_app_dir(config::app_dir().is_ok());
-        if self.page == Page::System {
-            // Each Natro bee's own copy (Folders section).
-            let copies: Vec<NatroCopy> = bees
+
+        // ----- Alerts -----
+        let alert_settings = &general.alerts;
+        update_model(
+            &models.alerts,
+            Kind::ALL
                 .iter()
-                .filter(|bee| bee.roblox.macro_kind == MacroKind::Natro)
-                .map(|bee| NatroCopy {
-                    user: s(&bee.windows_user),
-                    check: match self.natro_check(&bee.windows_user) {
-                        OwnerCheck::Patched => 0,
-                        OwnerCheck::Unpatched => 1,
-                        OwnerCheck::Unknown => 2,
-                        OwnerCheck::Missing => 3,
-                    },
+                .map(|kind| CopyTarget {
+                    label: kind.title().into(),
+                    note: kind.description().into(),
+                    on: kind.enabled(alert_settings),
                 })
-                .collect();
-            update_model(&models.copies, copies);
+                .collect(),
+        );
+        g.set_alert_windows(alert_settings.windows);
+        let webhook = &alert_settings.discord_webhook;
+        // The field owns what is being typed: only a different saved value
+        // (settings reloaded) replaces it.
+        if g.get_alert_webhook().trim() != webhook.as_str() {
+            g.set_alert_webhook(webhook.as_str().into());
         }
+        g.set_alert_webhook_note(
+            if webhook.is_empty() {
+                "Optional: alerts in a Discord channel too"
+            } else if alerts::is_discord_webhook(webhook) {
+                "Alerts are posted in that channel"
+            } else {
+                "That link isn't a Discord webhook"
+            }
+            .into(),
+        );
+
+        // ----- Schedule -----
+        let plan = &general.schedule;
+        g.set_sched_start_on(plan.start_on);
+        g.set_sched_stop_on(plan.stop_on);
+        g.set_sched_start_hour(i32::from(plan.start / 60));
+        g.set_sched_start_minute(i32::from(plan.start % 60 / 5));
+        g.set_sched_stop_hour(i32::from(plan.stop / 60));
+        g.set_sched_stop_minute(i32::from(plan.stop % 60 / 5));
+        update_model(&models.days, plan.days.to_vec());
+        update_model(
+            &models.schedule_bees,
+            bees.iter()
+                .map(|bee| CopyTarget {
+                    label: bee.windows_user.as_str().into(),
+                    note: SharedString::new(),
+                    on: bee.follow_schedule,
+                })
+                .collect(),
+        );
+        g.set_sched_summary(schedule::summary(plan, Moment::now()).into());
 
         // ----- Dialogs -----
         g.set_dialog(s(match &self.dialog {
@@ -3174,12 +3260,6 @@ impl QueenbeeApp {
                     g.set_nb_user(s(&form.user));
                     g.set_nb_password(SharedString::new());
                     g.set_nb_roblox(s(&form.roblox));
-                    g.set_nb_macro(
-                        MacroKind::ALL
-                            .iter()
-                            .position(|k| *k == form.macro_kind)
-                            .unwrap_or(0) as i32,
-                    );
                     g.set_nb_res(
                         RESOLUTIONS
                             .iter()
@@ -3218,7 +3298,7 @@ impl QueenbeeApp {
             }
             Some(Dialog::SessionWarning { apps, .. }) => g.set_warn_text(
                 format!(
-                    "{} {} open. When a bee session opens or closes, Windows adds or \
+                    "{} {} open. When a session opens or closes, Windows adds or \
                      removes a virtual screen: for about a second the PC freezes, Roblox \
                      may close and voice chat may cut.",
                     apps.join(" and "),
@@ -3283,7 +3363,7 @@ impl QueenbeeApp {
             }
             Some(Dialog::Quit { .. }) => g.set_quit_text(
                 format!(
-                    "{} bee(s) are on. They keep running without Queenbee, but you can't \
+                    "{} session(s) are on. They keep running without Queenbee, but you can't \
                      control them until you open it again.",
                     states.iter().filter(|s| s.is_on()).count()
                 )
@@ -3323,9 +3403,6 @@ impl QueenbeeApp {
 struct Models {
     bees: Rc<VecModel<BeeRow>>,           // every bee, Hive list
     names: Rc<VecModel<SharedString>>,    // bee names, Macro page picker
-    sections: Rc<VecModel<SharedString>>, // Natro file sections
-    natro: Rc<VecModel<ui::NatroRow>>,    // Natro settings shown
-    copies: Rc<VecModel<NatroCopy>>,      // each Natro bee's copy, Folders
     presets: Rc<VecModel<PresetRow>>,     // selected Revolution bee's presets
     // The copy window's lists: where to copy from (`sources`), the presets
     // the chosen source holds (`copy_presets`) and where to copy to
@@ -3333,6 +3410,12 @@ struct Models {
     sources: Rc<VecModel<SharedString>>,   // places to copy from
     copy_presets: Rc<VecModel<PresetRow>>, // presets of the source
     targets: Rc<VecModel<CopyTarget>>,     // places to copy to, ticked or not
+    // System > Alerts and System > Schedule: every kind of alert with its
+    // switch (`alerts`), the days the schedule runs (`days`), and every
+    // session ticked if it follows the schedule (`schedule_bees`).
+    alerts: Rc<VecModel<CopyTarget>>,        // kinds of alerts, on or off
+    days: Rc<VecModel<bool>>,                // days of the schedule, Monday first
+    schedule_bees: Rc<VecModel<CopyTarget>>, // sessions, ticked if they follow it
 }
 
 impl Models {
@@ -3342,24 +3425,24 @@ impl Models {
         let models = Self {
             bees: Rc::new(VecModel::default()),
             names: Rc::new(VecModel::default()),
-            sections: Rc::new(VecModel::default()),
-            natro: Rc::new(VecModel::default()),
-            copies: Rc::new(VecModel::default()),
             presets: Rc::new(VecModel::default()),
             sources: Rc::new(VecModel::default()),
             copy_presets: Rc::new(VecModel::default()),
             targets: Rc::new(VecModel::default()),
+            alerts: Rc::new(VecModel::default()),
+            days: Rc::new(VecModel::default()),
+            schedule_bees: Rc::new(VecModel::default()),
         };
         let g = ui.global::<App>();
         g.set_bees(ModelRc::from(models.bees.clone()));
         g.set_bee_names(ModelRc::from(models.names.clone()));
-        g.set_n_sections(ModelRc::from(models.sections.clone()));
-        g.set_n_rows(ModelRc::from(models.natro.clone()));
-        g.set_natro_copies(ModelRc::from(models.copies.clone()));
         g.set_r_presets(ModelRc::from(models.presets.clone()));
         g.set_rc_sources(ModelRc::from(models.sources.clone()));
         g.set_rc_presets(ModelRc::from(models.copy_presets.clone()));
         g.set_rc_targets(ModelRc::from(models.targets.clone()));
+        g.set_alert_rows(ModelRc::from(models.alerts.clone()));
+        g.set_sched_days(ModelRc::from(models.days.clone()));
+        g.set_sched_bees(ModelRc::from(models.schedule_bees.clone()));
         let resolutions: Vec<SharedString> = RESOLUTIONS
             .iter()
             .map(|(w, h)| format!("{w} x {h}").into())
@@ -3402,23 +3485,6 @@ fn preset_rows(summary: &Summary) -> Vec<PresetRow> {
         .collect()
 }
 
-/// Reports whether a Natro setting is an on/off setting, shown as a switch:
-/// its value is 0 or 1 and its name reads like a check box ("…Check",
-/// "Enable…", "…Enabled", "Always…", "Auto…"). Natro's file has no types,
-/// so a number setting worth 0 or 1 with another name stays a text box.
-fn looks_like_switch(setting: &Setting) -> bool {
-    let value = setting.value.trim();
-    let key = setting.key.to_lowercase();
-    (value == "0" || value == "1")
-        && (key.ends_with("check")
-            || key.starts_with("enable")
-            || key.starts_with("always")
-            || key.ends_with("enabled")
-            || key.starts_with("auto"))
-}
-
-/// Formats a size in MB as GB for the window: "4 GB" when it is within
-/// 0.05 GB of a whole number, else one decimal ("1.5 GB").
 fn gigabytes(mb: u64) -> String {
     let gb = mb as f64 / 1024.0;
     if (gb - gb.round()).abs() < 0.05 {
@@ -3526,6 +3592,34 @@ fn refresh(app: &RefCell<QueenbeeApp>, models: &Models, ui: &AppWindow) {
     }
 }
 
+/// Returns the text on this PC's clipboard, or `None` when it holds no text
+/// or another program has it open.
+fn clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    // SAFETY: the clipboard's memory is only read while it is locked and
+    // the clipboard open, within the size Windows reports.
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let text = GetClipboardData(CF_UNICODETEXT).ok().and_then(|data| {
+            let memory = HGLOBAL(data.0);
+            let start = GlobalLock(memory) as *const u16;
+            if start.is_null() {
+                return None;
+            }
+            let units = std::slice::from_raw_parts(start, GlobalSize(memory) / 2);
+            let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+            let text = String::from_utf16_lossy(&units[..end]);
+            let _ = GlobalUnlock(memory);
+            Some(text)
+        });
+        let _ = CloseClipboard();
+        text
+    }
+}
+
 /// Opens the window and runs until it closes; `main` calls it when no
 /// command-line mode is given. It connects the window's callbacks to
 /// `QueenbeeApp`, starts the `TICK` timer and returns Slint's error if the
@@ -3610,9 +3704,6 @@ pub fn run() -> Result<(), slint::PlatformError> {
     g.on_bee_changed(callback(|app, _, field, value| {
         app.bee_changed(&field, &value)
     }));
-    let natro_set =
-        callback(|app, _, index, value| app.natro_set(index.parse().unwrap_or(usize::MAX), &value));
-    g.on_natro_set(move |index, value| natro_set(index.to_string().into(), value));
     let dialog_ok = callback(|app, ui, name, _| app.dialog_ok(&name, ui));
     g.on_dialog_ok(move |name| dialog_ok(name, SharedString::new()));
     let dialog_cancel = callback(|app, ui, name, _| app.dialog_cancel(&name, ui));
@@ -3651,11 +3742,42 @@ pub fn run() -> Result<(), slint::PlatformError> {
     app.borrow_mut().tick();
     refresh(&app, &models, &ui);
 
+    // The Macro section: events made on Revolution's picture, and the
+    // pictures, faster than `TICK`.
+    {
+        let app = app.clone();
+        g.on_macro_mouse(move |event| {
+            if let (Ok(mut app), Some(event)) = (app.try_borrow_mut(), macroview::parse(&event)) {
+                app.macro_event(event);
+            }
+        });
+    }
+    {
+        let app = app.clone();
+        g.on_macro_key(move |text, control, alt| {
+            app.try_borrow_mut()
+                .is_ok_and(|mut app| app.macro_key(&text, control, alt))
+        });
+    }
+    let fast = slint::Timer::default();
+    {
+        let (app, weak) = (app.clone(), weak.clone());
+        fast.start(slint::TimerMode::Repeated, FAST, move || {
+            if let (Some(ui), Ok(mut app)) = (weak.upgrade(), app.try_borrow_mut()) {
+                app.poll_macro_view(&ui);
+            }
+        });
+    }
+
     #[cfg(debug_assertions)]
     if let Some((path, window)) = snapshot {
         return preview::save(&ui, &window, std::path::Path::new(&path));
     }
-    ui.run()
+    let result = ui.run();
+    // The closures still hold the app: drop the notifier now, so its icon
+    // leaves the notification area with the window.
+    app.borrow_mut().notifier = alerts::Notifier::default();
+    result
 }
 
 /// Debug builds only: draws the window into a PNG file without showing

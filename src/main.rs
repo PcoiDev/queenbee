@@ -13,6 +13,8 @@
 //! The modules, by job:
 //! - `config`      : Queenbee settings (bees, Roblox accounts, paths), TOML
 //! - `shared`      : `C:\ProgramData\Queenbee`, shared with the bee sessions
+//! - `alerts`      : alerts when a session needs you (Windows, Discord)
+//! - `schedule`    : when the schedule starts and stops the sessions
 //! - `admin`       : Windows accounts (create, rename, delete) and other
 //!   tasks that need admin rights
 //! - `agent`       : the in-session macro starter
@@ -21,8 +23,8 @@
 //! - `light`       : keeps a bee session down to Roblox and its macro
 //! - `lowram`      : Roblox at its lowest graphics for "Low RAM" bees
 //! - `live`        : the small live picture of a bee's screen
-//! - `natro`, `ini`: each bee's Natro copy (fixed for several sessions) and
-//!   live editing of its settings
+//! - `macroview`   : a bee's Revolution Macro windows, shown and used from
+//!   Queenbee (pictures one way, mouse and keyboard events the other)
 //! - `revolution`  : copying Revolution Macro settings between your PC,
 //!   the bees and saved exports
 //! - `credentials` : Windows passwords in the Credential Manager
@@ -39,20 +41,21 @@
 
 mod admin;
 mod agent;
+mod alerts;
 mod app;
 mod config;
 mod credentials;
 mod hotkey;
-mod ini;
 mod jobs;
 mod light;
 mod live;
 mod lowram;
-mod natro;
+mod macroview;
 mod rdp;
 mod rdpwrapkit;
 mod registry;
 mod revolution;
+mod schedule;
 mod sessions;
 mod shared;
 mod shell;
