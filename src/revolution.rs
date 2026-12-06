@@ -175,17 +175,32 @@ fn incoming_dir(user: &str) -> PathBuf {
 }
 
 /// start_hotkey returns the key that starts the bee's Revolution
-/// (`hotkeys.start` in its settings.yaml, "F1" by default). A missing or
-/// unreadable file, or an empty key, gives the default.
+/// (see `start_key`, "F1" by default). A missing or unreadable file, or an
+/// empty key, gives the default.
 pub fn start_hotkey(user: &str) -> String {
     read_yaml(&bee_location(user).settings.join(SETTINGS))
         .ok()
         .flatten()
-        .and_then(|settings| {
-            let key = settings.get("hotkeys")?.get("start")?.as_str()?.trim();
-            (!key.is_empty()).then(|| key.to_owned())
-        })
+        .and_then(|settings| start_key(&settings))
         .unwrap_or_else(|| "F1".to_owned())
+}
+
+/// start_key reads the Start key from Revolution's settings: Revolution
+/// writes `hotkeys.hotkeys` as a list of `{name: Start, sequence: F1}`;
+/// older files had `hotkeys.start`. None when there is no non-empty key.
+fn start_key(settings: &Value) -> Option<String> {
+    let hotkeys = settings.get("hotkeys")?;
+    let listed = hotkeys
+        .get("hotkeys")
+        .and_then(Value::as_sequence)
+        .and_then(|list| {
+            list.iter()
+                .find(|entry| entry.get("name").and_then(Value::as_str) == Some("Start"))?
+                .get("sequence")?
+                .as_str()
+        });
+    let key = listed.or_else(|| hotkeys.get("start")?.as_str())?.trim();
+    (!key.is_empty()).then(|| key.to_owned())
 }
 
 /// set_roblox_fps sets Revolution's own Roblox frame rate
@@ -859,6 +874,14 @@ hotkeys:
     /// Copies the app settings only. The source's theme must replace the
     /// target's, a key only the target has must stay, and the target's
     /// presets must be untouched.
+    #[test]
+    fn reads_the_start_key_from_revolutions_list() {
+        let listed = yaml("hotkeys:\n  hotkeys:\n    - name: Pause\n      sequence: F2\n    - name: Start\n      sequence: Ctrl+F5\n");
+        assert_eq!(start_key(&listed).as_deref(), Some("Ctrl+F5"));
+        assert_eq!(start_key(&yaml(TARGET)).as_deref(), Some("F1"));
+        assert_eq!(start_key(&yaml("theme: dark")), None);
+    }
+
     #[test]
     fn app_settings_keep_the_target_presets() {
         let mut target = yaml(TARGET);
