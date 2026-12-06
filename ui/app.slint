@@ -1472,7 +1472,6 @@ component SystemPage {
                         title: "Stop the sessions";
                         description: "At or before the start time: the next day";
                         TimePick {
-                            enabled: App.sched-stop-on;
                             hour <=> App.sched-stop-hour;
                             minute <=> App.sched-stop-minute;
                             edited => { App.act("sched-time", ""); }
@@ -1491,7 +1490,6 @@ component SystemPage {
                         description: "After the stop, once every session is closed";
                         more: "Sessions that don't follow the schedule count too: while one is open, the PC stays on. Windows warns 1 minute before; run shutdown /a to cancel. After 15 minutes with a session still open, Queenbee gives up and the PC stays on.";
                         ToggleSwitch {
-                            enabled: App.sched-stop-on;
                             on: App.sched-shutdown;
                             toggled(on) => { App.act("sched-shutdown", on ? "1" : "0"); }
                         }
