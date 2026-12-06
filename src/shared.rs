@@ -273,11 +273,14 @@ fn grant_modify(dir: &Path, user: &str) -> anyhow::Result<()> {
 /// fails, naming the first file, when one could not be made again (in use,
 /// or not even readable by you); the others are still handled.
 fn reclaim_foreign(dir: &Path, user: &str) -> anyhow::Result<()> {
-    let (Some(me), Some(bee)) = (rights::my_sid(), rights::account_sid(user)) else {
+    let (Some(mut mine), Some(bee)) = (rights::my_sids(), rights::account_sid(user)) else {
         return Ok(());
     };
+
+    mine.push(bee);
+
     let mut failed = Vec::new();
-    reclaim_inside(dir, &[me, bee], &mut failed);
+    reclaim_inside(dir, &mine, &mut failed);
     match failed.first() {
         None => Ok(()),
         Some((path, e)) => bail!(
@@ -377,7 +380,7 @@ mod rights {
     };
     use windows::Win32::Security::{
         GetTokenInformation, LookupAccountNameW, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        PSID, SID_NAME_USE, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows::core::{HSTRING, PWSTR};
@@ -428,27 +431,44 @@ mod rights {
     /// my_sid returns the SID of the account running Queenbee, read from
     /// its own token (not from `USERNAME`, which a Microsoft or domain
     /// account may share with a local one).
-    pub fn my_sid() -> Option<String> {
-        // u64 items: TOKEN_USER holds a pointer and needs its alignment;
-        // 64 of them (512 bytes) hold any SID.
+    pub fn my_sids() -> Option<Vec<String>> {
         let mut buffer = [0u64; 64];
         let mut token = HANDLE::default();
         let mut length = 0u32;
-        // SAFETY: the buffer and its size in bytes match, the token is
-        // closed, and TOKEN_USER is read only after the call succeeded.
+
         unsafe {
             OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
-            let read = GetTokenInformation(
-                token,
-                TokenUser,
-                Some(buffer.as_mut_ptr().cast()),
-                std::mem::size_of_val(&buffer) as u32,
-                &mut length,
-            );
+
+            let result = (|| {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    Some(buffer.as_mut_ptr().cast()),
+                    std::mem::size_of_val(&buffer) as u32,
+                    &mut length,
+                )
+                .ok()?;
+
+                let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+                let user_sid = sid_text(user.User.Sid)?;
+
+                GetTokenInformation(
+                    token,
+                    TokenOwner,
+                    Some(buffer.as_mut_ptr().cast()),
+                    std::mem::size_of_val(&buffer) as u32,
+                    &mut length,
+                )
+                .ok()?;
+
+                let owner = &*buffer.as_ptr().cast::<TOKEN_OWNER>();
+                let owner_sid = sid_text(owner.Owner)?;
+
+                Some(vec![user_sid, owner_sid])
+            })();
+
             let _ = CloseHandle(token);
-            read.ok()?;
-            let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
-            sid_text(user.User.Sid)
+            result
         }
     }
 
@@ -701,15 +721,30 @@ mod tests {
         remake(&root.join("settings.yaml"), false).unwrap();
         remake(&root.join("folder"), true).unwrap();
 
-        assert_eq!(std::fs::read_to_string(root.join("settings.yaml")).unwrap(), "a: 1");
-        assert_eq!(std::fs::read_to_string(root.join("folder").join("inside.txt")).unwrap(), "b");
+        assert_eq!(
+            std::fs::read_to_string(root.join("settings.yaml")).unwrap(),
+            "a: 1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("folder").join("inside.txt")).unwrap(),
+            "b"
+        );
         let names: Vec<_> = std::fs::read_dir(&root)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert!(names.iter().all(|name| !name.ends_with(".queenbee-new")), "{names:?}");
-        let me = rights::my_sid().expect("this account's SID");
-        assert_eq!(rights::owner_sid(&root.join("settings.yaml")), Some(me));
+        assert!(
+            names.iter().all(|name| !name.ends_with(".queenbee-new")),
+            "{names:?}"
+        );
+        let mine = rights::my_sids().expect("this process's SIDs");
+        let owner =
+            rights::owner_sid(&root.join("settings.yaml")).expect("the recreated file's owner");
+
+        assert!(
+            mine.contains(&owner),
+            "expected owner {owner} to be one of the process SIDs: {mine:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
