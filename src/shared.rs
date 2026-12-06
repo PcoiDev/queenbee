@@ -100,7 +100,11 @@ pub struct Plan {
     /// Program to run for the macro (RevolutionMacro.exe).
     pub macro_command: Option<PathBuf>,
     pub start_macro: bool, // start the macro when the session opens
-    pub open_roblox: bool, // open Bee Swarm Simulator too
+    pub open_roblox: bool, // open Bee Swarm Simulator too (never set any more)
+    /// Press the macro's Start key once it has loaded after `start_macro`
+    /// or a start order (see `agent.rs`).
+    #[serde(default)]
+    pub start_gathering: bool,
     /// Memory limit for the macro + Roblox, in MB (0 = no limit).
     #[serde(default)]
     pub memory_limit_mb: u32,
@@ -145,13 +149,16 @@ pub fn macro_command(bee: &Bee) -> PathBuf {
 pub fn prepare_bee(bee: &Bee, general: &General) -> anyhow::Result<()> {
     let user = &bee.windows_user;
     let dir = bee_dir(user);
-    if !dir.exists() {
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("cannot create {}", dir.display()))?;
-        // Rights are set once, when the folder is created: everything
-        // created inside later inherits them.
-        grant_modify(&dir, user)?;
-    }
+    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    // Rights are given at every preparation, not only when the folder is
+    // created: a folder made without them (opened from Queenbee before the
+    // bee's first start, or a grant that failed) or an account deleted and
+    // made again under the same name (a new identity for Windows) would
+    // otherwise leave the bee unable to write its macro's settings, and
+    // Revolution fails with "Access is denied" on settings.yaml. `/T` also
+    // repairs the files already inside.
+    grant_modify(&dir, user)?;
+    reclaim_foreign(&dir, user)?;
 
     // The Drop folder is shared by every bee, so each bee prepared adds its
     // own rights to it, at every preparation, even when it already exists.
@@ -180,7 +187,10 @@ pub fn write_plan(bee: &Bee) -> anyhow::Result<()> {
     let plan = Plan {
         macro_command: Some(macro_command(bee)),
         start_macro: bee.start_macro,
-        open_roblox: bee.open_roblox,
+        // Revolution opens the game itself: only plans of older Queenbees
+        // still ask the agent to.
+        open_roblox: false,
+        start_gathering: bee.start_macro && bee.start_gathering,
         memory_limit_mb: bee.memory_limit_mb,
         // Only accounts Queenbee created are stripped down: an account you
         // brought may be one you also use yourself.
@@ -189,7 +199,7 @@ pub fn write_plan(bee: &Bee) -> anyhow::Result<()> {
         fps_cap: bee.fps_cap,
     };
     std::fs::write(plan_path(&bee.windows_user), toml::to_string_pretty(&plan)?)
-        .context("cannot write the bee's plan")?;
+        .context("cannot write the session's plan")?;
     Ok(())
 }
 
@@ -209,18 +219,27 @@ pub fn install_agent() -> anyhow::Result<()> {
 ///
 /// You get the same rights explicitly: files the bot creates (like the macro's
 /// settings) belong to the bot, and you must still be able to edit them.
-/// It fails when `USERNAME` is not set or `icacls` refuses; the error
-/// carries `icacls`'s own message.
+///
+/// The rights are given in two passes. The folder itself must take them: it
+/// fails when `USERNAME` is not set or `icacls` refuses there, and the error
+/// carries `icacls`'s own message. Then every file and sub-folder already
+/// inside gets them too, as far as possible: files the bot created belong to
+/// it, so you may not change their rights, and those are skipped (they
+/// already let the bot write), without failing the preparation.
 fn grant_modify(dir: &Path, user: &str) -> anyhow::Result<()> {
     let me = std::env::var("USERNAME").context("USERNAME is not set")?;
     // (OI)(CI)M = Modify, inherited by files (OI) and sub-folders (CI).
-    let status = Command::new("icacls")
-        .arg(dir)
-        .args(["/grant", &format!("{user}:(OI)(CI)M")])
-        .args(["/grant", &format!("{me}:(OI)(CI)M")])
-        .args(["/T", "/Q"])
-        .output()
-        .context("cannot run icacls")?;
+    let icacls = |tree: &[&str]| {
+        Command::new("icacls")
+            .arg(dir)
+            .args(["/grant", &format!("{user}:(OI)(CI)M")])
+            .args(["/grant", &format!("{me}:(OI)(CI)M")])
+            .args(tree)
+            .arg("/Q")
+            .output()
+            .context("cannot run icacls")
+    };
+    let status = icacls(&[])?;
     if !status.status.success() {
         bail!(
             "cannot give {user} access to {}: {}",
@@ -228,7 +247,237 @@ fn grant_modify(dir: &Path, user: &str) -> anyhow::Result<()> {
             String::from_utf8_lossy(&status.stdout).trim()
         );
     }
+    // /T: everything inside; /C: go on after a file it may not change.
+    // Its result is ignored for that reason, see above.
+    let _ = icacls(&["/T", "/C"])?;
     Ok(())
+}
+
+/// reclaim_foreign gives back to the bee the files and folders in its
+/// folder that belong to a third account, so `grant_modify` could not open
+/// them to it. A bee deleted while its files were in use leaves some behind;
+/// a new bee made later under the same name is a new account for Windows,
+/// and those files still belong to the old one, which alone may change their
+/// rights: Revolution then fails with "Access is denied" on settings.yaml.
+/// Files written by an elevated program belong to the Administrators group
+/// and fail the same way.
+///
+/// You can still read and delete them (the folder gives you Modify), so each
+/// one is made again as yours: a file is copied and the copy takes the
+/// original's place; a folder is made again and its content moved into it.
+/// The new ones take the folder's rights, the bee's included. Read-only
+/// files are made writable on the way, since Revolution can't save them
+/// either.
+///
+/// It does nothing when the bee's account or yours cannot be looked up. It
+/// fails, naming the first file, when one could not be made again (in use,
+/// or not even readable by you); the others are still handled.
+fn reclaim_foreign(dir: &Path, user: &str) -> anyhow::Result<()> {
+    let (Some(me), Some(bee)) = (rights::my_sid(), rights::account_sid(user)) else {
+        return Ok(());
+    };
+    let mut failed = Vec::new();
+    reclaim_inside(dir, &[me, bee], &mut failed);
+    match failed.first() {
+        None => Ok(()),
+        Some((path, e)) => bail!(
+            "cannot give {user} access to {}: {e} (close the program using it, or delete it)",
+            path.display()
+        ),
+    }
+}
+
+/// reclaim_inside is `reclaim_foreign`'s walk over `dir`: a folder's content
+/// is handled before the folder itself, so a folder made again only moves
+/// entries that are already the bee's or yours. Entries owned by an account
+/// in `keep` stay as they are; the ones that could not be made again are
+/// added to `failed` with their error.
+fn reclaim_inside(dir: &Path, keep: &[String], failed: &mut Vec<(PathBuf, std::io::Error)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        // Links point outside the bee's folder: neither followed nor remade.
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            reclaim_inside(&path, keep, failed);
+        } else if let Ok(meta) = entry.metadata()
+            && meta.permissions().readonly()
+        {
+            // A read-only file can't be saved by Revolution, whatever its
+            // rights; on Windows this only clears that attribute.
+            let mut permissions = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = std::fs::set_permissions(&path, permissions);
+        }
+        let foreign = rights::owner_sid(&path).is_some_and(|owner| !keep.contains(&owner));
+        if foreign && let Err(e) = remake(&path, kind.is_dir()) {
+            failed.push((path, e));
+        }
+    }
+}
+
+/// remake makes `path` (a file, or a folder when `is_dir`) again as a new
+/// entry of the same name and content, created by this process, so it
+/// belongs to you and takes its parent folder's inherited rights.
+///
+/// The new entry is built next to the old one under a `.queenbee-new` name
+/// and only takes its place once complete. On failure the old entry is left
+/// as it was: a folder's moved content goes back into it and the partial
+/// copy is removed, so nothing is lost or split between two folders.
+fn remake(path: &Path, is_dir: bool) -> std::io::Result<()> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".queenbee-new");
+    let fresh = PathBuf::from(name);
+    if is_dir {
+        std::fs::create_dir(&fresh)?;
+        let moved = (|| {
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                std::fs::rename(entry.path(), fresh.join(entry.file_name()))?;
+            }
+            std::fs::remove_dir(path)
+        })();
+        if let Err(e) = moved {
+            // Put back what was moved, so the old folder stays whole.
+            if let Ok(entries) = std::fs::read_dir(&fresh) {
+                for entry in entries.flatten() {
+                    let _ = std::fs::rename(entry.path(), path.join(entry.file_name()));
+                }
+            }
+            let _ = std::fs::remove_dir(&fresh);
+            return Err(e);
+        }
+    } else {
+        std::fs::copy(path, &fresh)?;
+        if let Err(e) = std::fs::remove_file(path) {
+            // The original is in use: it stays, the copy goes.
+            let _ = std::fs::remove_file(&fresh);
+            return Err(e);
+        }
+    }
+    std::fs::rename(&fresh, path)
+}
+
+/// rights reads who owns a file and the SIDs of accounts, as text
+/// ("S-1-5-21-…"), for `reclaim_foreign`.
+mod rights {
+    use std::path::Path;
+
+    use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        GetTokenInformation, LookupAccountNameW, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::core::{HSTRING, PWSTR};
+
+    /// sid_text turns a SID into its text form, `None` if Windows can't.
+    ///
+    /// # Safety
+    /// `sid` must point to a valid SID for the length of the call.
+    unsafe fn sid_text(sid: PSID) -> Option<String> {
+        let mut text = PWSTR::null();
+        // SAFETY: the caller vouches for `sid`; `text` is freed below.
+        unsafe {
+            ConvertSidToStringSidW(sid, &mut text).ok()?;
+            let result = text.to_string().ok();
+            LocalFree(Some(HLOCAL(text.0.cast())));
+            result
+        }
+    }
+
+    /// owner_sid returns the SID of the account that owns `path`, `None`
+    /// when its owner can't be read.
+    pub fn owner_sid(path: &Path) -> Option<String> {
+        let name = HSTRING::from(path.as_os_str());
+        let mut owner = PSID::default();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `owner` points into `descriptor`, which is freed only
+        // after the owner was turned into text.
+        unsafe {
+            let status = GetNamedSecurityInfoW(
+                &name,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                None,
+                None,
+                &mut descriptor,
+            );
+            if status != ERROR_SUCCESS {
+                return None;
+            }
+            let text = sid_text(owner);
+            LocalFree(Some(HLOCAL(descriptor.0)));
+            text
+        }
+    }
+
+    /// my_sid returns the SID of the account running Queenbee, read from
+    /// its own token (not from `USERNAME`, which a Microsoft or domain
+    /// account may share with a local one).
+    pub fn my_sid() -> Option<String> {
+        // u64 items: TOKEN_USER holds a pointer and needs its alignment;
+        // 64 of them (512 bytes) hold any SID.
+        let mut buffer = [0u64; 64];
+        let mut token = HANDLE::default();
+        let mut length = 0u32;
+        // SAFETY: the buffer and its size in bytes match, the token is
+        // closed, and TOKEN_USER is read only after the call succeeded.
+        unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+            let read = GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buffer.as_mut_ptr().cast()),
+                std::mem::size_of_val(&buffer) as u32,
+                &mut length,
+            );
+            let _ = CloseHandle(token);
+            read.ok()?;
+            let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+            sid_text(user.User.Sid)
+        }
+    }
+
+    /// account_sid returns the SID of the Windows account `user`, `None`
+    /// when it doesn't exist.
+    pub fn account_sid(user: &str) -> Option<String> {
+        let name = HSTRING::from(user);
+        // 256 bytes is more than the largest SID; 256 characters hold a
+        // computer or domain name.
+        let mut sid = [0u64; 32];
+        let mut sid_len = std::mem::size_of_val(&sid) as u32;
+        let mut domain = [0u16; 256];
+        let mut domain_len = domain.len() as u32;
+        let mut kind = SID_NAME_USE::default();
+        // SAFETY: buffers and lengths match.
+        unsafe {
+            LookupAccountNameW(
+                None,
+                &name,
+                Some(PSID(sid.as_mut_ptr().cast())),
+                &mut sid_len,
+                Some(PWSTR(domain.as_mut_ptr())),
+                &mut domain_len,
+                &mut kind,
+            )
+            .ok()?;
+            sid_text(PSID(sid.as_mut_ptr().cast()))
+        }
+    }
 }
 
 /// Copies a file unless the target already has the same size and is at
@@ -386,6 +635,9 @@ pub struct AgentStatus {
     /// Revolution Macro's window is open in the session. `None`: an agent
     /// from before the Macro view, which can't show it.
     pub revolution_window: Option<bool>,
+    /// Crashed macros the agent restarted since it started; `alerts.rs`
+    /// alerts when it grows. Always 0 from older agents.
+    pub macro_restarts: u32,
 }
 
 impl AgentStatus {
@@ -433,6 +685,33 @@ pub fn now_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// remake_keeps_name_and_content makes a file and a folder (with a file
+    /// inside) again in a temporary folder. Both must keep their name and
+    /// content, nothing named `.queenbee-new` may stay behind, and the new
+    /// entries belong to this account, as `reclaim_foreign` relies on.
+    #[test]
+    fn remake_keeps_name_and_content() {
+        let root = std::env::temp_dir().join(format!("queenbee-remake-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("folder")).unwrap();
+        std::fs::write(root.join("settings.yaml"), "a: 1").unwrap();
+        std::fs::write(root.join("folder").join("inside.txt"), "b").unwrap();
+
+        remake(&root.join("settings.yaml"), false).unwrap();
+        remake(&root.join("folder"), true).unwrap();
+
+        assert_eq!(std::fs::read_to_string(root.join("settings.yaml")).unwrap(), "a: 1");
+        assert_eq!(std::fs::read_to_string(root.join("folder").join("inside.txt")).unwrap(), "b");
+        let names: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|name| !name.ends_with(".queenbee-new")), "{names:?}");
+        let me = rights::my_sid().expect("this account's SID");
+        assert_eq!(rights::owner_sid(&root.join("settings.yaml")), Some(me));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// Writes every order as text and reads it back, as Queenbee and the
     /// agent do through `command.txt`. It also checks that unknown text is

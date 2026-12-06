@@ -13,7 +13,7 @@
 //!   Manager (see `credentials.rs`);
 //! - no Roblox password or cookie, ever.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
@@ -70,13 +70,117 @@ pub struct General {
     /// Stop every bee (macros and sessions) when Queenbee closes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_bees_on_close: bool,
-    /// Start all opens the sessions without starting the macros.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub start_all_without_macros: bool,
+    /// Legacy key of older files (Start all without the macros): read and
+    /// ignored, never written back. Each bee's `start_macro` decides now.
+    #[serde(default, skip_serializing)]
+    #[allow(dead_code)]
+    start_all_without_macros: bool,
     /// Keep the minimized session windows in the taskbar (by default they
     /// leave it: open them from Queenbee).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub session_windows_in_taskbar: bool,
+    /// Which alerts are on and where they go (System > Alerts).
+    #[serde(default, skip_serializing_if = "AlertSettings::is_default")]
+    pub alerts: AlertSettings,
+    /// When the sessions start and stop by themselves (System > Schedule).
+    #[serde(default, skip_serializing_if = "Schedule::is_default")]
+    pub schedule: Schedule,
+}
+
+/// AlertSettings says which alerts `alerts.rs` sends and where. Each alert
+/// has its own default (`alerts::Kind::default_on`): `choices` keeps only
+/// the ones you changed, by their `alerts::Kind::key`, so a new kind of
+/// alert in a later version starts at its default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertSettings {
+    /// Show alerts as Windows notifications.
+    #[serde(default = "default_true")]
+    pub windows: bool,
+    /// Discord webhook URL that also receives them ("" = none).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub discord_webhook: String,
+    /// Alerts turned on or off by you, by key; the others use their default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub choices: BTreeMap<String, bool>,
+}
+
+impl Default for AlertSettings {
+    /// Windows notifications on, no Discord, every alert at its default.
+    fn default() -> Self {
+        Self {
+            windows: true,
+            discord_webhook: String::new(),
+            choices: BTreeMap::new(),
+        }
+    }
+}
+
+impl AlertSettings {
+    /// Reports whether nothing was changed, so the file leaves the table out.
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Schedule turns the sessions that follow it (`Bee::follow_schedule`) on
+/// and off at set times, on the days ticked; `schedule.rs` decides when.
+/// Times are minutes after midnight, local time. A stop time at or before
+/// the start time is the next morning's: 22:00 to 08:00 runs overnight, and
+/// the day ticked is the day it starts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Schedule {
+    /// Start the sessions at `start`.
+    #[serde(default)]
+    pub start_on: bool,
+    /// Start time, minutes after midnight.
+    #[serde(default = "default_schedule_start")]
+    pub start: u16,
+    /// Stop the sessions at `stop`.
+    #[serde(default)]
+    pub stop_on: bool,
+    /// Stop time, minutes after midnight.
+    #[serde(default = "default_schedule_stop")]
+    pub stop: u16,
+    /// Days it runs, Monday first.
+    #[serde(default = "every_day")]
+    pub days: [bool; 7],
+}
+
+impl Default for Schedule {
+    /// Off, set to 22:00 to 08:00 every day for when you turn it on.
+    fn default() -> Self {
+        Self {
+            start_on: false,
+            start: default_schedule_start(),
+            stop_on: false,
+            stop: default_schedule_stop(),
+            days: every_day(),
+        }
+    }
+}
+
+impl Schedule {
+    /// Reports whether nothing was changed, so the file leaves the table out.
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Default start time of the schedule: 22:00, in minutes.
+fn default_schedule_start() -> u16 {
+    22 * 60
+}
+
+/// Default stop time of the schedule: 08:00, in minutes.
+fn default_schedule_stop() -> u16 {
+    8 * 60
+}
+
+/// Every day ticked, the default days of the schedule.
+fn every_day() -> [bool; 7] {
+    [true; 7]
 }
 
 /// Look of the window, written in lowercase in the TOML file ("system",
@@ -121,13 +225,20 @@ pub struct Bee {
     /// Session height in pixels.
     #[serde(default = "default_height")]
     pub height: u32,
-    /// Start the macro as soon as the session opens.
+    /// Open the macro (Revolution) as soon as the session opens
+    /// ("Open Revolution at startup").
     #[serde(default = "default_true")]
     pub start_macro: bool,
-    /// Also open Bee Swarm Simulator in Roblox when the session opens
-    /// (useful if the macro doesn't do it itself).
-    #[serde(default)]
-    pub open_roblox: bool,
+    /// Once the macro opened at startup has loaded, press its Start key so
+    /// it gathers at once ("Start macro when opened"). Only used while
+    /// `start_macro` is on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_gathering: bool,
+    /// Legacy key of older files ("Open Bee Swarm"): read and ignored,
+    /// never written back. Revolution opens the game itself.
+    #[serde(default, skip_serializing)]
+    #[allow(dead_code)]
+    open_roblox: bool,
     /// Roblox account played in this session.
     #[serde(default)]
     pub roblox: RobloxAccount,
@@ -150,6 +261,9 @@ pub struct Bee {
     /// Roblox starts (see `lowram::cap_fps`).
     #[serde(default = "default_fps_cap")]
     pub fps_cap: u32,
+    /// The schedule starts and stops this session (System > Schedule).
+    #[serde(default = "default_true", skip_serializing_if = "Clone::clone")]
+    pub follow_schedule: bool,
 }
 
 /// Roblox account associated with a bee, plus the macro it plays with.
@@ -236,12 +350,14 @@ impl Bee {
             width: default_width(),
             height: default_height(),
             start_macro: true,
+            start_gathering: false,
             open_roblox: false,
             roblox: RobloxAccount::default(),
             memory_limit_mb: default_memory_limit(),
             managed: false,
             low_ram: false,
             fps_cap: default_fps_cap(),
+            follow_schedule: true,
         }
     }
 }
@@ -322,8 +438,9 @@ impl Config {
 
     /// Checks the rules that TOML alone cannot express: valid and unique
     /// account names, unique loopback addresses other than 127.0.0.1, a memory
-    /// limit of 0 or at least the minimum, and a resolution of at least
-    /// 640x480. Returns the first broken rule as an error.
+    /// limit of 0 or at least the minimum, a resolution of at least
+    /// 640x480, and schedule times within a day. Returns the first broken
+    /// rule as an error.
     fn validate(&self) -> anyhow::Result<()> {
         let mut users = HashSet::new();
         let mut hosts = HashSet::new();
@@ -335,7 +452,7 @@ impl Config {
                 bail!("the Windows account `{}` is used twice", bee.windows_user);
             }
             if !hosts.insert(bee.host) {
-                bail!("the address `{}` is used by two bees", bee.host);
+                bail!("the address `{}` is used by two sessions", bee.host);
             }
             if !bee.host.is_loopback() {
                 bail!("`{}` is not a local address (127.x.x.x)", bee.host);
@@ -357,6 +474,10 @@ impl Config {
                     bee.windows_user
                 );
             }
+        }
+        let schedule = &self.general.schedule;
+        if schedule.start >= 24 * 60 || schedule.stop >= 24 * 60 {
+            bail!("schedule times go from 0 to 1439 minutes (00:00 to 23:59)");
         }
         Ok(())
     }

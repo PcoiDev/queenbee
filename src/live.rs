@@ -156,6 +156,69 @@ pub fn write_frame_file(path: &Path, width: u32, height: u32, pixels: &[u8]) -> 
     std::fs::rename(&temporary, path)
 }
 
+/// shrink resizes a `width` x `height` picture (red, green, blue, alpha
+/// pixels, top line first) down to `new_width` x `new_height` by area
+/// averaging: each new pixel is the mean of the source pixels it covers,
+/// part pixels weighted by how much of them it covers. Thin lines and small
+/// text stay readable, where the smoothing of a picture drawn smaller only
+/// blends neighbors and drops strokes. Sizes larger than the source are
+/// clamped to it, so nothing is enlarged; a size of 0 counts as 1.
+pub fn shrink(pixels: &[u8], width: u32, height: u32, new_width: u32, new_height: u32) -> Vec<u8> {
+    let new_width = new_width.clamp(1, width.max(1));
+    let new_height = new_height.clamp(1, height.max(1));
+    // Lines first, then columns, as lines of the turned picture.
+    let narrow = shrink_lines(pixels, width, height, new_width);
+    let turned = transpose(&narrow, new_width, height);
+    let low = shrink_lines(&turned, height, new_width, new_height);
+    transpose(&low, new_height, new_width)
+}
+
+/// shrink_lines is `shrink` along the lines only: each of the `height`
+/// lines of `width` pixels becomes `new_width` pixels (at most `width`).
+fn shrink_lines(pixels: &[u8], width: u32, height: u32, new_width: u32) -> Vec<u8> {
+    let ratio = width as f32 / new_width as f32;
+    // For each new pixel, the source pixels it covers and their weights,
+    // the same for every line.
+    let spans: Vec<Vec<(usize, f32)>> = (0..new_width)
+        .map(|x| {
+            let (start, end) = (x as f32 * ratio, (x + 1) as f32 * ratio);
+            (start as usize..(end.ceil() as usize).min(width as usize))
+                .filter_map(|i| {
+                    let cover = end.min(i as f32 + 1.0) - start.max(i as f32);
+                    (cover > 0.0).then_some((i, cover / ratio))
+                })
+                .collect()
+        })
+        .collect();
+    let mut out = Vec::with_capacity(new_width as usize * height as usize * 4);
+    for line in pixels.chunks_exact(width as usize * 4).take(height as usize) {
+        for span in &spans {
+            let mut sum = [0f32; 4];
+            for &(i, weight) in span {
+                for (total, value) in sum.iter_mut().zip(&line[i * 4..i * 4 + 4]) {
+                    *total += f32::from(*value) * weight;
+                }
+            }
+            out.extend(sum.map(|total| total.round().clamp(0.0, 255.0) as u8));
+        }
+    }
+    out
+}
+
+/// transpose turns a `width` x `height` picture (4 bytes a pixel) on its
+/// diagonal: its columns become lines.
+fn transpose(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut out = vec![0u8; pixels.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let (from, to) = ((y * w + x) * 4, (x * h + y) * 4);
+            out[to..to + 4].copy_from_slice(&pixels[from..from + 4]);
+        }
+    }
+    out
+}
+
 /// capture_screen copies this session's screen, shrunk to at most
 /// `max_width` pixels wide, with the classic Windows drawing functions
 /// (GDI). Returns width, height and the pixels (red, green, blue, alpha),
@@ -284,6 +347,21 @@ mod tests {
         let second = date(&path);
         let _ = std::fs::remove_file(&path);
         assert!(second.duration_since(first).unwrap() >= Duration::from_secs(1));
+    }
+
+    /// shrink_averages_areas shrinks a 4 x 2 picture to 2 x 1, where each
+    /// new pixel is the mean of a 2 x 2 block, and a 3 x 1 line to 2 x 1,
+    /// where the middle pixel is split between both. A larger target size
+    /// gives the picture back unchanged. Small text in the Macro view relies
+    /// on this averaging.
+    #[test]
+    fn shrink_averages_areas() {
+        let picture = |values: &[u8]| -> Vec<u8> { values.iter().flat_map(|&v| [v, v, 0, 255]).collect() };
+        let pixels = picture(&[0, 100, 10, 30, 200, 100, 50, 70]);
+        assert_eq!(shrink(&pixels, 4, 2, 2, 1), picture(&[100, 40]));
+        // 3 -> 2: the new pixels cover 1.5 source pixels each.
+        assert_eq!(shrink(&picture(&[0, 90, 180]), 3, 1, 2, 1), picture(&[30, 150]));
+        assert_eq!(shrink(&pixels, 4, 2, 9, 9), pixels);
     }
 
     /// captures_this_screen takes a real picture of this PC's screen and
