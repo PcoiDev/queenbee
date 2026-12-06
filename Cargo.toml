@@ -1,36 +1,54 @@
 [package]
 name = "queenbee"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 anyhow = "1.0.105"
-eframe = "0.38.0"
 getrandom = "0.4.3"
+# Alert pictures sent to Discord.
+png = "0.18.1"
 rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+serde_yaml_ng = "0.10"
 sha2 = "0.11.3"
+# The interface (Fluent style, see build.rs).
+slint = "1.19.1"
 toml = "1.2.3"
 ureq = { version = "3.5.2", default-features = false, features = ["native-tls", "json"] }
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_NetManagement",
     "Win32_Security",
     "Win32_Security_Authentication_Identity",
     "Win32_Security_Authorization",
     "Win32_Security_Credentials",
+    "Win32_Storage_Xps",
+    "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
     "Win32_System_ProcessStatus",
+    "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 zeroize = "1.9.2"
+
+[build-dependencies]
+slint-build = "1.19.1"
+winresource = "0.1.34"

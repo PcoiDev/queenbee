@@ -1,83 +1,57 @@
-# Queenbee
-
-A queen who manages its bees => sessions.
-
-Queenbee orchestrates the local RDP sessions in which the Bee Swarm Simulator
-macros (Natro Macro, Revolution Macro) run. It doesn't replace the macros: it
-manages their sessions and gives you a single control point.
+<div align="center">
+  <img src="assets/queenbee.png" alt="Queenbee" width="256" height="256" />
+  <h1>Queenbee</h1>
+  <p>Run your Bee Swarm Simulator alts on one PC, each with its own Revolution Macro.</p>
+</div>
 
 ## What it does
 
-- **New bee**: creates a Windows account in one admin step (random password
-  saved in the Credential Manager, hidden from the login screen, Remote
-  Desktop access through a "Queenbee Bees" group, so it works on Windows
-  Home too), or adds an account that already exists.
-- **Start all / Pause all / Stop all** (F1, F2, F3), and an on/off switch
-  per bee: opens the bees' sessions and starts their macros; stops the
-  macros; signs the sessions out. Session windows open minimized and never
-  take the focus from your game.
-- **Freeze warning**: opening or closing a session makes Windows add or
-  remove a virtual screen, which freezes the PC for about a second (your
-  Roblox may close, Discord voice may cut). Start the bees before you play
-  and leave them on; Queenbee asks first if your Roblox or Discord runs.
-- **One Natro per bee, fixed for several sessions**: each bee gets its own
-  copy of your Natro folder, patched so it only closes the Roblox of its own
-  Windows account (out of the box, Natro closes every Roblox of the PC).
-  The copy can be updated later; the bee's settings are kept.
-- **Light sessions**: in accounts Queenbee made, only Roblox and the macro
-  run: the agent removes OneDrive, Edge, Teams… from the logon programs,
-  closes them, and turns off tips, background apps and visual effects. The
-  sessions share nothing with your PC but copy and paste (no printers,
-  drives, sound or devices).
-- **Agent**: `queenbee.exe --agent` runs hidden in each bee session (logon
-  task). It installs Roblox for the account if needed, starts the macro in a
-  job object, restarts it if it crashes, and reports its state.
-- **Memory limit per bee**: the macro and Roblox run in a Windows job object
-  with a hard memory cap (default 4 GB), changeable live from the bee's
-  settings. The main window shows each bee's usage against its limit.
-- **Per-bee settings**: Roblox account, macro, resolution, memory limit, what
-  to start at logon, notes. For Natro, every value of `nm_config.ini` can be edited live:
-  Queenbee keeps a backup, saves, and restarts the macro.
-- **RDPWrapKit**: detection and guided install (GitHub download checked with
-  SHA-256, admin rights only for the installer).
-- **Interface**: a small fixed-size window with tabs (Hive, Bee, Macro,
-  System), section pills and a bee picker, a Start all / Pause all / Stop
-  all bar, settings saved as you change them, animated switches and pills,
-  no outlines.
-- Light or dark like Windows.
+Each alt gets its own session: a hidden Windows account with its own Remote Desktop screen, Roblox and a copy of Revolution Macro. You keep playing on your own screen while the alts farm in the background. Queenbee lets you start, stop and watch all of them from one window.
 
-Files:
-- `%APPDATA%\Queenbee\queenbee.toml`: Queenbee settings (managed by the app);
-- `C:\ProgramData\Queenbee`: shared with the bee sessions (agent, each bee's
-  macro copy, plan, status and settings backups).
+## Install
 
-Revolution Macro keeps its settings in its own window and account, so they
-are changed from the bee's session, not from Queenbee.
+1. Download `Queenbee-Setup-<version>.exe` from [Releases](https://github.com/PcoiDev/queenbee/releases) and run it. No admin rights needed.
+2. Open Queenbee and pick your `RevolutionMacro.exe` in **System > Folders**.
+3. Click **New session**.
 
-## Build and run
+Windows asks for admin rights only when Queenbee creates a session's account or installs RDPWrapKit. Windows Home needs RDPWrapKit to run several sessions at once, and Queenbee installs it for you.
+
+## Features
+
+- **Sessions in one click.** Queenbee creates the Windows account and keeps its password in the Windows Credential Manager. You can also use an account you already have.
+- **Start all, Pause all, Stop all**, or a switch per session. Start all opens the sessions one at a time, so your PC never freezes. Session windows open minimized and never take focus from your game.
+- **Revolution Macro inside Queenbee.** Each session's Macro tab shows its Revolution window. You can click, scroll and type in it, open it full size, and switch between its other windows (AI Studio, sign-in, dialogs). Your real mouse and keyboard are never used.
+- **Live view** shows each session's screen, with Revolution's overlay on top of the game (where the tokens are). Open the session when you want to take over.
+- **Alerts** when a session needs you: it closed, the macro stopped, Roblox is gone or disconnected (error 277, kicked), or it stopped responding. Tick **Fix it** and Queenbee also fixes it by itself: it reopens the session, restarts the macro or Roblox, up to 3 times an hour per session. Pick the ones you want. They show up as Windows notifications and, if you add a webhook, in a Discord channel with a picture of the session's game.
+- **Schedule** to start and stop the sessions at set times, like 22:00 to 08:00 on weeknights, and shut the PC down once they are all closed. Queenbee can open when you sign in to Windows, so the schedule starts the sessions again after a restart.
+- **Light on your PC.** Each session has a memory cap (6 GB by default) and an FPS cap (30 by default). There is also a low RAM mode, and the accounts Queenbee creates run without OneDrive, Edge, Teams and other background apps.
+- **The macro keeps running.** If it crashes, Queenbee restarts it and presses Start, and the PC doesn't go to sleep while a session is on.
+- **Runs next to the clock.** Closing the window keeps Queenbee running in the notification area, with Start all, Pause all and Stop all a right-click away.
+- **Updates in one click.** Queenbee tells you when a new version is out and installs it for you.
+- **Copy Revolution settings** between your PC, your sessions and saved exports.
+
+## How many sessions can I run?
+
+RAM is the real limit. Plan on about 6 GB per session, plus what you need for yourself. The Sessions tab shows how much memory your sessions use and how much their caps add up to.
+
+For the CPU, open Task Manager > Performance > CPU and note the number of logical processors. Keep 4 for Windows and your own game, then divide the rest by 2. With 16 logical processors, that's 6 sessions. If your base speed is under 2.5 GHz, run fewer.
+
+## Tips
+
+- **Eco mode** in Revolution (Settings > AI gather) uses less CPU and GPU, but gathers slightly worse.
+- **A private server** cuts lag and keeps you in your region.
+- **On your own PC**, Queenbee changes nothing. [O&O ShutUp10++](https://www.oo-software.com/en/shutup10) and restarting now and then can also help.
+
+These tips come from the [Revolution Macro Discord](https://discord.gg/revolutionmacro). Ask there if something doesn't work.
+
+## Build from source
 
 ```powershell
-cargo run                  # development build (with a console)
+cargo run
 cargo build --release
-cargo test                 # quick tests
-cargo test -- --ignored    # + real Credential Manager and real download
+cargo test
 ```
 
-`QUEENBEE_CONFIG=C:\path\test.toml` makes Queenbee use another configuration.
-In debug builds, `QUEENBEE_DEMO=1` fakes running sessions to preview the interface,
-and `QUEENBEE_PAGE=bee|macro|system|new|warn` opens on that tab (`bee:2` on its
-third section) or on the New bee / freeze warning dialog, off-screen (for
-screenshots). `QUEENBEE_NATRO_SAMPLE=<Natro folder>` makes `cargo test` check
-that the Natro fix still applies to that version.
+## License
 
-## Security
-
-- No plain-text passwords: Windows Credential Manager only.
-- No Roblox cookies (`.ROBLOSECURITY`), ever.
-- The repository refuses cookies: `.gitignore` + pre-commit hook. Enable it
-  once after each clone:
-
-  ```powershell
-  git config core.hooksPath .githooks
-  ```
-# queenbee
+[MIT](LICENSE)

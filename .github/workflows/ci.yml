@@ -1,0 +1,31 @@
+# ci.yml checks every push and pull request on a Windows runner: clippy must
+# report no warning, and the tests must pass. Queenbee calls Windows APIs, so
+# it only builds on Windows. Tests marked #[ignore] (real Credential Manager,
+# downloads, screen capture) don't run here.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The stable Rust toolchain, with clippy.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      # Keeps the compiled dependencies between runs, so a run mostly
+      # compiles Queenbee itself.
+      - uses: Swatinem/rust-cache@v2
+
+      # -D warnings turns every clippy warning into an error that fails the run.
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test

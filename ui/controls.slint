@@ -1,0 +1,1044 @@
+// controls.slint draws the reusable controls of Queenbee's window in the
+// Windows 11 Fluent look, with the colors of the Settings app in light or dark
+// mode. Drop-downs and text boxes come from Slint's Fluent style, which
+// build.rs selects; this file draws the rest in the same spirit, and every
+// enabled clickable control in it shows the hand cursor.
+//
+// Theme holds every color as a pair picked by `Theme.dark`, which follows
+// Palette.color-scheme; AppWindow.set-dark in app.slint switches it when Rust
+// picks the theme. The controls that show a state (ToggleSwitch, Segmented,
+// CheckLine, SwitchLine, MemoryField) are controlled: they draw the value they
+// are given and report a click through a callback without assigning that value.
+// An assignment would replace the binding to the App property that Rust updates
+// on every sync, and the control would stop following Rust. SelectorBar is the
+// one exception, explained at its declaration.
+
+import { Palette, Spinner } from "std-widgets.slint";
+
+// Tone is the meaning of a colored text or badge; Theme.tone turns it into a
+// color. secondary is gray text, normal the regular text color, accent the
+// accent color, and success, warning and error use the status colors of the
+// same names. Rust picks tones for the bee rows (app.slint re-exports Tone for
+// it).
+export enum Tone { secondary, normal, accent, success, warning, error }
+
+// Theme is the global holding Queenbee's colors and icon font. Each color is
+// written `dark ? <dark value> : <light value>`, so the whole window changes
+// palette when `dark` changes.
+export global Theme {
+    // dark reports whether the dark palette is shown. It follows
+    // Palette.color-scheme, which AppWindow.set-dark sets from Rust's theme
+    // choice.
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    // Surfaces: the window background (a Mica-like base), the cards laid on it,
+    // a card under the mouse, card borders and thin divider lines.
+    out property <color> window: dark ? #202020 : #F3F3F3; // the window background
+    out property <color> card: dark ? #2B2B2B : #FBFBFB; // SettingCard, StatTile, BarButton fill
+    out property <color> card-hover: dark ? #323232 : #F5F5F5; // card under the mouse, open bee row
+    out property <color> card-stroke: dark ? #1A1A1A : #E5E5E5; // card and bar borders
+    out property <color> divider: dark ? #FFFFFF15 : #0000000F; // menu separators, footer lines
+    // Text colors for regular text, for secondary text such as descriptions and
+    // notes, and for disabled controls.
+    out property <color> text: dark ? #FFFFFF : #1B1B1B; // regular text color
+    out property <color> text-secondary: dark ? #CFCFCF : #616161; // descriptions, notes, hints
+    out property <color> text-disabled: dark ? #FFFFFF5D : #0000005C; // text of disabled controls
+    // The accent color marks the selection, the main action and links;
+    // accent-text is the color of text and marks drawn on an accent fill.
+    // selection marks, primary buttons, links
+    out property <color> accent: dark ? #60CDFF : #005FB8;
+    out property <color> accent-hover: dark ? #5AB9E6 : #1A6EC0; // accent fill under the mouse
+    out property <color> accent-text: dark ? #000000 : #FFFFFF; // text and knobs on accent
+    // Status colors returned by Theme.tone for Tone.success, Tone.warning and
+    // Tone.error, also used directly by some icons and badges.
+    out property <color> success: dark ? #6CCB5F : #0F7B0F; // good or finished state
+    out property <color> warning: dark ? #FCE100 : #9D5D00; // something needs attention
+    out property <color> error: dark ? #FF99A4 : #C42B1C; // failure or missing
+    // Neutral strokes and fills: switch and check box borders, the empty part
+    // of gauges, and the hover and pressed tint of flat controls.
+    // switch and check box borders
+    out property <color> strong-stroke: dark ? #FFFFFF8B : #00000072;
+    out property <color> track: dark ? #FFFFFF1F : #0000001A; // empty part of gauges
+    out property <color> subtle-hover: dark ? #FFFFFF0F : #0000000A; // flat control under the mouse
+    out property <color> subtle-pressed: dark ? #FFFFFF0A : #00000006; // flat control pressed
+    // Fill and border of standard buttons (Fluent "control fill"), plus the
+    // gray fill of a disabled primary or danger button.
+    out property <color> control: dark ? #FFFFFF0F : #FFFFFFB3; // standard button, unchecked box
+    out property <color> control-hover: dark ? #FFFFFF15 : #F9F9F980; // button under the mouse
+    out property <color> control-pressed: dark ? #FFFFFF08 : #F9F9F94D; // button while pressed
+    // button and Segmented border
+    out property <color> control-stroke: dark ? #FFFFFF14 : #0000001A;
+    // disabled primary or danger
+    out property <color> accent-disabled: dark ? #FFFFFF28 : #00000037;
+    // Red fill of buttons that delete or close something (Delete, Close), at
+    // rest and under the mouse.
+    out property <color> danger: dark ? #D13438 : #C42B1C; // button at rest
+    out property <color> danger-hover: dark ? #DC5054 : #B12619; // under the mouse
+    // Muted amber fill of buttons that are optional but worth clicking (Fix),
+    // at rest and under the mouse: calmer than the red of danger.
+    out property <color> caution: dark ? #CC611D : #D8641C; // button at rest
+    out property <color> caution-hover: dark ? #D47537 : #C45916; // under the mouse
+    // Tinted background of a bee's settings opened in the Hive, also used for
+    // the copy window's preset list.
+    out property <color> inset: dark ? #FFFFFF08 : #00000006;
+    // InfoBar backgrounds: yellow when the bar needs attention (caution) and
+    // neutral for plain information.
+    out property <color> caution-bg: dark ? #433519 : #FFF4CE; // background of caution bars
+    out property <color> info-bg: dark ? #2B2B2B : #F6F6F6; // background of neutral bars
+    // Surfaces that float above the page: menus and the toast, dialogs with
+    // their footer band, and the dim layer behind a dialog.
+    out property <color> flyout: dark ? #2C2C2C : #F9F9F9; // menus and the toast
+    out property <color> flyout-stroke: dark ? #00000066 : #0000001F; // their border, dialog border
+    out property <color> dialog: dark ? #2B2B2B : #FFFFFF; // body of a dialog
+    out property <color> dialog-footer: dark ? #202020 : #F3F3F3; // dialog button band
+    out property <color> smoke: #0000004D; // dims the page behind dialogs
+    // icons names the Windows icon font that every Icon glyph (the \u{E...}
+    // codes) comes from.
+    out property <string> icons: "Segoe Fluent Icons";
+
+    // tone returns the color that shows a Tone: the text color for normal, the
+    // accent, success, warning or error color for those, and text-secondary for
+    // Tone.secondary.
+    public pure function tone(t: Tone) -> color {
+        if t == Tone.normal { return text; }
+        if t == Tone.accent { return accent; }
+        if t == Tone.success { return success; }
+        if t == Tone.warning { return warning; }
+        if t == Tone.error { return error; }
+        return text-secondary;
+    }
+
+    // gigabytes formats a size given in megabytes as gigabytes with at most one
+    // decimal, such as "1.5 GB" or "4 GB". Rust and MemoryField keep memory
+    // limits in MB, so this is where they become readable.
+    public pure function gigabytes(mb: int) -> string {
+        // 102.4 MB is a tenth of a GB, so rounding that count keeps one
+        // decimal.
+        return (round(mb / 102.4) / 10) + " GB";
+    }
+}
+
+// Icon draws one glyph of the Windows icon font, centered, 14px and in the text
+// color unless a caller sets other values. Screen readers skip it.
+export component Icon inherits Text {
+    in property <string> glyph; // icon font code point
+    text: glyph;
+    font-family: Theme.icons;
+    font-size: 14px;
+    color: Theme.text;
+    vertical-alignment: center;
+    horizontal-alignment: center;
+    accessible-role: none;
+}
+
+// Badge is a small rounded label tinted with the color of its tone: "Running",
+// "Saved", "Not set"…
+export component Badge inherits Rectangle {
+    in property <string> text; // text of the label
+    in property <Tone> tone: Tone.secondary; // meaning of its color
+    property <color> ink: Theme.tone(tone); // text color, background tint
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    height: 22px;
+    border-radius: 4px;
+    background: ink.transparentize(Theme.dark ? 0.84 : 0.9);
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.text;
+            color: root.ink;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// ToggleSwitch is a Fluent on/off switch. It is controlled: it shows `on` and
+// asks for a change through `toggled`, without setting `on` itself. Setting it
+// would break the binding to the App property that Rust updates, so the switch
+// could show a state Rust never applied.
+export component ToggleSwitch {
+    in property <bool> on; // state to show
+    in property <bool> enabled: true; // false dims it, ignores clicks
+    // toggled asks the owner to switch to the given state; the owner then
+    // updates `on`.
+    callback toggled(bool);
+    width: 40px;
+    height: 20px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    opacity: enabled ? 1 : 0.4;
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: on;
+    accessible-action-default => { if enabled { toggled(!on); } }
+
+    Rectangle {
+        border-radius: 10px;
+        background: root.on ? (touch.has-hover ? Theme.accent-hover : Theme.accent) : (touch.has-hover ? Theme.subtle-hover : transparent);
+        border-width: root.on ? 0 : 1px;
+        border-color: Theme.strong-stroke;
+        animate background { duration: 120ms; }
+    }
+
+    Rectangle {
+        width: touch.pressed ? 17px : touch.has-hover ? 14px : 12px;
+        height: touch.pressed ? 14px : self.width;
+        x: root.on ? parent.width - self.width - 4px : 4px;
+        y: (parent.height - self.height) / 2;
+        border-radius: self.height / 2;
+        background: root.on ? Theme.accent-text : Theme.strong-stroke;
+        animate x, width { duration: 150ms; easing: ease-out; }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        // Ask for the opposite state; `on` changes only when the owner passes
+        // the new value back.
+        clicked => { root.toggled(!root.on); }
+    }
+}
+
+// LinkButton is a flat button with accent text, for secondary actions such as
+// "Open" or "Show". It has no border, and a light fill only under the mouse.
+export component LinkButton {
+    in property <string> text; // label shown in accent
+    in property <bool> enabled: true; // false grays it, ignores clicks
+    // clicked runs when the enabled button is clicked or activated by a screen
+    // reader.
+    callback clicked();
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    min-height: 28px;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { if enabled { clicked(); } }
+
+    Rectangle {
+        border-radius: 4px;
+        background: !root.enabled ? transparent : touch.pressed ? Theme.subtle-pressed : touch.has-hover ? Theme.subtle-hover : transparent;
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.text;
+            color: root.enabled ? Theme.accent : Theme.text-disabled;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Btn is a Fluent push button. `primary` fills it with the accent color for the
+// main action, `danger` fills it in red for a button that deletes or closes
+// something (danger wins when both are set), and otherwise it is light with a
+// thin border. Slint's own Button can't show the hand cursor, hence this one.
+export component Btn {
+    in property <string> text; // label on the button
+    in property <string> glyph; // optional icon before the text; "" shows none
+    in property <bool> primary; // accent fill, the main action
+    in property <bool> danger; // red fill, wins over primary
+    in property <bool> caution; // amber fill: optional, but worth doing; danger and primary win
+    in property <bool> enabled: true; // false grays it, ignores clicks
+    // clicked runs when the enabled button is clicked or activated by a screen
+    // reader.
+    callback clicked();
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    height: 32px;
+    // At least 72px wide, wider when the label needs it.
+    min-width: max(72px, label.preferred-width);
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-action-default => { if enabled { clicked(); } }
+
+    Rectangle {
+        border-radius: 4px;
+        background: root.danger
+            ? (!root.enabled ? Theme.accent-disabled : touch.pressed ? Theme.danger.transparentize(0.2) : touch.has-hover ? Theme.danger-hover : Theme.danger)
+            : root.primary
+            ? (!root.enabled ? Theme.accent-disabled : touch.pressed ? Theme.accent.transparentize(0.2) : touch.has-hover ? Theme.accent-hover : Theme.accent)
+            : root.caution
+            ? (!root.enabled ? Theme.accent-disabled : touch.pressed ? Theme.caution.transparentize(0.2) : touch.has-hover ? Theme.caution-hover : Theme.caution)
+            : (!root.enabled ? Theme.subtle-pressed : touch.pressed ? Theme.control-pressed : touch.has-hover ? Theme.control-hover : Theme.control);
+        border-width: root.primary || root.danger || root.caution ? 0 : 1px;
+        border-color: Theme.control-stroke;
+        animate background { duration: 90ms; }
+    }
+
+    label := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+        alignment: center;
+        if root.glyph != "": Icon {
+            glyph: root.glyph;
+            font-size: 12px;
+            color: caption.color;
+        }
+        caption := Text {
+            text: root.text;
+            vertical-alignment: center;
+            color: !root.enabled ? Theme.text-disabled : root.danger || (root.caution && !root.primary) ? #FFFFFF : root.primary ? Theme.accent-text : Theme.text;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        // A disabled button keeps the arrow cursor, so the hand only appears
+        // where a click does something.
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// IconButton is a small square button showing only a glyph: the up and down
+// arrows of MemoryField.
+export component IconButton {
+    in property <string> glyph; // icon font code point
+    in property <bool> enabled: true; // false grays it, ignores clicks
+    in property <length> size: 10px; // glyph font size
+    // clicked runs when the user clicks the enabled button.
+    callback clicked();
+    width: 22px;
+    height: 22px;
+
+    Rectangle {
+        border-radius: 3px;
+        background: !root.enabled ? transparent : touch.pressed ? Theme.subtle-pressed : touch.has-hover ? Theme.subtle-hover : transparent;
+    }
+
+    Icon {
+        glyph: root.glyph;
+        font-size: root.size;
+        color: root.enabled ? Theme.text-secondary : Theme.text-disabled;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// SettingCard is one row of a settings page, in the style of Windows 11
+// Settings: title and description on the left, the card's children (buttons,
+// switches, badges) on the right.
+export component SettingCard inherits Rectangle {
+    in property <string> title; // first line, on the left
+    in property <string> description; // gray second line; "" hides it
+    in property <string> more; // tooltip of an (i) icon after the title; "" hides the icon
+    in property <bool> strong; // semibold title (preset names)
+    min-height: 60px;
+    clip: true;
+    border-radius: 4px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.card-stroke;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 12px;
+        padding-top: 11px;
+        padding-bottom: 11px;
+        spacing: 12px;
+
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 3px;
+            HorizontalLayout {
+                spacing: 6px;
+                Text {
+                    text: root.title;
+                    color: Theme.text;
+                    font-weight: root.strong ? 600 : 400;
+                    overflow: elide;
+                    horizontal-stretch: 0;
+                }
+                if root.more != "": Icon {
+                    glyph: "\u{E946}";
+                    font-size: 12px;
+                    color: Theme.text-secondary;
+                    Tooltip { text: @markdown("\{root.more}"); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.description != "": Text {
+                text: root.description;
+                color: Theme.text-secondary;
+                font-size: 12px;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                @children
+            }
+        }
+    }
+}
+
+// InfoBar is a notification bar shown above a page (Fluent InfoBar), with an
+// icon or a spinner and an optional primary button.
+export component InfoBar inherits Rectangle {
+    in property <string> text; // message of the bar
+    in property <bool> busy; // spinner instead of the icon
+    in property <bool> caution: true; // yellow warning look; false: neutral info look
+    in property <string> button; // button label; "" hides the button
+    // clicked runs when the user clicks the bar's button.
+    callback clicked();
+    min-height: 40px;
+    border-radius: 4px;
+    background: caution ? Theme.caution-bg : Theme.info-bg;
+    border-width: 1px;
+    border-color: Theme.card-stroke;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 6px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        spacing: 10px;
+
+        if root.busy: VerticalLayout {
+            alignment: center;
+            Spinner {
+                indeterminate: true;
+                width: 16px;
+                height: 16px;
+            }
+        }
+        if !root.busy: Icon {
+            glyph: root.caution ? "\u{E7BA}" : "\u{E946}";
+            color: root.caution ? Theme.warning : Theme.accent;
+            width: 16px;
+        }
+        Text {
+            text: root.text;
+            color: Theme.text;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+        }
+        if root.button != "": VerticalLayout {
+            alignment: center;
+            Btn {
+                text: root.button;
+                primary: true;
+                clicked => { root.clicked(); }
+            }
+        }
+    }
+}
+
+// SelectorBar is a row of text choices with an accent mark under the selected
+// one (Fluent SelectorBar), for the sections of a page. Unlike the other choice
+// controls it sets `current` itself before calling `picked`, so a two-way
+// binding (`<=>`) to an App property follows the click directly.
+export component SelectorBar {
+    in property <[string]> items; // labels of the choices
+    in-out property <int> current; // index of the selected choice
+    // picked reports the index the user just selected.
+    callback picked(int);
+    horizontal-stretch: 0;
+    height: 34px;
+
+    HorizontalLayout {
+        spacing: 2px;
+        for item[i] in root.items: Rectangle {
+            property <bool> selected: i == root.current;
+            border-radius: 4px;
+            background: touch.has-hover && !selected ? Theme.subtle-hover : transparent;
+            horizontal-stretch: 0;
+
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    text: item;
+                    color: selected ? Theme.text : Theme.text-secondary;
+                    font-weight: selected ? 600 : 400;
+                    vertical-alignment: center;
+                }
+            }
+            if selected: Rectangle {
+                y: parent.height - 3px;
+                height: 3px;
+                width: 16px;
+                border-radius: 1.5px;
+                background: Theme.accent;
+            }
+            touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    // Set the selection here: a two-way bound App property then
+                    // changes right away, without a round trip through Rust.
+                    root.current = i;
+                    root.picked(i);
+                }
+            }
+        }
+    }
+}
+
+// Segmented shows mutually exclusive choices (theme, macro in New bee…) as a
+// rounded track with the chosen one filled with the accent color. It is
+// controlled like ToggleSwitch: it shows `current`, reports a click with
+// `picked`, and the owner updates `current`.
+export component Segmented inherits Rectangle {
+    in property <[string]> items; // labels of the choices
+    in property <int> current; // index shown as chosen
+    // picked reports the index the user clicked or a screen reader activated.
+    callback picked(int);
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    height: 32px;
+    border-radius: self.height / 2;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.control-stroke;
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 2px;
+        for item[i] in root.items: Rectangle {
+            property <bool> selected: i == root.current;
+            border-radius: self.height / 2;
+            background: selected
+                ? (touch.has-hover ? Theme.accent-hover : Theme.accent)
+                : touch.pressed ? Theme.subtle-pressed : touch.has-hover ? Theme.subtle-hover : transparent;
+            animate background { duration: 150ms; easing: ease-out; }
+            accessible-role: button;
+            accessible-label: item;
+            accessible-checkable: true;
+            accessible-checked: selected;
+            accessible-action-default => { root.picked(i); }
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                Text {
+                    text: item;
+                    color: selected ? Theme.accent-text : Theme.text-secondary;
+                    font-weight: selected ? 600 : 400;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    animate color { duration: 150ms; }
+                }
+            }
+            touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.picked(i); }
+            }
+        }
+    }
+}
+
+// StatTile shows one number at a glance at the top of the Hive: icon and label,
+// a big value, then its children (a gauge, a line of text…) below.
+export component StatTile inherits Rectangle {
+    in property <string> glyph; // icon before the label
+    in property <string> label; // small gray caption
+    in property <string> value; // big value text
+    in property <Tone> tone: Tone.normal; // color of the value
+    horizontal-stretch: 1;
+    border-radius: 6px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.card-stroke;
+
+    VerticalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 10px;
+        padding-bottom: 12px;
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 6px;
+            Icon {
+                glyph: root.glyph;
+                font-size: 12px;
+                width: 14px;
+                color: Theme.accent;
+            }
+            Text {
+                text: root.label;
+                font-size: 12px;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+        }
+        Text {
+            text: root.value;
+            font-size: 20px;
+            font-weight: 600;
+            color: Theme.tone(root.tone);
+            overflow: elide;
+        }
+        @children
+    }
+}
+
+// Gauge is a thin horizontal bar with two fills: `allowed` (light) under `used`
+// (accent). Both are fractions of the whole bar and are clamped to 0..1, so a
+// value above 1 fills the bar and stops there.
+export component Gauge inherits Rectangle {
+    in property <float> used; // fraction in use, accent fill
+    in property <float> allowed; // fraction allowed, light fill
+    in property <bool> allowed-warning; // paints allowed in the warning color
+    min-width: 60px;
+    horizontal-stretch: 1;
+    height: 6px;
+    border-radius: 4px;
+    background: Theme.track;
+    clip: true;
+
+    Rectangle {
+        x: 0;
+        width: parent.width * clamp(root.allowed, 0, 1);
+        border-radius: 3px;
+        background: root.allowed-warning ? Theme.warning.transparentize(0.5) : Theme.accent.transparentize(0.7);
+        animate width { duration: 500ms; easing: ease-out; }
+    }
+    Rectangle {
+        x: 0;
+        width: parent.width * clamp(root.used, 0, 1);
+        border-radius: 3px;
+        background: Theme.accent;
+        animate width { duration: 500ms; easing: ease-out; }
+    }
+}
+
+// MemoryField edits a memory limit in megabytes: a box showing "4 GB" with
+// arrows that step by 512 MB, and a switch where off means no limit (0). It is
+// controlled: it reports each new value through `changed` and shows whatever
+// `limit-mb` the owner passes back.
+export component MemoryField {
+    in property <int> limit-mb; // current limit in MB; 0 means no limit
+    in property <int> max-mb: 32768; // highest value the arrows reach
+    in property <int> min-mb: 1024; // lowest value the arrows reach
+    in property <int> default-mb: 4096; // value set when the switch turns on
+    // changed reports the limit the user picked, in MB, with 0 for no limit.
+    callback changed(int);
+    property <bool> limited: limit-mb > 0; // a limit is set (nonzero)
+    horizontal-stretch: 0;
+
+    HorizontalLayout {
+        spacing: 10px;
+        Rectangle {
+            width: 104px;
+            height: 32px;
+            border-radius: 4px;
+            background: Theme.card;
+            border-width: 1px;
+            border-color: Theme.card-stroke;
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 4px;
+                Text {
+                    text: root.limited ? Theme.gigabytes(root.limit-mb) : "No limit";
+                    color: root.limited ? Theme.text : Theme.text-secondary;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        IconButton {
+                            glyph: "\u{E70D}";
+                            enabled: root.limited && root.limit-mb > root.min-mb;
+                            // Each arrow moves 512 MB and stops at min-mb or
+                            // max-mb.
+                            clicked => { root.changed(max(root.min-mb, root.limit-mb - 512)); }
+                        }
+                        IconButton {
+                            glyph: "\u{E70E}";
+                            enabled: root.limited && root.limit-mb < root.max-mb;
+                            clicked => { root.changed(min(root.max-mb, root.limit-mb + 512)); }
+                        }
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            ToggleSwitch {
+                on: root.limited;
+                // Turning the limit on starts from default-mb; turning it off
+                // sends 0, no limit.
+                toggled(on) => { root.changed(on ? root.default-mb : 0); }
+            }
+        }
+    }
+}
+
+// MenuEntry is one entry of a right-click menu: icon, text and a light
+// background under the mouse, compact like Windows 11's menus.
+export component MenuEntry {
+    in property <string> text; // entry label
+    in property <string> glyph; // icon before the text
+    in property <bool> enabled: true; // false grays it, ignores clicks
+    in property <bool> danger; // red icon and text
+    // clicked runs when the user picks the enabled entry.
+    callback clicked();
+    height: 28px;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { if enabled { clicked(); } }
+
+    Rectangle {
+        x: 4px;
+        width: parent.width - 8px;
+        border-radius: 4px;
+        background: !root.enabled ? transparent : touch.pressed ? Theme.subtle-pressed : touch.has-hover ? Theme.subtle-hover : transparent;
+
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 12px;
+            spacing: 10px;
+            Icon {
+                glyph: root.glyph;
+                width: 16px;
+                font-size: 13px;
+                color: !root.enabled ? Theme.text-disabled : root.danger ? Theme.error : Theme.text-secondary;
+            }
+            Text {
+                text: root.text;
+                vertical-alignment: center;
+                color: !root.enabled ? Theme.text-disabled : root.danger ? Theme.error : Theme.text;
+                horizontal-stretch: 1;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// MenuSeparator is the thin line between groups of menu entries, 9px tall with
+// the line in the middle.
+export component MenuSeparator {
+    height: 9px;
+    Rectangle {
+        y: 4px;
+        height: 1px;
+        background: Theme.divider;
+    }
+}
+
+// MenuFrame is the rounded, shadowed box of a right-click menu, 230px wide; the
+// menu entries go inside as children.
+export component MenuFrame inherits Rectangle {
+    width: 230px;
+    border-radius: 8px;
+    background: Theme.flyout;
+    border-width: 1px;
+    border-color: Theme.flyout-stroke;
+    drop-shadow-blur: 12px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: #00000038;
+
+    VerticalLayout {
+        padding-top: 4px;
+        padding-bottom: 4px;
+        @children
+    }
+}
+
+// BarButton is a button of the bottom bar (Start all, Pause all, Stop all):
+// icon and label (it can also show a short key hint on the right). It is at
+// least 132px wide and shares the width the bar leaves with the others.
+export component BarButton {
+    in property <string> glyph; // icon in the accent color
+    in property <string> text; // label after the icon
+    in property <string> key; // shortcut shown on the right
+    in property <bool> enabled: true; // false grays it, ignores clicks
+    in property <string> tooltip; // markdown shown under the mouse
+    // clicked runs when the user clicks the enabled button.
+    callback clicked();
+    min-width: 132px;
+    horizontal-stretch: 1;
+    height: 32px;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { if enabled { clicked(); } }
+
+    Rectangle {
+        border-radius: 4px;
+        background: !root.enabled ? Theme.subtle-pressed : touch.pressed ? Theme.subtle-pressed : touch.has-hover ? Theme.card-hover : Theme.card;
+        border-width: 1px;
+        border-color: Theme.card-stroke;
+        animate background { duration: 100ms; }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 8px;
+        Icon {
+            glyph: root.glyph;
+            width: 14px;
+            font-size: 12px;
+            color: root.enabled ? Theme.accent : Theme.text-disabled;
+        }
+        Text {
+            text: root.text;
+            vertical-alignment: center;
+            color: root.enabled ? Theme.text : Theme.text-disabled;
+            horizontal-stretch: 1;
+        }
+        Text {
+            text: root.key;
+            font-size: 11px;
+            vertical-alignment: center;
+            color: root.enabled ? Theme.text-secondary : Theme.text-disabled;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        Tooltip {
+            text: @markdown("\{root.tooltip}");
+        }
+    }
+}
+
+// DialogFrame is a modal dialog (Fluent ContentDialog): it dims the window,
+// shows a box with the title and the dialog's children, and puts the main and
+// Cancel buttons in a gray band at the bottom. Escape works like Cancel.
+//
+// The frame never closes itself. AppWindow removes it when Rust clears the App
+// property that shows it, usually after `ok` or `cancel` reached Rust.
+export component DialogFrame {
+    in property <string> title; // bold heading at the top
+    in property <length> dialog-width: 440px; // width of the box
+    in property <string> ok-text: "OK"; // main button label
+    in property <bool> ok-enabled: true; // false disables the main button
+    in property <bool> ok-danger; // red main button (deletes or closes)
+    in property <string> cancel-text: "Cancel"; // second button label
+    // ok runs when the user clicks the main button.
+    callback ok();
+    // cancel runs on the Cancel button or the Escape key.
+    callback cancel();
+
+    // This empty TouchArea catches clicks outside the dialog, so they don't
+    // reach the page below.
+    TouchArea { }
+    Rectangle { background: Theme.smoke; }
+
+    FocusScope {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.dialog-width;
+        height: box.preferred-height;
+        // Escape works like Cancel. Other keys are rejected and travel on to
+        // the window, whose shortcuts stay off while a dialog is shown.
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancel();
+                return accept;
+            }
+            return reject;
+        }
+        // Take the keyboard focus when the dialog appears, so Escape works
+        // before anything inside it is clicked.
+        init => { self.focus(); }
+
+        box := Rectangle {
+            border-radius: 8px;
+            background: Theme.dialog;
+            border-width: 1px;
+            border-color: Theme.flyout-stroke;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: #00000050;
+            clip: true;
+
+            VerticalLayout {
+                VerticalLayout {
+                    padding: 22px;
+                    padding-bottom: 18px;
+                    spacing: 10px;
+                    Text {
+                        text: root.title;
+                        color: Theme.text;
+                        font-size: 18px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                    @children
+                }
+                Rectangle {
+                    background: Theme.dialog-footer;
+                    Rectangle {
+                        y: 0;
+                        height: 1px;
+                        background: Theme.divider;
+                    }
+                    HorizontalLayout {
+                        padding: 16px;
+                        padding-left: 22px;
+                        padding-right: 22px;
+                        spacing: 8px;
+                        alignment: end;
+                        Btn {
+                            text: root.ok-text;
+                            primary: !root.ok-danger;
+                            danger: root.ok-danger;
+                            enabled: root.ok-enabled;
+                            min-width: 110px;
+                            clicked => { root.ok(); }
+                        }
+                        Btn {
+                            text: root.cancel-text;
+                            min-width: 110px;
+                            clicked => { root.cancel(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Note is the small gray wrapped text of dialogs and tips.
+export component Note inherits Text {
+    color: Theme.text-secondary;
+    font-size: 12px;
+    wrap: word-wrap;
+}
+
+// Tip is a small gray hint with an (i) icon before it.
+export component Tip {
+    in property <string> text; // text of the hint
+    HorizontalLayout {
+        spacing: 6px;
+        padding-left: 2px;
+        Icon {
+            glyph: "\u{E946}";
+            font-size: 12px;
+            color: Theme.text-secondary;
+            vertical-alignment: top;
+            width: 14px;
+        }
+        Note {
+            text: root.text;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+// SwitchLine is a line of text with a ToggleSwitch before it, in dialogs. It is
+// controlled like ToggleSwitch: `toggled` asks for the change and the owner
+// updates `on`.
+export component SwitchLine {
+    in property <string> text; // label after the switch
+    in property <bool> on; // state to show
+    // toggled asks the owner to change to the given state.
+    callback toggled(bool);
+    HorizontalLayout {
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            ToggleSwitch {
+                on: root.on;
+                toggled(v) => { root.toggled(v); }
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.text;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+// CheckLine is a check box and text, for a list of choices (where to copy…) and
+// the Start macros option of the bottom bar. It is controlled: `toggled` asks
+// for the new state and the owner updates `checked`.
+export component CheckLine {
+    in property <string> text; // label after the box
+    in property <string> note; // small gray text after the label
+    in property <bool> checked; // state to show
+    in property <bool> enabled: true; // false dims it, ignores clicks
+    // toggled asks the owner to switch to the given state.
+    callback toggled(bool);
+    height: 30px;
+    opacity: enabled ? 1 : 0.5;
+    accessible-role: checkbox;
+    accessible-label: text;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-action-default => { if enabled { toggled(!checked); } }
+
+    Rectangle {
+        border-radius: 4px;
+        background: touch.has-hover && root.enabled ? Theme.subtle-hover : transparent;
+    }
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                background: root.checked ? (touch.has-hover ? Theme.accent-hover : Theme.accent) : Theme.control;
+                border-width: root.checked ? 0 : 1px;
+                border-color: Theme.strong-stroke;
+                animate background { duration: 100ms; }
+                if root.checked: Icon {
+                    glyph: "\u{E73E}";
+                    font-size: 11px;
+                    color: Theme.accent-text;
+                }
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: root.note;
+            color: Theme.text-secondary;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.toggled(!root.checked); }
+    }
+}

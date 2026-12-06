@@ -1,4 +1,7 @@
-//! Job objects: groups of processes that Windows limits and stops together.
+//! jobs.rs puts a bee's programs into Windows job objects, which are groups
+//! of processes that Windows limits and stops together, and lists or closes
+//! programs by name in the current session. The agent uses it to enforce
+//! the bee's memory limit, report memory use and stop the macro.
 //!
 //! Each bee session has one `BeeJob`. Everything the bee runs goes in it:
 //! the macro, the programs the macro starts (AutoHotkey, Roblox…). The bee's
@@ -14,6 +17,17 @@
 //! ├── MacroJob: START.bat → AutoHotkey → Roblox
 //! └── Roblox opened in another way (caught by `adopt`)
 //! ```
+//!
+//! A program only counts against the limit if it is in the `BeeJob` before
+//! it can start anything else. `spawn` starts every program suspended, adds it
+//! to its jobs, then lets it run, so its children are born inside the same
+//! jobs. Programs may still leave the job on purpose (breakaway is allowed so
+//! launchers keep working), which is why the agent calls `BeeJob::adopt` for
+//! Roblox every couple of seconds.
+//!
+//! Closing a job handle does not close its programs: no job here asks Windows
+//! to kill on close. Dropping a `MacroJob` therefore leaves the macro running
+//! inside the `BeeJob`; only `MacroJob::stop` closes it.
 
 use std::path::Path;
 
@@ -29,7 +43,7 @@ use windows::Win32::System::JobObjects::{
     TerminateJobObject,
 };
 use windows::Win32::System::ProcessStatus::{
-    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
@@ -39,18 +53,25 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR};
 
-/// The Roblox game client.
+/// File name of the Roblox game client, used to find Roblox among running
+/// programs and in its install folder.
 pub const ROBLOX_PLAYER: &str = "RobloxPlayerBeta.exe";
 
+/// Bytes in one MB, to convert between the MB of the settings and the bytes
+/// Windows uses.
 const MB: u64 = 1024 * 1024;
 
-/// All of a bee's programs, with its memory limit.
+/// All of a bee's programs, with its memory limit. The agent owns exactly one
+/// for the life of its process.
 pub struct BeeJob {
-    job: HANDLE,
-    limit_mb: u32,
+    job: HANDLE,   // job object handle, closed in `Drop`
+    limit_mb: u32, // limit last applied, in MB (0 = none)
 }
 
 impl BeeJob {
+    /// Creates an empty job with no memory limit and breakaway allowed.
+    /// Fails if Windows cannot create the job or set its limits. The agent
+    /// then applies the plan's limit with `set_limit`.
     pub fn new() -> anyhow::Result<Self> {
         // SAFETY: plain call; the handle is closed in `Drop`.
         let job = unsafe { CreateJobObjectW(None, PCWSTR::null())? };
@@ -59,12 +80,15 @@ impl BeeJob {
         Ok(bee_job)
     }
 
+    /// Returns the memory limit currently applied, in MB (0 = no limit).
     pub fn limit_mb(&self) -> u32 {
         self.limit_mb
     }
 
     /// Sets the memory limit in MB (0 = no limit). Takes effect at once,
-    /// even with the programs running.
+    /// even with the programs running. On error the previous limit stays in
+    /// place and `limit_mb` still returns it, so the agent tries again at its
+    /// next check.
     pub fn set_limit(&mut self, limit_mb: u32) -> anyhow::Result<()> {
         // SAFETY: an all-zero structure is valid ("no limits").
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
@@ -73,6 +97,7 @@ impl BeeJob {
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         if limit_mb > 0 {
             info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+            // Windows counts the limit in bytes, the settings in MB.
             info.JobMemoryLimit = (u64::from(limit_mb) * MB) as usize;
         }
         // SAFETY: `info` is the structure this information class expects.
@@ -90,6 +115,11 @@ impl BeeJob {
     }
 
     /// Starts the macro (a .bat or .exe) in a new `MacroJob` inside this job.
+    /// `.bat` and `.cmd` files run through `cmd.exe /c` without a window; other
+    /// files run directly. The working folder is the one holding `command`.
+    ///
+    /// The caller keeps the returned `MacroJob` to check and stop the macro.
+    /// Dropping it does not stop the macro (see the file overview).
     pub fn start_macro(&self, command: &Path) -> anyhow::Result<MacroJob> {
         let is_script = command
             .extension()
@@ -123,7 +153,8 @@ impl BeeJob {
     }
 
     /// Opens a link (like `roblox://…`) so the program it starts runs in
-    /// this job.
+    /// this job. Returns once `cmd.exe` is started, without waiting for the
+    /// link's program; an error means `cmd.exe` could not be started.
     pub fn open_url(&self, url: &str) -> anyhow::Result<()> {
         // `start` asks Windows to open the link from inside cmd.exe, which
         // is in the job: the program it starts is too.
@@ -137,7 +168,8 @@ impl BeeJob {
 
     /// Puts the programs named `exe_name` running in this session into the
     /// job, if they aren't in it yet (Roblox opened from a browser…).
-    /// Returns how many could not be added.
+    /// Returns how many could not be added: the agent then warns that Roblox
+    /// runs outside the memory limit. Programs of other sessions are skipped.
     pub fn adopt(&self, exe_name: &str) -> usize {
         let mut failed = 0;
         let session = current_session();
@@ -156,6 +188,9 @@ impl BeeJob {
                     failed += 1;
                     continue;
                 };
+                // If the check fails, `inside` stays false and the program is
+                // assigned anyway: a wrong "not inside" only costs one extra
+                // assignment, and a failed assignment is counted below.
                 let mut inside = BOOL(0);
                 let _ = IsProcessInJob(handle, Some(self.job), &mut inside);
                 if !inside.as_bool() && AssignProcessToJobObject(self.job, handle).is_err() {
@@ -168,7 +203,8 @@ impl BeeJob {
     }
 
     /// Memory used by all the bee's programs, in MB ("commit": what the
-    /// limit counts).
+    /// limit counts), rounded down. Programs that cannot be read count as 0,
+    /// so the value can be a little low.
     pub fn memory_used_mb(&self) -> u64 {
         job_process_ids(self.job)
             .into_iter()
@@ -177,7 +213,28 @@ impl BeeJob {
             / MB
     }
 
-    /// Is a program named `exe_name` running in this job?
+    /// Asks every program of the bee to give back the memory it isn't using
+    /// right now (Windows moves it out of RAM; what they need again comes
+    /// back by itself). Low RAM mode, see `lowram.rs`. Best effort: programs
+    /// that cannot be opened or trimmed are skipped without error.
+    pub fn trim_memory(&self) {
+        for pid in job_process_ids(self.job) {
+            // SAFETY: plain calls; the handle is closed right after.
+            unsafe {
+                if let Ok(process) = OpenProcess(
+                    PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    pid,
+                ) {
+                    let _ = EmptyWorkingSet(process);
+                    let _ = CloseHandle(process);
+                }
+            }
+        }
+    }
+
+    /// Reports whether a program named `exe_name` runs in this job or in a
+    /// job nested inside it. The name match ignores ASCII case.
     pub fn runs(&self, exe_name: &str) -> bool {
         let ids = job_process_ids(self.job);
         processes()
@@ -187,15 +244,17 @@ impl BeeJob {
 }
 
 impl Drop for BeeJob {
+    /// Closes the job handle; the bee's programs keep running.
     fn drop(&mut self) {
         // SAFETY: created by CreateJobObjectW, closed once.
         let _ = unsafe { CloseHandle(self.job) };
     }
 }
 
-/// The macro and every program it started.
+/// The macro and every program it started, in a job nested inside the
+/// `BeeJob`.
 pub struct MacroJob {
-    job: HANDLE,
+    job: HANDLE, // nested job handle, closed in `Drop`
 }
 
 impl MacroJob {
@@ -208,7 +267,9 @@ impl MacroJob {
             .any(|p| ids.contains(&p.pid) && !p.name.to_lowercase().starts_with("roblox"))
     }
 
-    /// Closes the macro and every program it started.
+    /// Closes the macro and every program still in its job. Errors are
+    /// ignored; the job handle is closed when `self` is dropped at the end of
+    /// this call.
     pub fn stop(self) {
         // SAFETY: valid job handle (closed in `Drop`).
         let _ = unsafe { TerminateJobObject(self.job, 1) };
@@ -216,6 +277,7 @@ impl MacroJob {
 }
 
 impl Drop for MacroJob {
+    /// Closes the nested job handle without stopping the macro.
     fn drop(&mut self) {
         // SAFETY: created by CreateJobObjectW, closed once.
         let _ = unsafe { CloseHandle(self.job) };
@@ -225,6 +287,16 @@ impl Drop for MacroJob {
 /// Starts `command_line` suspended, puts it in `jobs` (in that order), then
 /// lets it run. Being suspended, it can't start anything before being in
 /// the jobs, so nothing escapes.
+///
+/// The order of `jobs` matters: the first job must be the outer one. Adding
+/// the process to the bee's job and then to an empty macro job makes Windows
+/// nest the macro job inside the bee's job, so the memory limit still covers
+/// the macro.
+///
+/// If any assignment fails, the process is killed before it ever runs and the
+/// error is returned. `directory` is the working folder (`None` = the
+/// current folder of this process), and `flags` are added to
+/// `CREATE_SUSPENDED`.
 fn spawn(
     jobs: &[HANDLE],
     command_line: &str,
@@ -266,7 +338,9 @@ fn spawn(
         if result.is_ok() {
             ResumeThread(process.hThread);
         } else {
-            // Never let it run outside its jobs.
+            // Never let it run outside its jobs: the process has not run a
+            // single instruction yet, so killing it loses nothing and keeps
+            // a program from escaping the memory limit.
             let _ = TerminateProcess(process.hProcess, 1);
         }
         let _ = CloseHandle(process.hThread);
@@ -276,14 +350,16 @@ fn spawn(
     Ok(())
 }
 
-/// Ids of the processes in a job (and in the jobs nested inside it).
+/// Ids of the processes in a job (and in the jobs nested inside it), at most
+/// 512. Returns an empty list when the query fails, so callers see "no
+/// programs" instead of an error.
 fn job_process_ids(job: HANDLE) -> Vec<u32> {
     /// JOBOBJECT_BASIC_PROCESS_ID_LIST with room for 512 ids.
     #[repr(C)]
     struct IdList {
-        assigned: u32,
-        listed: u32,
-        ids: [usize; 512],
+        assigned: u32,     // processes in the job
+        listed: u32,       // ids actually written in `ids`
+        ids: [usize; 512], // process ids, as Windows writes them
     }
     // SAFETY: zero is a valid IdList; we pass its real size.
     unsafe {
@@ -299,12 +375,14 @@ fn job_process_ids(job: HANDLE) -> Vec<u32> {
         {
             return Vec::new();
         }
+        // Never read past the array, even if Windows reports more ids.
         let listed = (list.listed as usize).min(list.ids.len());
         list.ids[..listed].iter().map(|&id| id as u32).collect()
     }
 }
 
-/// Committed private memory of a process, in bytes.
+/// Committed private memory of a process, in bytes. Returns 0 when the
+/// process cannot be opened or read, for example after it has exited.
 fn private_bytes(pid: u32) -> u64 {
     // SAFETY: the handle is checked and closed; `counters` has the size we pass.
     unsafe {
@@ -329,12 +407,16 @@ fn private_bytes(pid: u32) -> u64 {
     }
 }
 
+/// One entry of the process list: what this file needs to find a program.
 struct ProcessInfo {
-    pid: u32,
-    name: String,
+    pid: u32,     // process id
+    parent: u32,  // id of the process that started it (it may have ended since)
+    name: String, // executable file name, like "RobloxPlayerBeta.exe"
 }
 
-/// Every process of the PC (id and file name).
+/// Every process of the PC (id, parent and file name), from a Toolhelp
+/// snapshot.
+/// Returns an empty list if the snapshot cannot be taken.
 fn processes() -> Vec<ProcessInfo> {
     let mut list = Vec::new();
     // SAFETY: the snapshot handle is closed; `entry.dwSize` is set as required.
@@ -355,6 +437,7 @@ fn processes() -> Vec<ProcessInfo> {
                 .unwrap_or(entry.szExeFile.len());
             list.push(ProcessInfo {
                 pid: entry.th32ProcessID,
+                parent: entry.th32ParentProcessID,
                 name: String::from_utf16_lossy(&entry.szExeFile[..len]),
             });
             more = Process32NextW(snapshot, &mut entry).is_ok();
@@ -364,6 +447,7 @@ fn processes() -> Vec<ProcessInfo> {
     list
 }
 
+/// Remote Desktop session id of a process, or `None` if Windows cannot tell.
 fn session_of(pid: u32) -> Option<u32> {
     let mut session = 0;
     // SAFETY: plain call with a valid out-pointer.
@@ -372,6 +456,7 @@ fn session_of(pid: u32) -> Option<u32> {
         .map(|()| session)
 }
 
+/// Session id of the process running this code.
 fn current_session() -> Option<u32> {
     // SAFETY: plain call.
     session_of(unsafe { GetCurrentProcessId() })
@@ -393,8 +478,54 @@ pub fn running_here(names: &[&str]) -> Vec<String> {
     found
 }
 
+/// family_here returns the programs of this session that belong to the
+/// program `name`, as two lists of ids: the programs named `name`, then the
+/// others, which are the programs they started (and those started in turn,
+/// at any depth) and the programs named in `also`. Programs named in `skip`
+/// are left out with everything they started.
+///
+/// A parent id can belong to a program that ended and whose id Windows gave
+/// to a new one; the session check keeps such a mix-up inside this session,
+/// where it only adds a window to look at.
+pub fn family_here(name: &str, skip: &[&str], also: &[&str]) -> (Vec<u32>, Vec<u32>) {
+    let session = current_session();
+    let here: Vec<ProcessInfo> = processes()
+        .into_iter()
+        .filter(|p| session_of(p.pid) == session)
+        .collect();
+    let named =
+        |p: &ProcessInfo, names: &[&str]| names.iter().any(|n| p.name.eq_ignore_ascii_case(n));
+    let roots: Vec<u32> = here
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case(name))
+        .map(|p| p.pid)
+        .collect();
+    let mut family = roots.clone();
+    // One more generation at each pass, until a pass adds nobody.
+    loop {
+        let children: Vec<u32> = here
+            .iter()
+            .filter(|p| !family.contains(&p.pid) && family.contains(&p.parent) && !named(p, skip))
+            .map(|p| p.pid)
+            .collect();
+        if children.is_empty() {
+            break;
+        }
+        family.extend(children);
+    }
+    let mut others: Vec<u32> = family.split_off(roots.len());
+    let browsers: Vec<u32> = here
+        .iter()
+        .filter(|p| named(p, also) && !roots.contains(&p.pid) && !others.contains(&p.pid))
+        .map(|p| p.pid)
+        .collect();
+    others.extend(browsers);
+    (roots, others)
+}
+
 /// Closes the programs in `names` running in this session (never another
-/// session's ones). Returns how many were closed.
+/// session's ones). Returns how many were closed. The programs are ended at
+/// once, without a chance to save; one that cannot be opened is skipped.
 pub fn close_here(names: &[&str]) -> usize {
     let session = current_session();
     let mut closed = 0;
@@ -422,6 +553,9 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    /// Starts a batch file that waits about 5 seconds as the "macro". It must
+    /// show as running, use little memory, and leave no process in the bee's
+    /// job after `stop`, which proves the nested job closes the whole tree.
     #[test]
     fn macro_runs_in_its_job_and_stops_with_it() {
         let job = BeeJob::new().unwrap();
@@ -438,6 +572,9 @@ mod tests {
         let _ = std::fs::remove_file(script);
     }
 
+    /// Runs a script that allocates 400 MB under a 250 MB limit, then under a
+    /// 1 GB limit. The allocation must fail in the first case and succeed in
+    /// the second, so the limit really caps the programs inside the job.
     #[test]
     fn memory_limit_is_a_hard_cap() {
         let script = std::env::temp_dir().join("queenbee-test-alloc.bat");
