@@ -80,24 +80,57 @@ pub struct General {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub session_windows_in_taskbar: bool,
     /// Quit when the window closes, instead of keeping running next to the
-    /// clock (System > General > Keep running next to the clock off).
+    /// clock (Settings > General > Keep running next to the clock off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quit_on_close: bool,
-    /// Let Windows sleep while sessions are on (System > General > Keep the
+    /// Let Windows sleep while sessions are on (Settings > General > Keep the
     /// PC awake off). By default Queenbee keeps it awake, since a sleeping
     /// PC stops every macro.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_sleep: bool,
-    /// Show the window when Windows opens Queenbee at sign-in (System >
+    /// Show the window when Windows opens Queenbee at sign-in (Settings >
     /// General > Open minimized off); by default it opens minimized.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub show_window_at_startup: bool,
-    /// Which alerts are on and where they go (System > Alerts).
+    /// Keep a session open when you close its Remote Desktop window ("Closing
+    /// a session's window stops it" off, in Settings > General). By default
+    /// closing the window signs the session out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_session_on_window_close: bool,
+    /// Do Start all as soon as Queenbee opens (Settings > General > Start
+    /// every session on launch).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_all_on_open: bool,
+    /// Notifications that come back every so often (Settings > Reminders).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reminders: Vec<Reminder>,
+    /// Which alerts are on and where they go (Settings > Alerts).
     #[serde(default, skip_serializing_if = "AlertSettings::is_default")]
     pub alerts: AlertSettings,
-    /// When the sessions start and stop by themselves (System > Schedule).
+    /// When the sessions start and stop by themselves (Settings > Schedule).
     #[serde(default, skip_serializing_if = "Schedule::is_default")]
     pub schedule: Schedule,
+}
+
+/// Reminder is one notification that comes back every `every` minutes,
+/// counted from `since` (a boost to use, Puffshrooms, a Mondo Chick):
+/// it rings at `since`, `since + every`, `since + 2 × every`… and goes where
+/// the alerts go. `reminders.rs` decides when.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reminder {
+    /// What it reminds of, the notification's title.
+    pub name: String,
+    /// Minutes between two rings, at least 1.
+    pub every: u32,
+    /// Show `every` in hours (it is then a whole number of hours).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_hours: bool,
+    /// The first ring, as `schedule::Moment` minutes (local time).
+    pub since: i64,
+    /// Rings; off keeps it in the list, silent.
+    #[serde(default = "default_true")]
+    pub on: bool,
 }
 
 /// AlertSettings says which alerts `alerts.rs` sends and where. Each alert
@@ -285,7 +318,7 @@ pub struct Bee {
     /// Roblox starts (see `lowram::cap_fps`).
     #[serde(default = "default_fps_cap")]
     pub fps_cap: u32,
-    /// The schedule starts and stops this session (System > Schedule).
+    /// The schedule starts and stops this session (Settings > Schedule).
     #[serde(default = "default_true", skip_serializing_if = "Clone::clone")]
     pub follow_schedule: bool,
 }

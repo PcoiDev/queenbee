@@ -86,6 +86,7 @@ pub fn run() -> anyhow::Result<()> {
         macro_job: None,
         wanted: false,
         last_start: None,
+        opened_at: std::time::SystemTime::now(),
         message: "Agent started.".into(),
         roblox_install: None,
         after_install: AfterInstall::default(),
@@ -149,6 +150,9 @@ struct Agent {
     wanted: bool,
     /// When the macro was last started, to avoid restarting it in a loop.
     last_start: Option<Instant>,
+    /// The same moment as a date, taken just before the launch, to find the
+    /// log that run writes (`Resume`).
+    opened_at: std::time::SystemTime,
     /// Last message worth showing in Queenbee; each step overwrites it and
     /// `report` sends the current one with the status.
     message: String,
@@ -175,16 +179,17 @@ struct Resume {
     started: Instant,                  // when the macro was opened
     started_at: std::time::SystemTime, // the same moment, to compare file dates
     loaded: Option<Instant>,           // when Revolution's log first said "Macro Loaded"
-    after_crash: bool,                 // restarted by `watch_crash`, not opened on request
+    after_crash: bool,                 // reopened by `watch_crash` or a fix, not opened on request
 }
 
 impl Resume {
-    /// Starts following a macro opened just now; `after_crash` only changes
-    /// the messages `watch_resume` writes.
-    fn now(after_crash: bool) -> Self {
+    /// Starts following the macro `start_macro` opened at `opened_at` (just
+    /// before it was launched, so its new log is always later); `after_crash`
+    /// only changes the messages `watch_resume` writes.
+    fn new(opened_at: std::time::SystemTime, after_crash: bool) -> Self {
         Self {
             started: Instant::now(),
-            started_at: std::time::SystemTime::now(),
+            started_at: opened_at,
             loaded: None,
             after_crash,
         }
@@ -195,6 +200,11 @@ impl Resume {
 /// Start anyway. Revolution loads in about 10 seconds; a busy PC may take
 /// several times longer.
 const RESUME_GIVE_UP: Duration = Duration::from_secs(120);
+/// How long a refused key press is tried again. Windows refuses keys while
+/// the session takes no input (its window still connecting, or locked for a
+/// moment): it usually comes back, and giving up at `RESUME_GIVE_UP` left the
+/// macro idle for good.
+const PRESS_GIVE_UP: Duration = Duration::from_secs(10 * 60);
 /// How long after "Macro Loaded" Revolution gets to resume by itself before
 /// Start is pressed. Its own crash recovery starts within 2 seconds.
 const REVOLUTION_GRACE: Duration = Duration::from_secs(6);
@@ -367,9 +377,13 @@ impl Agent {
                     self.follow_start();
                 }
             }
+            // Both are fixes for a bee that was farming: Revolution opens
+            // idle after a requested restart (it only resumes by itself after
+            // a crash), so Start is pressed once it loaded, as after a crash.
             AgentCommand::RestartMacro => {
                 self.stop_macro();
                 self.start_macro();
+                self.follow_restart();
             }
             AgentCommand::RestartRoblox => {
                 // Roblox may run outside the macro's group: close it here
@@ -378,6 +392,7 @@ impl Agent {
                 self.stop_macro();
                 jobs::close_here(&[jobs::ROBLOX_PLAYER]);
                 self.start_macro();
+                self.follow_restart();
                 self.message = "Roblox restarted.".into();
             }
             AgentCommand::StopMacro => {
@@ -392,6 +407,9 @@ impl Agent {
                 self.apply_revolution_settings();
                 if was_running {
                     self.start_macro();
+                    // Reopened like a macro opened at startup: "Start macro
+                    // when opened" decides.
+                    self.follow_start();
                 }
             }
             AgentCommand::SignOut => {
@@ -432,6 +450,7 @@ impl Agent {
         };
         self.wanted = true;
         self.last_start = Some(Instant::now());
+        self.opened_at = std::time::SystemTime::now();
         match self.bee_job.start_macro(&command) {
             Ok(job) => {
                 self.macro_job = Some(job);
@@ -448,7 +467,15 @@ impl Agent {
     fn follow_start(&mut self) {
         let gather = Plan::read(&self.user).is_ok_and(|plan| plan.start_gathering);
         if gather && self.macro_running() {
-            self.resume = Some(Resume::now(false));
+            self.resume = Some(Resume::new(self.opened_at, false));
+        }
+    }
+
+    /// Has `watch_resume` set the macro just reopened by a fix running
+    /// again, whatever "Start macro when opened" says: it was farming.
+    fn follow_restart(&mut self) {
+        if self.macro_running() {
+            self.resume = Some(Resume::new(self.opened_at, true));
         }
     }
 
@@ -480,7 +507,7 @@ impl Agent {
                 self.message =
                     "The macro closed (often: it reached the session's memory limit). Restarted it."
                         .into();
-                self.resume = Some(Resume::now(true));
+                self.resume = Some(Resume::new(self.opened_at, true));
                 self.restarts += 1;
             }
         }
@@ -499,7 +526,7 @@ impl Agent {
     ///
     /// The follow-up ends when the macro is stopped or closes again (then
     /// `watch_crash` starts a new one), or once Start was pressed. A refused
-    /// key press is retried at the next call until the give-up time.
+    /// key press is retried at the next call for up to `PRESS_GIVE_UP`.
     fn watch_resume(&mut self) {
         if !self.wanted || !self.macro_running() {
             self.resume = None;
@@ -509,6 +536,7 @@ impl Agent {
             return;
         };
         let give_up = resume.started.elapsed() >= RESUME_GIVE_UP;
+        let press_give_up = resume.started.elapsed() >= PRESS_GIVE_UP;
         let after_crash = resume.after_crash;
         let key = {
             let log = revolution::latest_log(&self.user, resume.started_at).unwrap_or_default();
@@ -543,7 +571,7 @@ impl Agent {
                 };
                 self.resume = None;
             }
-            Err(e) if give_up => {
+            Err(e) if press_give_up => {
                 self.message = if after_crash {
                     format!("The macro restarted but could not be started: {e:#}")
                 } else {
@@ -551,8 +579,12 @@ impl Agent {
                 };
                 self.resume = None;
             }
-            // Tried again at the next check.
-            Err(_) => {}
+            // Tried again at the next check, until `PRESS_GIVE_UP`.
+            Err(e) => {
+                if give_up {
+                    self.message = format!("Waiting to press {key} in this session: {e:#}");
+                }
+            }
         }
     }
 

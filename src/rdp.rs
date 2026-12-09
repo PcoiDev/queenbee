@@ -466,6 +466,12 @@ fn session_windows(pid: Option<u32>, host: Ipv4Addr) -> Vec<HWND> {
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut search as *mut Search as isize));
     }
+    // mstsc windows inside Queenbee's session windows (`viewer`) are no
+    // longer top-level: EnumWindows skips them.
+    for window in crate::viewer::sessions() {
+        // SAFETY: as above, `search` outlives the call.
+        let _ = unsafe { each(window, LPARAM(&mut search as *mut Search as isize)) };
+    }
     search.found
 }
 
@@ -505,7 +511,8 @@ pub fn keep_minimized(pid: u32, host: Ipv4Addr) {
             // it on screen, and would show it again after each minimize.
             let warnings = warning_dialogs(pid, host);
             for window in session_windows(Some(pid), host) {
-                if warnings.contains(&window) {
+                // In a session window you opened: left where it is.
+                if warnings.contains(&window) || crate::viewer::frame_of(window).is_some() {
                     continue;
                 }
                 // SAFETY: plain calls on a window handle; a closed window
@@ -555,6 +562,13 @@ pub fn show(pid: Option<u32>, host: Ipv4Addr, how: Show) -> bool {
         Show::Normal => SW_RESTORE,
         Show::Maximized => SW_MAXIMIZE,
     };
+    // An mstsc window inside a session window of Queenbee's (`viewer`):
+    // that window is shown instead.
+    let mut windows: Vec<HWND> = windows
+        .into_iter()
+        .map(|window| crate::viewer::frame_of(window).unwrap_or(window))
+        .collect();
+    windows.dedup();
     // Its taskbar button comes back while it is on screen.
     with_taskbar(|taskbar| {
         for window in &windows {
@@ -572,6 +586,33 @@ pub fn show(pid: Option<u32>, host: Ipv4Addr, how: Show) -> bool {
     !windows.is_empty()
 }
 
+/// main_window returns the mstsc window that shows the session among the
+/// bee's windows: the one of class `TscShellContainerClass`, not a dialog.
+/// It may be inside a session window of Queenbee's (`viewer`).
+pub fn main_window(pid: Option<u32>, host: Ipv4Addr) -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut windows = session_windows(pid, host);
+    if windows.is_empty() && pid.is_some() {
+        windows = session_windows(None, host);
+    }
+    windows.into_iter().find(|window| {
+        let mut name = [0u16; 64];
+        // SAFETY: plain call on a window handle with a buffer of its size.
+        let len = unsafe { GetClassNameW(*window, &mut name) }.max(0) as usize;
+        String::from_utf16_lossy(&name[..len]) == "TscShellContainerClass"
+    })
+}
+
+/// is_in_front reports whether the bee's session is what you are using:
+/// its mstsc window, or the session window holding it, is in front.
+pub fn is_in_front(pid: Option<u32>, host: Ipv4Addr) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    // SAFETY: plain call.
+    let front = unsafe { GetForegroundWindow() };
+    main_window(pid, host)
+        .is_some_and(|window| window == front || crate::viewer::frame_of(window) == Some(front))
+}
+
 /// taskbar_buttons takes the taskbar buttons of the bee's minimized session
 /// windows away (`hide`), or puts them back on all its windows. A minimized
 /// window without a button is out of sight but unchanged: the session keeps
@@ -582,6 +623,8 @@ pub fn taskbar_buttons(pid: Option<u32>, host: Ipv4Addr, hide: bool) {
     use windows::Win32::UI::WindowsAndMessaging::IsIconic;
     let windows: Vec<HWND> = session_windows(pid, host)
         .into_iter()
+        // Inside a session window of Queenbee's: that window has the button.
+        .filter(|window| crate::viewer::frame_of(*window).is_none())
         // SAFETY: plain call on a window handle.
         .filter(|window| !hide || unsafe { IsIconic(*window).as_bool() })
         .collect();

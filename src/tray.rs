@@ -1,5 +1,5 @@
 //! tray.rs is Queenbee's icon in the notification area, next to the clock.
-//! While Queenbee keeps running there (System > General), closing the
+//! While Queenbee keeps running there (Settings > General), closing the
 //! window only hides it: a click on the icon opens it again, and a
 //! right-click gives Start all, Pause all, Stop all and Quit. The icon itself
 //! is `alerts::Notifier`'s, which also shows the alerts through it; this
@@ -20,6 +20,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSW,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey,
+};
+use windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY;
 use windows::core::{PCWSTR, w};
 
 /// CLASS names the icon's window class, found by `ask_running_to_show`.
@@ -43,7 +47,13 @@ pub enum Event {
     Quit,     // the menu's Quit Queenbee
     /// Explorer restarted and forgot every icon: add it again.
     IconLost,
+    /// Ctrl+Alt+F was pressed, anywhere in Windows: open the session in its
+    /// own window, or maximize that window and back (`viewer`).
+    Viewer,
 }
+
+/// VIEWER_ID is the number of the Ctrl+Alt+F shortcut for Windows.
+const VIEWER_ID: i32 = 1;
 
 /// EVENTS holds the icon's events until `take_events`. The window's
 /// procedure runs on the window's thread, between two ticks, where it can't
@@ -79,7 +89,7 @@ pub fn create_window() -> Option<HWND> {
             ..Default::default()
         };
         RegisterClassW(&class);
-        CreateWindowExW(
+        let window = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             CLASS,
             // Not "Queenbee", which names the real window (`raise_window`).
@@ -94,7 +104,16 @@ pub fn create_window() -> Option<HWND> {
             None,
             None,
         )
-        .ok()
+        .ok()?;
+        // Ctrl+Alt+F, held down without repeating. Taken by another program,
+        // the shortcut just doesn't work: the buttons still do.
+        let _ = RegisterHotKey(
+            Some(window),
+            VIEWER_ID,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            u32::from(b'F'),
+        );
+        Some(window)
     }
 }
 
@@ -120,6 +139,7 @@ unsafe extern "system" fn procedure(
                 _ => {}
             },
             SHOW => push(Event::Open),
+            WM_HOTKEY if wparam.0 == VIEWER_ID as usize => push(Event::Viewer),
             _ if message == taskbar_created && taskbar_created != 0 => push(Event::IconLost),
             _ => return DefWindowProcW(window, message, wparam, lparam),
         }

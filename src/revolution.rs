@@ -231,19 +231,30 @@ pub fn set_roblox_fps(user: &str, fps: u32) -> anyhow::Result<bool> {
 }
 
 /// latest_log returns the text of the newest log the bee's Revolution
-/// wrote, if that log was changed after `since`. Revolution starts a new
-/// log file each time it starts, in `logs` next to its exe, so a log
-/// changed after a restart belongs to the new run. Unreadable bytes are
-/// replaced, and a missing folder or file gives `None`.
+/// started after `since`. Revolution starts a new log file each time it
+/// starts, in `logs` next to its exe, so a log created after `since`
+/// belongs to the run opened then. Unreadable bytes are replaced, and a
+/// missing folder or file gives `None`.
+///
+/// Logs are told apart by their creation date, not their last change: the
+/// previous run, closed just before a restart, may still write its last
+/// lines (and the date Windows lists for an open file lags behind), so
+/// "changed after `since`" could pick the old log and its "Starting Macro".
+/// Only `.log` files count: Revolution also keeps a `debug` folder there.
 pub fn latest_log(user: &str, since: std::time::SystemTime) -> Option<String> {
     let newest = std::fs::read_dir(bee_folder(user).join("logs"))
         .ok()?
         .flatten()
-        .filter_map(|entry| {
-            let changed = entry.metadata().ok()?.modified().ok()?;
-            (changed >= since).then(|| (changed, entry.path()))
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_file())
+                && entry.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
         })
-        .max_by_key(|(changed, _)| *changed)?;
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            let born = meta.created().or_else(|_| meta.modified()).ok()?;
+            (born >= since).then(|| (born, entry.path()))
+        })
+        .max_by_key(|(born, _)| *born)?;
     let bytes = std::fs::read(newest.1).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }

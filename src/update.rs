@@ -1,6 +1,6 @@
 //! update.rs finds out whether a newer Queenbee was released, and downloads
 //! its setup. `app.rs` asks GitHub at start and every `CHECK_EVERY`, in a
-//! background thread (`check`), and shows the answer in System > General.
+//! background thread (`check`), and shows the answer in Settings > General.
 //! Install downloads the setup (`download`), checks it against the SHA-256
 //! fingerprint GitHub computed for it, starts it and closes Queenbee: the
 //! setup replaces queenbee.exe and keeps the sessions and settings.
