@@ -12,7 +12,7 @@ Each alt gets its own session: a hidden Windows account with its own Remote Desk
 ## Install
 
 1. Download `Queenbee-Setup-<version>.exe` from [Releases](https://github.com/PcoiDev/queenbee/releases) and run it. No admin rights needed.
-2. Open Queenbee and pick your `RevolutionMacro.exe` in **System > Folders**.
+2. Open Queenbee and pick your `RevolutionMacro.exe` in **Settings > Folders**.
 3. Click **New session**.
 
 Windows asks for admin rights only when Queenbee creates a session's account or installs RDPWrapKit. Windows Home needs RDPWrapKit to run several sessions at once, and Queenbee installs it for you.
@@ -20,11 +20,12 @@ Windows asks for admin rights only when Queenbee creates a session's account or 
 ## Features
 
 - **Sessions in one click.** Queenbee creates the Windows account and keeps its password in the Windows Credential Manager. You can also use an account you already have. If you lose access to an account Queenbee made, **Reset password** gives it a new one and unlocks it.
-- **Start all, Pause all, Stop all**, or a switch per session. Start all opens the sessions one at a time, so your PC never freezes. Session windows open minimized and never take focus from your game.
+- **Start all, Pause all, Stop all**, or a switch per session. Start all opens the sessions one at a time, so your PC never freezes. Session windows open minimized and never take focus from your game. **Show** opens a session in its own window, like a virtual machine: you can move, resize and maximize it, and the session sits in the middle at its real size, where you click and type as in the session. **Ctrl+Alt+F** maximizes that window and back. Closing it puts the session back in the background without stopping it. The session's resolution never changes, so the macro isn't disturbed. Closing a session's Remote Desktop window signs it out, unless you turn that off in Settings > General.
 - **Revolution Macro inside Queenbee.** Each session's Macro tab shows its Revolution window. You can click, scroll and type in it, open it full size, and switch between its other windows (AI Studio, sign-in, dialogs). Your real mouse and keyboard are never used.
 - **Live view** shows each session's screen, with Revolution's overlay on top of the game (where the tokens are), in a big view if you want. It is view only: open the session when you want to take over.
 - **Alerts** when a session needs you: it closed, the macro stopped, Roblox is gone or disconnected (error 277, kicked), or it stopped responding. Tick **Fix it** and Queenbee also fixes it by itself: it reopens the session, restarts the macro or Roblox, up to 3 times an hour per session. Pick the ones you want. They show up as Windows notifications and, if you add a webhook, in a Discord channel as an embed with the session's name, the problem and a picture of its game, colored red, orange or green by how bad it is.
-- **Schedule** to start and stop the sessions at set times, like 22:00 to 08:00 on weeknights, and shut the PC down once they are all closed. Queenbee can open when you sign in to Windows, so the schedule starts the sessions again after a restart.
+- **Reminders** (Settings > Reminders) that come back every so often, sent like the alerts with the time until the next one: use the boost every 15 minutes, Puffshrooms every 2 hours, the Mondo Chick every hour from 14:00. Add one from **Presets** or make your own, and click its pencil to change it. **From now** starts counting again when you just did it.
+- **Schedule** to start and stop the sessions at set times, like 22:00 to 08:00 on weeknights, and shut the PC down once they are all closed. Queenbee can open when you sign in to Windows, so the schedule starts the sessions again after a restart. **Start every session on launch** does Start all as soon as Queenbee opens.
 - **Light on your PC.** Each session has a memory cap (6 GB by default) and an FPS cap (30 by default). There is also a low RAM mode, and the accounts Queenbee creates run without OneDrive, Edge, Teams and other background apps.
 - **The macro keeps running.** If it crashes, Queenbee restarts it and presses Start, and the PC doesn't go to sleep while a session is on.
 - **Runs next to the clock.** Closing the window keeps Queenbee running in the notification area, with Start all, Pause all and Stop all a right-click away.

@@ -220,19 +220,28 @@ pub fn install_agent() -> anyhow::Result<()> {
 /// You get the same rights explicitly: files the bot creates (like the macro's
 /// settings) belong to the bot, and you must still be able to edit them.
 ///
+/// Both accounts are named to `icacls` by SID (`*S-1-5-…`), not by name: a
+/// name is looked up as a computer first, so with an account named like the
+/// PC (user "pcoidev" on PC "PCOIDEV") the right went to the computer and you
+/// never got it. A name is used only when the SID can't be read.
+///
 /// The rights are given in two passes. The folder itself must take them: it
-/// fails when `USERNAME` is not set or `icacls` refuses there, and the error
-/// carries `icacls`'s own message. Then every file and sub-folder already
+/// fails when your account can't be found or `icacls` refuses there, and the
+/// error carries `icacls`'s own message. Then every file and sub-folder already
 /// inside gets them too, as far as possible: files the bot created belong to
 /// it, so you may not change their rights, and those are skipped (they
 /// already let the bot write), without failing the preparation.
 fn grant_modify(dir: &Path, user: &str) -> anyhow::Result<()> {
-    let me = std::env::var("USERNAME").context("USERNAME is not set")?;
+    let me = match rights::my_sids().and_then(|sids| sids.into_iter().next()) {
+        Some(sid) => format!("*{sid}"),
+        None => std::env::var("USERNAME").context("USERNAME is not set")?,
+    };
+    let bee = rights::account_sid(user).map_or_else(|| user.to_owned(), |sid| format!("*{sid}"));
     // (OI)(CI)M = Modify, inherited by files (OI) and sub-folders (CI).
     let icacls = |tree: &[&str]| {
         Command::new("icacls")
             .arg(dir)
-            .args(["/grant", &format!("{user}:(OI)(CI)M")])
+            .args(["/grant", &format!("{bee}:(OI)(CI)M")])
             .args(["/grant", &format!("{me}:(OI)(CI)M")])
             .args(tree)
             .arg("/Q")
@@ -505,7 +514,12 @@ mod rights {
 ///
 /// A target that exists but is in use (a running agent or macro) is left as
 /// it is and the call succeeds: the copy happens at a later call, once the
-/// program has closed. Any other copy error is returned.
+/// program has closed.
+///
+/// A target you may not write (the bee made it, e.g. Revolution updating
+/// itself, so it belongs to the bee) is deleted and copied again: the bee's
+/// folder lets you delete inside it, and the new copy is yours with the
+/// folder's rights. Any other copy error is returned.
 pub fn copy_if_changed(source: &Path, target: &Path) -> anyhow::Result<()> {
     let same = |a: &Path, b: &Path| -> Option<bool> {
         let (a, b) = (a.metadata().ok()?, b.metadata().ok()?);
@@ -523,6 +537,17 @@ pub fn copy_if_changed(source: &Path, target: &Path) -> anyhow::Result<()> {
         // old copy still works, so the bee keeps running it until the next
         // try instead of failing to start.
         Err(e) if e.raw_os_error() == Some(32) && target.exists() => Ok(()),
+        // 5 = ERROR_ACCESS_DENIED: the target belongs to someone else.
+        Err(e) if e.raw_os_error() == Some(5) && target.exists() => {
+            match std::fs::remove_file(target) {
+                Ok(()) => std::fs::copy(source, target)
+                    .map(|_| ())
+                    .with_context(|| format!("cannot copy to {}", target.display())),
+                // Running: the old copy stays, as above.
+                Err(gone) if gone.raw_os_error() == Some(32) => Ok(()),
+                Err(_) => Err(e).with_context(|| format!("cannot copy to {}", target.display())),
+            }
+        }
         Err(e) => Err(e).with_context(|| format!("cannot copy to {}", target.display())),
     }
 }
@@ -580,7 +605,7 @@ pub enum AgentCommand {
     /// Roblox and joins the game: what fixes a Roblox disconnected from the
     /// game, or one using too much memory.
     RestartRoblox,
-    StopMacro,    // close the macro and don't restart it
+    StopMacro, // close the macro and don't restart it
     /// Stop the macro and sign the bee's session out.
     SignOut,
     /// Apply the Revolution Macro settings Queenbee sent (closes the macro

@@ -1,4 +1,4 @@
-//! startup.rs opens Queenbee when you sign in to Windows (System > General >
+//! startup.rs opens Queenbee when you sign in to Windows (Settings > General >
 //! Open at Windows startup). It is one value, "Queenbee", in the current
 //! account's `Run` key, which needs no admin rights. Task Manager's Startup
 //! apps list shows it; turning it off there leaves the value but marks it

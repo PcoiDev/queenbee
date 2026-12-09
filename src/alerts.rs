@@ -1,7 +1,7 @@
 //! alerts.rs tells you when a session needs you: it watches each session's
 //! state as `app.rs` polls it, decides which changes deserve an alert, and
 //! sends them as Windows notifications and, if set, to a Discord webhook.
-//! System > Alerts turns each kind of alert on or off (`Kind`).
+//! Settings > Alerts turns each kind of alert on or off (`Kind`).
 //!
 //! The hard part is telling a problem from something you asked for. A
 //! session you stop closes too, and a macro you pause stops too. So
@@ -29,23 +29,23 @@ use crate::live;
 /// enough for a sign-out or a macro restart to finish.
 const QUIET: Duration = Duration::from_secs(90);
 
-/// Kind is one kind of alert, as listed in System > Alerts in this order.
+/// Kind is one kind of alert, as listed in Settings > Alerts in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
-    SessionClosed,  // the session turned off by itself
-    WindowLost,     // its Remote Desktop window closed: the macro is blind
-    MacroStopped,   // the macro stopped and stayed stopped
-    MacroRestarted, // the agent restarted a crashed macro
-    RobloxClosed,   // the macro runs without Roblox
+    SessionClosed,      // the session turned off by itself
+    WindowLost,         // its Remote Desktop window closed: the macro is blind
+    MacroStopped,       // the macro stopped and stayed stopped
+    MacroRestarted,     // the agent restarted a crashed macro
+    RobloxClosed,       // the macro runs without Roblox
     RobloxDisconnected, // Roblox lost the game server
-    NotAnswering,   // the agent stopped answering
-    StartFailed,    // a session couldn't start
-    MemoryHigh,     // near the session's memory limit
-    Schedule,       // the schedule started or stopped sessions
+    NotAnswering,       // the agent stopped answering
+    StartFailed,        // a session couldn't start
+    MemoryHigh,         // near the session's memory limit
+    Schedule,           // the schedule started or stopped sessions
 }
 
 impl Kind {
-    /// ALL lists every kind in the order System > Alerts shows them.
+    /// ALL lists every kind in the order Settings > Alerts shows them.
     pub const ALL: [Kind; 10] = [
         Kind::SessionClosed,
         Kind::WindowLost,
@@ -75,7 +75,7 @@ impl Kind {
         }
     }
 
-    /// title is the kind's name in System > Alerts and in the notification.
+    /// title is the kind's name in Settings > Alerts and in the notification.
     pub fn title(self) -> &'static str {
         match self {
             Kind::SessionClosed => "Session closed",
@@ -91,7 +91,7 @@ impl Kind {
         }
     }
 
-    /// description says when the kind alerts, for System > Alerts.
+    /// description says when the kind alerts, for Settings > Alerts.
     pub fn description(self) -> &'static str {
         match self {
             Kind::SessionClosed => "A session turned off without you stopping it",
@@ -99,9 +99,7 @@ impl Kind {
             Kind::MacroStopped => "The macro stopped for 1 min without you pausing it",
             Kind::MacroRestarted => "The macro crashed and Queenbee restarted it",
             Kind::RobloxClosed => "The macro runs but Roblox has been closed for 5 min",
-            Kind::RobloxDisconnected => {
-                "Roblox lost the game server for 30 s (error 277, kicked…)"
-            }
+            Kind::RobloxDisconnected => "Roblox lost the game server for 30 s (error 277, kicked…)",
             Kind::NotAnswering => "The session stopped answering Queenbee for 1 min",
             Kind::StartFailed => "Preparing or opening a session failed",
             Kind::MemoryHigh => "A session used 95% of its memory limit for 1 min",
@@ -202,7 +200,7 @@ impl Kind {
     }
 }
 
-/// Fix is what Queenbee does about a problem an alert reports, when System >
+/// Fix is what Queenbee does about a problem an alert reports, when Settings >
 /// Alerts says to (`Kind::fixes`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fix {
@@ -556,11 +554,7 @@ fn iso_time(time: std::time::SystemTime) -> String {
 /// one, and waits for Discord's answer; an error names what failed. It
 /// blocks: callers run it on a thread (`send_discord`, or the Test
 /// button's task).
-pub fn post_discord(
-    url: &str,
-    alert: &DiscordAlert,
-    picture: Option<&[u8]>,
-) -> anyhow::Result<()> {
+pub fn post_discord(url: &str, alert: &DiscordAlert, picture: Option<&[u8]>) -> anyhow::Result<()> {
     let message = alert.payload(picture.is_some(), std::time::SystemTime::now());
     let agent = crate::rdpwrapkit::http_agent();
     let Some(picture) = picture else {
@@ -730,8 +724,11 @@ impl Notifier {
         let tip = if self.tip.is_empty() {
             "Queenbee".to_owned()
         } else {
-            format!("Queenbee
-{}", self.tip)
+            format!(
+                "Queenbee
+{}",
+                self.tip
+            )
         };
         copy_text(&mut data.szTip, &tip);
         data
@@ -793,7 +790,7 @@ fn icon_data(window: HWND) -> windows::Win32::UI::Shell::NOTIFYICONDATAW {
 
 /// app_icon returns Queenbee's icon from the exe (resource 1, put there by
 /// `build.rs`), or Windows' generic program icon if it can't be loaded.
-fn app_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
+pub fn app_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
     use windows::core::PCWSTR;
@@ -820,14 +817,61 @@ fn copy_text(field: &mut [u16], text: &str) {
 mod tests {
     use super::*;
 
+    /// embeds_name_the_session_and_problem builds the JSON of an alert
+    /// about a session that Queenbee fixes: the session and the fix in
+    /// fields, the text without the session's name, orange, with the
+    /// picture and Discord's kind of timestamp.
+    #[test]
+    fn embeds_name_the_session_and_problem() {
+        let alert = DiscordAlert {
+            title: Kind::MacroStopped.title().to_owned(),
+            session: Some("bot1".to_owned()),
+            text: without_session("bot1: the macro stopped a minute ago.", "bot1"),
+            action: Some(Fix::StartMacro.doing().to_owned()),
+            tone: Tone::Warning,
+        };
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_796_565_909);
+        let json = alert.payload(true, at);
+        let embed = &json["embeds"][0];
+        assert_eq!(embed["title"], "Macro stopped");
+        assert_eq!(embed["description"], "The macro stopped a minute ago.");
+        assert_eq!(embed["color"], 0xF5_9E_0B);
+        assert_eq!(embed["fields"][0]["value"], "bot1");
+        assert_eq!(
+            embed["fields"][1]["value"],
+            "Queenbee is starting the macro again."
+        );
+        assert_eq!(embed["image"]["url"], "attachment://session.png");
+        assert_eq!(embed["timestamp"], "2026-12-06T14:05:09Z");
+        assert!(alert.payload(false, at)["embeds"][0].get("image").is_none());
+    }
+
+    /// texts_are_cut_and_dates_written checks the helpers the embed uses.
+    #[test]
+    fn texts_are_cut_and_dates_written() {
+        assert_eq!(cut("abcdef", 3), "abc…");
+        assert_eq!(cut("abc", 3), "abc");
+        assert_eq!(
+            without_session("Cannot start bot2: no", "bot2"),
+            "Cannot start bot2: no"
+        );
+        assert_eq!(iso_time(std::time::UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        let leap = std::time::UNIX_EPOCH + Duration::from_secs(951_782_400);
+        assert_eq!(iso_time(leap), "2000-02-29T00:00:00Z");
+    }
+
     /// png_keeps_the_picture encodes a 3 x 2 picture and reads it back: same
     /// size, same colors, alpha dropped. A broken file would reach Discord
     /// as an attachment it can't show.
     #[test]
     fn png_keeps_the_picture() {
-        let pixels: Vec<u8> = (0..6u8).flat_map(|i| [i * 40, 255 - i * 40, i, 255]).collect();
+        let pixels: Vec<u8> = (0..6u8)
+            .flat_map(|i| [i * 40, 255 - i * 40, i, 255])
+            .collect();
         let file = encode_png(3, 2, &pixels).unwrap();
-        let mut reader = png::Decoder::new(std::io::Cursor::new(file)).read_info().unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(file))
+            .read_info()
+            .unwrap();
         let mut out = vec![0; reader.output_buffer_size().unwrap()];
         let info = reader.next_frame(&mut out).unwrap();
         assert_eq!((info.width, info.height), (3, 2));
@@ -890,15 +934,23 @@ mod tests {
             disconnected: true,
             ..running()
         };
-        let kinds = |alerts: Vec<(Kind, String)>| alerts.into_iter().map(|(kind, _)| kind).collect::<Vec<_>>();
+        let kinds = |alerts: Vec<(Kind, String)>| {
+            alerts.into_iter().map(|(kind, _)| kind).collect::<Vec<_>>()
+        };
         assert!(watcher.observe("bot1", running(), at(0)).is_empty());
         assert!(watcher.observe("bot1", lost, at(2)).is_empty());
         assert!(watcher.observe("bot1", lost, at(20)).is_empty());
-        assert_eq!(kinds(watcher.observe("bot1", lost, at(34))), [Kind::RobloxDisconnected]);
+        assert_eq!(
+            kinds(watcher.observe("bot1", lost, at(34))),
+            [Kind::RobloxDisconnected]
+        );
         assert!(watcher.observe("bot1", lost, at(60)).is_empty());
         assert!(watcher.observe("bot1", running(), at(62)).is_empty());
         assert!(watcher.observe("bot1", lost, at(64)).is_empty());
-        assert_eq!(kinds(watcher.observe("bot1", lost, at(96))), [Kind::RobloxDisconnected]);
+        assert_eq!(
+            kinds(watcher.observe("bot1", lost, at(96))),
+            [Kind::RobloxDisconnected]
+        );
     }
 
     /// fixes_follow_defaults_and_choices checks "Fix it": on by default for

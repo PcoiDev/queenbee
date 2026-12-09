@@ -1,4 +1,4 @@
-//! schedule.rs decides when the schedule of System > Schedule starts and
+//! schedule.rs decides when the schedule of Settings > Schedule starts and
 //! stops the sessions that follow it, and describes it in words. The times
 //! and days live in `config::Schedule`; `app.rs` asks `due` at every tick
 //! which events fell since its previous look, and acts on them.
@@ -66,13 +66,25 @@ impl Moment {
         Self(days * MINUTES_PER_DAY + i64::from(minute))
     }
 
+    /// from_minutes is the moment `minutes` after 1970-01-01 00:00 local
+    /// time, as saved in the settings (`config::Reminder::since`).
+    pub fn from_minutes(minutes: i64) -> Self {
+        Self(minutes)
+    }
+
+    /// minutes returns the moment as minutes after 1970-01-01 00:00 local
+    /// time, the number `from_minutes` takes back.
+    pub fn minutes(self) -> i64 {
+        self.0
+    }
+
     /// day returns the days since 1970-01-01.
-    fn day(self) -> i64 {
+    pub fn day(self) -> i64 {
         self.0.div_euclid(MINUTES_PER_DAY)
     }
 
     /// minute returns the minutes after midnight.
-    fn minute(self) -> u16 {
+    pub fn minute(self) -> u16 {
         self.0.rem_euclid(MINUTES_PER_DAY) as u16
     }
 

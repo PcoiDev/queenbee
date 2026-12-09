@@ -60,6 +60,7 @@ mod macroview;
 mod rdp;
 mod rdpwrapkit;
 mod registry;
+mod reminders;
 mod revolution;
 mod robloxlog;
 mod schedule;
@@ -69,6 +70,7 @@ mod shell;
 mod startup;
 mod tray;
 mod update;
+mod viewer;
 
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
