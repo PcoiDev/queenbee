@@ -21,7 +21,8 @@
 //!   the bee's screen);
 //! - Macro: the selected bee's Revolution presets and the copy window;
 //! - Settings: General (theme, opening at Windows startup, closing), Alerts
-//!   (which alerts, Windows and Discord), Schedule (when the sessions start
+//!   (which alerts, and where), Discord (the webhook and the account its
+//!   messages mention), Reminders, Schedule (when the sessions start
 //!   and stop, and the PC shuts down), Remote Desktop (RDPWrapKit, the
 //!   Remote Desktop warning, session windows), Folders (where
 //!   RevolutionMacro.exe is, and the shared folders).
@@ -67,7 +68,7 @@ use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use zeroize::Zeroizing;
 
 use crate::alerts::{self, DiscordAlert, Fix, Kind, Tone as AlertTone};
-use crate::config::{self, Bee, Config, RESOLUTIONS, Reminder, ThemeChoice};
+use crate::config::{self, Bee, Config, RESOLUTIONS, Reminder, ReminderTarget, ThemeChoice};
 use crate::rdp::Show;
 use crate::rdpwrapkit::{self, InstallEvent};
 use crate::revolution::{self, Location, Parts, Summary};
@@ -91,9 +92,14 @@ use ui::{AlertRow, App, AppWindow, BeeRow, CopyTarget, PresetRow, ReminderRow, T
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How long a session asked to stop shows as `Stopping` at most. Its agent
-/// signs it out within seconds; past this, the stop is taken as failed and
-/// the session shows its real state again, so it can be stopped again.
-const STOP_WAIT: Duration = Duration::from_secs(60);
+/// signs it out within seconds, or once it starts when the session was
+/// still signing in (up to a minute or two); past this, the stop is taken
+/// as failed and the session shows its real state again, so it can be
+/// stopped again.
+const STOP_WAIT: Duration = Duration::from_secs(120);
+/// How long an agent that took the order to sign out gets before it is
+/// asked again.
+const STOP_AGAIN: Duration = Duration::from_secs(8);
 /// How long `open_viewer` waits for a session's mstsc window to appear
 /// before giving up on showing it in its own window.
 const VIEWER_WAIT: Duration = Duration::from_secs(30);
@@ -304,6 +310,11 @@ pub struct QueenbeeApp {
     /// `BeeState::Stopping` until their session is gone, or `STOP_WAIT` at
     /// most (a sign-out that never came lets you try again).
     stopping: HashMap<String, Instant>,
+    /// Sessions turned off while they were connecting, by account name in
+    /// lowercase, and when: closing the mstsc window doesn't always stop
+    /// Windows from opening the session, so `poll_states` stops it if it
+    /// still appears within `STOP_WAIT`.
+    stop_on_open: HashMap<String, Instant>,
     /// A session asked to show in its own window (`viewer`) before its
     /// mstsc window existed: the bee, how, and when it was asked.
     pending_viewer: Option<(String, Show, Instant)>,
@@ -369,6 +380,8 @@ const SHUTDOWN_DELAY_SECS: u32 = 60;
 struct Preparing {
     /// Start its macro too (Start all can open the sessions only).
     with_macro: bool,
+    /// Turned off meanwhile: its session must not open at the end.
+    cancelled: bool,
     /// Receives `shared::prepare_bee`'s result once the thread ends.
     done: Receiver<Result<(), String>>,
 }
@@ -618,6 +631,9 @@ enum Effect {
     None,
     /// The Remote Desktop warning no longer stops the bees.
     RdpFilesAllowed,
+    /// The session of this bee (a `key`) could not be signed out: it is
+    /// still on.
+    StopFailed(String),
     /// Add this new bee and select it.
     AddBee(Box<Bee>),
     /// Forget the bee with this account name.
@@ -760,6 +776,7 @@ impl QueenbeeApp {
             reminders_checked: None,
             open_start_pending: true,
             stopping: HashMap::new(),
+            stop_on_open: HashMap::new(),
             pending_viewer: None,
             editing_reminder: None,
             viewer_key_at: None,
@@ -877,10 +894,30 @@ impl QueenbeeApp {
         self.system_dark = system_dark();
         let before = std::mem::replace(&mut self.sessions, sessions::list());
         // A stop is over once its session is gone, or given up after
-        // `STOP_WAIT`.
+        // `STOP_WAIT`. The mstsc window of a session that is gone goes with
+        // it: left to close by itself, it would show the session as Opening
+        // again, and a start would take it for a window already open.
         let sessions = &self.sessions;
-        self.stopping
-            .retain(|user, at| sessions.contains_key(user) && at.elapsed() < STOP_WAIT);
+        let windows = &mut self.mstsc_windows;
+        self.stopping.retain(|user, at| {
+            let open = sessions.contains_key(user);
+            if !open && let Some(mut child) = windows.remove(user) {
+                let _ = child.kill();
+            }
+            open && at.elapsed() < STOP_WAIT
+        });
+        // Turned off while connecting, and open all the same.
+        let late: Vec<String> = self
+            .stop_on_open
+            .keys()
+            .filter(|user| sessions.contains_key(*user))
+            .cloned()
+            .collect();
+        self.stop_on_open
+            .retain(|user, at| !sessions.contains_key(user) && at.elapsed() < STOP_WAIT);
+        for user in late {
+            self.stop(&user);
+        }
         self.stop_closed_windows(&before);
         // Minimized session windows stay out of the taskbar. Windows may put
         // a button back (Explorer restarting…), so this runs at every poll.
@@ -895,20 +932,41 @@ impl QueenbeeApp {
                 }
             }
         }
+        // A status that can't be read (its agent is writing it) keeps its
+        // last value: for one poll without it, the agent would look gone.
+        let mut last = std::mem::take(&mut self.statuses);
         self.statuses = self
             .config
             .bees
             .iter()
             .filter_map(|bee| {
+                let user = key(&bee.windows_user);
                 shared::read_status(&bee.windows_user)
-                    .map(|status| (key(&bee.windows_user), status))
+                    .or_else(|| last.remove(&user))
+                    .map(|status| (user, status))
             })
             .collect();
+        self.stop_again();
         #[cfg(debug_assertions)]
         if std::env::var_os("QUEENBEE_DEMO").is_some() {
             self.fake_states();
         }
         self.watch_alerts();
+    }
+
+    /// Asks again the agents that took the order to sign out `STOP_AGAIN`
+    /// ago or more and still answer: Windows can refuse a sign-out, and
+    /// another order sent at the same moment can replace this one.
+    fn stop_again(&self) {
+        for (user, at) in &self.stopping {
+            if at.elapsed() >= STOP_AGAIN
+                && self.agent_status(user).is_some()
+                && shared::pending_command(user).is_none()
+            {
+                // Tried again at the next poll if it can't be written.
+                let _ = shared::send_command(user, AgentCommand::SignOut);
+            }
+        }
     }
 
     /// Stops the sessions whose window you closed: a session that was
@@ -1079,7 +1137,7 @@ impl QueenbeeApp {
             self.notifier
                 .notify(kind.title(), &full, kind != Kind::Schedule);
         }
-        if alerts::is_discord_webhook(&settings.discord_webhook) {
+        if settings.discord && alerts::is_discord_webhook(&settings.discord_webhook) {
             let alert = DiscordAlert {
                 title: kind.title().to_owned(),
                 session: user.map(str::to_owned),
@@ -1089,6 +1147,7 @@ impl QueenbeeApp {
                 ),
                 action: action.map(str::to_owned),
                 tone,
+                mention: alerts::mention_id(&settings.discord_mention).map(str::to_owned),
             };
             alerts::send_discord(
                 settings.discord_webhook.clone(),
@@ -1131,9 +1190,9 @@ impl QueenbeeApp {
     }
 
     /// Rings the reminders of Settings > Reminders whose time came since the
-    /// previous tick (see `reminders::rings`), where the alerts go: a
-    /// Windows notification when they are on, and the Discord webhook when
-    /// one is set. The first tick only notes the time.
+    /// previous tick (see `reminders::rings`), where each one says: a
+    /// Windows notification, a Discord message or both. Discord needs its
+    /// webhook. The first tick only notes the time.
     fn run_reminders(&mut self) {
         let now = Moment::now();
         let Some(previous) = self.reminders_checked.replace(now) else {
@@ -1156,8 +1215,8 @@ impl QueenbeeApp {
     }
 
     /// Sends one reminder now, as `run_reminders` and its Test button do.
-    /// It returns false when it went nowhere: Windows notifications off and
-    /// no Discord webhook.
+    /// It returns false when it went nowhere: for Discord only, without a
+    /// webhook.
     fn ring(&mut self, reminder: &Reminder, now: Moment) -> bool {
         let settings = self.config.general.alerts.clone();
         let title = if reminder.name.trim().is_empty() {
@@ -1171,10 +1230,11 @@ impl QueenbeeApp {
             "Next in {}.",
             reminders::wait_text(next.minutes() - now.minutes())
         );
-        if settings.windows {
+        if reminder.to.windows() {
             self.notifier.notify(&title, &text, false);
         }
-        let discord = alerts::is_discord_webhook(&settings.discord_webhook);
+        let discord =
+            reminder.to.discord() && alerts::is_discord_webhook(&settings.discord_webhook);
         if discord {
             let alert = DiscordAlert {
                 title,
@@ -1182,10 +1242,11 @@ impl QueenbeeApp {
                 text,
                 action: None,
                 tone: AlertTone::Good,
+                mention: alerts::mention_id(&settings.discord_mention).map(str::to_owned),
             };
             alerts::send_discord(settings.discord_webhook, alert, None);
         }
-        settings.windows || discord
+        reminder.to.windows() || discord
     }
 
     /// Starts and stops the sessions that follow the schedule when one of
@@ -1454,7 +1515,7 @@ impl QueenbeeApp {
         let user = key(&bee.windows_user);
         match self.sessions.get(&user).map(|session| session.state) {
             None if self.mstsc_windows.contains_key(&user)
-                || self.preparing.contains_key(&user)
+                || self.being_prepared(&user)
                 || self.queued(&user) =>
             {
                 BeeState::Opening
@@ -1483,7 +1544,7 @@ impl QueenbeeApp {
     fn activity(&self, bee: &Bee) -> (String, Tone) {
         let user = key(&bee.windows_user);
         if !self.sessions.contains_key(&user) {
-            return if self.preparing.contains_key(&user) {
+            return if self.being_prepared(&user) {
                 ("Preparing its macro…".into(), Tone::Secondary)
             } else if self.queued(&user) {
                 (
@@ -1677,7 +1738,10 @@ impl QueenbeeApp {
                     .config
                     .bees
                     .iter()
-                    .filter(|bee| self.state(bee).is_on())
+                    .filter(|bee| {
+                        // A closing session can wait to open again.
+                        self.state(bee).is_on() || self.queued(&key(&bee.windows_user))
+                    })
                     .map(|bee| bee.windows_user.clone())
                     .collect();
                 for user in &users {
@@ -1819,7 +1883,9 @@ impl QueenbeeApp {
     /// Pending bee settings are saved first, so the thread prepares the bee
     /// from the settings you see. Without a saved password nothing starts
     /// and the password dialog opens instead. A bee already being prepared
-    /// is left alone, so pressing Start twice copies its macro once.
+    /// is left alone, so pressing Start twice copies its macro once; one
+    /// turned off meanwhile goes on as if it had not been. A bee whose
+    /// session is still closing waits in the queue until it is gone.
     ///
     /// The thread works on a copy of the bee and the general settings and
     /// sends its result through `preparing`; `poll_preparing` picks it up at
@@ -1829,19 +1895,28 @@ impl QueenbeeApp {
         let Some(mut bee) = self.bee(user).cloned() else {
             return;
         };
-        if self.preparing.contains_key(&key(user)) {
-            return; // already on its way
-        }
         if self.state(&bee) == BeeState::Stopping {
             // Opening a window now would reconnect the session signing out.
+            if !self.queued(&key(user)) {
+                self.start_queue.push_back((key(user), with_macro));
+            }
             self.set_status(
                 format!(
-                    "{} is still closing: start it again in a moment.",
+                    "{} is still closing: it starts again right after.",
                     bee.windows_user
                 ),
-                true,
+                false,
             );
             return;
+        }
+        // On again: a session still connecting may open after all.
+        self.stop_on_open.remove(&key(user));
+        if let Some(preparing) = self.preparing.get_mut(&key(user)) {
+            if preparing.cancelled {
+                preparing.cancelled = false;
+                preparing.with_macro = with_macro;
+            }
+            return; // already on its way
         }
         if !self.has_password(&bee) {
             self.set_status(
@@ -1866,8 +1941,14 @@ impl QueenbeeApp {
             // closing): nobody is left to tell.
             let _ = sender.send(result);
         });
-        self.preparing
-            .insert(key(user), Preparing { with_macro, done });
+        self.preparing.insert(
+            key(user),
+            Preparing {
+                with_macro,
+                cancelled: false,
+                done,
+            },
+        );
         // Poll at the next tick so the row switches to `Opening` at once.
         self.last_poll = None;
     }
@@ -1891,6 +1972,12 @@ impl QueenbeeApp {
         } else {
             self.start(user, with_macro);
         }
+    }
+
+    /// Reports whether the macro of `user` (lowercase) is being prepared for
+    /// a start that still holds (not turned off meanwhile).
+    fn being_prepared(&self, user: &str) -> bool {
+        self.preparing.get(user).is_some_and(|p| !p.cancelled)
     }
 
     /// Reports whether the session `user` (lowercase) waits in the queue.
@@ -1917,7 +2004,7 @@ impl QueenbeeApp {
             None => true,
             Some((previous, at)) => {
                 let settled = self.sessions.contains_key(previous)
-                    || !(self.preparing.contains_key(previous)
+                    || !(self.being_prepared(previous)
                         || self.mstsc_windows.contains_key(previous));
                 at.elapsed() >= STAGGER_MAX || (at.elapsed() >= STAGGER_MIN && settled)
             }
@@ -1948,7 +2035,9 @@ impl QueenbeeApp {
             })
             .collect();
         for (user, with_macro, result) in finished {
-            self.preparing.remove(&user);
+            if self.preparing.remove(&user).is_some_and(|p| p.cancelled) {
+                continue; // turned off meanwhile
+            }
             match result {
                 Ok(()) => self.finish_start(&user, with_macro),
                 Err(e) => {
@@ -2112,9 +2201,15 @@ impl QueenbeeApp {
         }
     }
 
-    /// Turns a bee off: the agent stops the macro and signs the session out.
-    /// Without a session yet, it only closes the mstsc window being opened.
-    /// Without an agent that answers, it signs the session out through an
+    /// Turns a bee off, wherever it is on its way: the agent stops the macro
+    /// and signs the session out.
+    ///
+    /// Without a session yet, it cancels the preparation and closes the
+    /// mstsc window being opened; a session that appears all the same is
+    /// stopped then (`stop_on_open`). In a session still signing in, whose
+    /// agent has not started, the order waits for the agent, which takes it
+    /// before it opens anything. With an agent that doesn't answer any more,
+    /// or that never took that order, it signs the session out through an
     /// admin task instead (UAC prompt), which needs no agent.
     fn stop(&mut self, user: &str) {
         let Some(bee) = self.bee(user).cloned() else {
@@ -2124,24 +2219,44 @@ impl QueenbeeApp {
         self.watcher.expect(&name);
         // A session still waiting its turn just leaves the queue.
         self.start_queue.retain(|(queued, _)| *queued != key(&name));
+        if let Some(preparing) = self.preparing.get_mut(&key(&name)) {
+            preparing.cancelled = true;
+        }
         let Some(session) = self.sessions.get(&key(&name)).copied() else {
             // Not open yet: just close the window being opened. The window
             // is forgotten even if `kill` fails: there is no other way to
             // close it from here.
             if let Some(mut child) = self.mstsc_windows.remove(&key(&name)) {
                 let _ = child.kill();
+                self.stop_on_open.insert(key(&name), Instant::now());
             }
+            // The order to start its macro, left for an agent to come.
+            shared::clear_command(&name);
+            self.last_poll = None;
             return;
         };
         // Shown as Stopping from now until the session is gone.
         self.stopping.insert(key(&name), Instant::now());
-        if self.agent_status(&name).is_some() {
+        let signing_in = !self.statuses.contains_key(&key(&name))
+            && shared::pending_command(&name) != Some(AgentCommand::SignOut);
+        if self.agent_status(&name).is_some() || signing_in {
             match shared::send_command(&name, AgentCommand::SignOut) {
                 Ok(()) => self.set_status(format!("Stopping {name}…"), false),
-                Err(e) => self.set_status(format!("{e:#}"), true),
+                Err(e) => {
+                    self.stopping.remove(&key(&name));
+                    self.set_status(format!("{e:#}"), true);
+                }
             }
+        } else if self.task.is_some() {
+            // `run_task` would refuse: the session stays on, and shows it.
+            self.stopping.remove(&key(&name));
+            self.set_status(
+                format!("Cannot stop {name} yet: wait for the current task to finish."),
+                true,
+            );
         } else {
             // No agent to ask: sign the session out with admin rights.
+            let user = key(&name);
             self.run_task(
                 format!("Signing {name} out"),
                 move || match admin::sign_out(session.id) {
@@ -2151,7 +2266,7 @@ impl QueenbeeApp {
                         is_error: false,
                     },
                     Err(e) => TaskResult {
-                        effect: Effect::None,
+                        effect: Effect::StopFailed(user),
                         message: format!("Cannot sign {name} out: {e:#}"),
                         is_error: true,
                     },
@@ -2191,7 +2306,13 @@ impl QueenbeeApp {
             // in…" meanwhile.
             shared::clear_status(&bee.windows_user);
             self.statuses.remove(&user);
+            // An order to sign out that the previous session never took
+            // would close this one as soon as it opens.
+            if shared::pending_command(&bee.windows_user) == Some(AgentCommand::SignOut) {
+                shared::clear_command(&bee.windows_user);
+            }
         }
+        self.stop_on_open.remove(&user);
         match rdp::launch(
             bee,
             self.rdpwrapkit.rdp_port,
@@ -2276,7 +2397,10 @@ impl QueenbeeApp {
                 {
                     Ok(_) => {
                         self.set_status(result.message, false);
-                        self.handle(Action::Quit);
+                        // Not `Action::Quit`: Queenbee comes back in a
+                        // moment, so it asks nothing and stops no session.
+                        self.quitting = true;
+                        self.close_now = true;
                     }
                     Err(e) => self.set_status(format!("Cannot start the setup: {e}"), true),
                 }
@@ -2320,6 +2444,9 @@ impl QueenbeeApp {
                 }
             }
             Effect::RdpFilesAllowed => self.rdp_files_allowed = true,
+            Effect::StopFailed(user) => {
+                self.stopping.remove(&user);
+            }
             Effect::RemoveBee(user) => {
                 self.watcher.forget(&user);
                 self.config
@@ -3420,9 +3547,9 @@ impl QueenbeeApp {
             "new-bee" => Action::NewBee,
             "browse-revolution" => Action::BrowseRevolution,
             "choose-macro" => {
-                // Section 5 of Settings is "Folders", where RevolutionMacro.exe
+                // Section 6 of Settings is "Folders", where RevolutionMacro.exe
                 // is chosen (see `ui/app.slint`).
-                ui.global::<App>().set_system_section(5);
+                ui.global::<App>().set_system_section(6);
                 Action::Show(Page::System)
             }
             "select" => Action::Select(user),
@@ -3541,12 +3668,13 @@ impl QueenbeeApp {
                 return;
             }
             "rem-add" | "rem-preset" | "rem-edit" | "rem-delete" | "rem-on" | "rem-name" | "rem-every" | "rem-unit"
-            | "rem-time" | "rem-now" | "rem-test" => return self.reminders_act(kind, arg),
+            | "rem-time" | "rem-now" | "rem-to" | "rem-test" => return self.reminders_act(kind, arg),
             "ask-close" => Action::SetConfirmClose(arg == "1"),
             "stop-on-close" => Action::SetStopOnClose(arg == "1"),
             "low-ram-all" => Action::LowRamAll,
             "windows-in-taskbar" => Action::SetWindowsInTaskbar(arg == "1"),
-            "alert" | "alert-fix" | "alert-windows" | "alert-webhook" | "alert-test"
+            "alert" | "alert-fix" | "alert-windows" | "alert-discord" | "alert-test"
+            | "discord-webhook" | "discord-mention" | "discord-test"
             | "sched-start-on" | "sched-stop-on" | "sched-shutdown" | "sched-time"
             | "sched-day" | "sched-bee" => {
                 return self.alerts_and_schedule(kind, arg, ui);
@@ -3558,16 +3686,18 @@ impl QueenbeeApp {
         self.handle(action);
     }
 
-    /// Handles the clicks of Settings > Alerts and Settings > Schedule, which
+    /// Handles the clicks of Settings > Alerts, Discord and Schedule, which
     /// only change settings: each saves them at once, and the window shows
     /// the saved values at the next sync. `arg` is "index:1" or "index:0"
     /// for an alert's switch, "1" or "0" for the other switches, the typed
-    /// text for the webhook link, a day's index (Monday = 0), or a
+    /// text for the webhook link or the account to mention, a day's index
+    /// (Monday = 0), or a
     /// session's account name. The times are read from the window's
     /// pickers, as minutes in steps of 5.
     ///
-    /// The Test button sends a notification at once, and posts to Discord
-    /// in a background task that reports whether Discord took it.
+    /// The Test button of Alerts sends a notification at once; the one of
+    /// Discord posts in a background task that reports whether Discord took
+    /// it.
     fn alerts_and_schedule(&mut self, kind: &str, arg: &str, ui: &AppWindow) {
         let general = &mut self.config.general;
         match kind {
@@ -3584,8 +3714,11 @@ impl QueenbeeApp {
                 }
             }
             "alert-windows" => general.alerts.windows = arg == "1",
-            "alert-webhook" => general.alerts.discord_webhook = arg.trim().to_owned(),
-            "alert-test" => return self.test_alert(),
+            "alert-discord" => general.alerts.discord = arg == "1",
+            "alert-test" => return self.test_notification(),
+            "discord-webhook" => general.alerts.discord_webhook = arg.trim().to_owned(),
+            "discord-mention" => general.alerts.discord_mention = arg.trim().to_owned(),
+            "discord-test" => return self.test_discord(),
             "sched-start-on" => general.schedule.start_on = arg == "1",
             "sched-stop-on" => general.schedule.stop_on = arg == "1",
             "sched-shutdown" => {
@@ -3637,7 +3770,7 @@ impl QueenbeeApp {
     /// and save them at once; the window shows the saved values at the next
     /// sync. `arg` starts with the reminder's index, then ":" and the value
     /// where there is one: "1"/"0" for the switch and the hours box, the
-    /// typed name or number, or "hour:minute" for the first time. A number
+    /// place in `ReminderTarget::ALL` for where it goes, the typed name or number, or "hour:minute" for the first time. A number
     /// that isn't one (an empty box while typing) is ignored.
     fn reminders_act(&mut self, kind: &str, arg: &str) {
         let now = Moment::now();
@@ -3653,6 +3786,7 @@ impl QueenbeeApp {
                 in_hours: false,
                 since: now.minutes(),
                 on: true,
+                to: ReminderTarget::default(),
             });
             self.save_config();
             return;
@@ -3670,10 +3804,7 @@ impl QueenbeeApp {
         if kind == "rem-test" {
             let reminder = list[index].clone();
             if !self.ring(&reminder, now) {
-                self.set_status(
-                    "Turn on Windows notifications or add a Discord webhook in Alerts first.",
-                    true,
-                );
+                self.set_status("Add a webhook in the Discord tab first.", true);
             }
             return;
         }
@@ -3734,36 +3865,45 @@ impl QueenbeeApp {
                 reminder.since = reminders::today_at(now, hour * 60 + minute).minutes();
             }
             "rem-now" => reminder.since = now.minutes(),
+            "rem-to" => {
+                let Some(to) = value
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| ReminderTarget::ALL.get(i))
+                else {
+                    return;
+                };
+                reminder.to = *to;
+            }
             _ => return,
         }
         self.save_config();
     }
 
-    /// Sends a test alert: a Windows notification when they are on, and a
-    /// Discord message when a webhook is set, whose result shows in the
-    /// corner once Discord answers.
-    fn test_alert(&mut self) {
+    /// Shows a test Windows notification.
+    fn test_notification(&mut self) {
+        self.notifier
+            .notify("Test", "Alerts from Queenbee show up like this.", false);
+        self.set_status("Test notification sent.", false);
+    }
+
+    /// Posts a test message to the Discord webhook, mentioning the account
+    /// the others will; the result shows in the corner once Discord answers.
+    fn test_discord(&mut self) {
         let settings = self.config.general.alerts.clone();
-        if settings.windows {
-            self.notifier
-                .notify("Test", "Alerts from Queenbee show up like this.", false);
-        }
-        if settings.discord_webhook.is_empty() {
+        if !alerts::is_discord_webhook(&settings.discord_webhook) {
             self.set_status(
-                if settings.windows {
-                    "Test notification sent."
+                if settings.discord_webhook.is_empty() {
+                    "Paste a webhook link first."
                 } else {
-                    "Turn on Windows notifications or add a Discord webhook first."
+                    "That link isn't a Discord webhook."
                 },
-                !settings.windows,
+                true,
             );
             return;
         }
-        if !alerts::is_discord_webhook(&settings.discord_webhook) {
-            self.set_status("That link isn't a Discord webhook.", true);
-            return;
-        }
         let url = settings.discord_webhook;
+        let mention = alerts::mention_id(&settings.discord_mention).map(str::to_owned);
         // With a session on, the test shows its picture as the alerts will.
         let pictured = self
             .config
@@ -3771,7 +3911,7 @@ impl QueenbeeApp {
             .iter()
             .find(|bee| self.state(bee).is_on())
             .map(|bee| bee.windows_user.clone());
-        self.run_task("Sending a test alert to Discord".into(), move || {
+        self.run_task("Sending a test message to Discord".into(), move || {
             let picture = pictured.as_deref().and_then(alerts::session_picture);
             let text = match &pictured {
                 Some(user) => format!(
@@ -3785,16 +3925,17 @@ impl QueenbeeApp {
                 text,
                 action: None,
                 tone: AlertTone::Good,
+                mention,
             };
             match alerts::post_discord(&url, &alert, picture.as_deref()) {
                 Ok(()) => TaskResult {
                     effect: Effect::None,
-                    message: "Test alert sent to Discord.".into(),
+                    message: "Test message sent to Discord.".into(),
                     is_error: false,
                 },
                 Err(e) => TaskResult {
                     effect: Effect::None,
-                    message: format!("Discord refused the test alert: {e:#}"),
+                    message: format!("Discord refused the test message: {e:#}"),
                     is_error: true,
                 },
             }
@@ -4294,22 +4435,36 @@ impl QueenbeeApp {
                 .collect(),
         );
         g.set_alert_windows(alert_settings.windows);
+        g.set_alert_discord(alert_settings.discord);
+
+        // ----- Discord -----
         let webhook = &alert_settings.discord_webhook;
-        // The field owns what is being typed: only a different saved value
+        let ready = alerts::is_discord_webhook(webhook);
+        g.set_discord_ready(ready);
+        // The fields own what is being typed: only a different saved value
         // (settings reloaded) replaces it.
-        if g.get_alert_webhook().trim() != webhook.as_str() {
-            g.set_alert_webhook(webhook.as_str().into());
+        if g.get_discord_webhook().trim() != webhook.as_str() {
+            g.set_discord_webhook(webhook.as_str().into());
         }
-        g.set_alert_webhook_note(
+        g.set_discord_webhook_note(
             if webhook.is_empty() {
-                "Optional: alerts in a Discord channel too"
-            } else if alerts::is_discord_webhook(webhook) {
-                "Alerts are posted in that channel"
+                "The channel that gets the messages"
+            } else if ready {
+                "Messages are posted in that channel"
             } else {
                 "That link isn't a Discord webhook"
             }
             .into(),
         );
+        let mention = &alert_settings.discord_mention;
+        if g.get_discord_mention().trim() != mention.as_str() {
+            g.set_discord_mention(mention.as_str().into());
+        }
+        g.set_discord_mention_note(match alerts::mention_id(mention) {
+            Some(id) => format!("Every message pings <@{id}>").into(),
+            None if mention.is_empty() => "Optional: empty pings nobody".into(),
+            None => "That isn't a user ID: it has 17 to 20 digits".into(),
+        });
 
         // ----- Reminders -----
         let now = Moment::now();
@@ -4334,6 +4489,10 @@ impl QueenbeeApp {
                         minute: i32::from(since % 60),
                         on: reminder.on,
                         summary: reminders::summary(reminder, now).into(),
+                        to: ReminderTarget::ALL
+                            .iter()
+                            .position(|to| *to == reminder.to)
+                            .unwrap_or_default() as i32,
                         editing: self.editing_reminder == Some(i),
                     }
                 })
@@ -4806,7 +4965,10 @@ fn clipboard_text() -> Option<String> {
 /// picker opened by a click runs its own message loop and a tick fires
 /// inside it. The skipped tick costs nothing because the next one catches
 /// up, but a click skipped that way is lost.
-pub fn run(startup_launch: bool) -> Result<(), slint::PlatformError> {
+///
+/// `startup_launch`: Windows opened Queenbee at sign-in. `updated`: the setup
+/// opened it again after an update.
+pub fn run(startup_launch: bool, updated: bool) -> Result<(), slint::PlatformError> {
     // Debug builds: `QUEENBEE_SNAPSHOT=C:\…\page.png` draws the window
     // off-screen (software renderer, no real window) into that file and
     // exits, for previews.
@@ -4818,6 +4980,11 @@ pub fn run(startup_launch: bool) -> Result<(), slint::PlatformError> {
     {
         let mut app = app.borrow_mut();
         app.startup_launch = startup_launch;
+        if updated {
+            // The sessions went on, and the ones you turned off stay off.
+            app.open_start_pending = false;
+            app.set_status(format!("Updated to Queenbee {}.", update::VERSION), false);
+        }
         // The icon's window now, so a second Queenbee finds this one. A
         // debug preview drawn off-screen puts no icon next to the clock.
         let preview = cfg!(debug_assertions) && std::env::var_os("QUEENBEE_SNAPSHOT").is_some();

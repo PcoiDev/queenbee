@@ -204,13 +204,71 @@ pub fn write_plan(bee: &Bee) -> anyhow::Result<()> {
 }
 
 /// Copies the running Queenbee into `bin\` so the bee sessions run the same
-/// version as their agent; `main` calls it at every start of the window. A
-/// copy in use by a running agent is skipped (see `copy_if_changed`), so the
-/// bees get the new version once their sessions are closed and Queenbee
-/// starts again.
+/// version as their agent; `main` calls it at every start of the window. The
+/// agents running the previous copy notice it and give their place to the
+/// new one (`handover.rs`), so no session has to be restarted.
 pub fn install_agent() -> anyhow::Result<()> {
     let current = std::env::current_exe()?;
-    copy_if_changed(&current, &agent_exe())
+    replace_program(&current, &agent_exe())
+}
+
+/// Puts `source` in place of the program `target`, even while it runs:
+/// Windows refuses to write or delete a running program's file, but lets it
+/// be renamed. The old file then waits under another name
+/// (`queenbee-old-….exe`) and a later call deletes it, once nothing runs it.
+/// Nothing is done when `target` is already that file.
+///
+/// The new file is complete before it takes the name, and an error puts the
+/// old one back, so `target` is always a program that can be started.
+fn replace_program(source: &Path, target: &Path) -> anyhow::Result<()> {
+    let dir = target.parent().context("the program has no folder")?;
+    let name = target.file_stem().unwrap_or_default().to_string_lossy();
+    let old_start = format!("{name}-old-");
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(old_start.as_str())
+        {
+            // Still running somewhere: the next call deletes it.
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    if same_file(source, target) {
+        return Ok(());
+    }
+    let failed = || format!("cannot replace {}", target.display());
+    std::fs::create_dir_all(dir).with_context(failed)?;
+    let new = target.with_extension("new");
+    std::fs::copy(source, &new).with_context(failed)?;
+    if !target.exists() {
+        return std::fs::rename(&new, target).with_context(failed);
+    }
+    let old = dir.join(format!("{old_start}{}.exe", now_ms()));
+    std::fs::rename(target, &old).with_context(failed)?;
+    if let Err(e) = std::fs::rename(&new, target) {
+        let _ = std::fs::rename(&old, target);
+        return Err(e).with_context(failed);
+    }
+    let _ = std::fs::remove_file(&old);
+    Ok(())
+}
+
+/// Milliseconds since 1970, to give the files put aside different names.
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis())
+}
+
+/// Reports whether `target` has `source`'s size and is at least as recent:
+/// nothing to copy then. `false` when either can't be read.
+fn same_file(source: &Path, target: &Path) -> bool {
+    let same = || -> Option<bool> {
+        let (a, b) = (source.metadata().ok()?, target.metadata().ok()?);
+        Some(a.len() == b.len() && a.modified().ok()? <= b.modified().ok()?)
+    };
+    same() == Some(true)
 }
 
 /// Gives the bot account and you "modify" rights on `dir` and everything
@@ -512,7 +570,7 @@ mod rights {
 /// Copies a file unless the target already has the same size and is at
 /// least as recent, creating the target's folder if needed.
 ///
-/// A target that exists but is in use (a running agent or macro) is left as
+/// A target that exists but is in use (a running macro) is left as
 /// it is and the call succeeds: the copy happens at a later call, once the
 /// program has closed.
 ///
@@ -521,11 +579,7 @@ mod rights {
 /// folder lets you delete inside it, and the new copy is yours with the
 /// folder's rights. Any other copy error is returned.
 pub fn copy_if_changed(source: &Path, target: &Path) -> anyhow::Result<()> {
-    let same = |a: &Path, b: &Path| -> Option<bool> {
-        let (a, b) = (a.metadata().ok()?, b.metadata().ok()?);
-        Some(a.len() == b.len() && a.modified().ok()? <= b.modified().ok()?)
-    };
-    if same(source, target) == Some(true) {
+    if same_file(source, target) {
         return Ok(());
     }
     if let Some(dir) = target.parent() {
@@ -650,16 +704,36 @@ pub fn send_command(user: &str, command: AgentCommand) -> anyhow::Result<()> {
         .with_context(|| format!("cannot send the order to {user}"))
 }
 
+/// Reads the order the bee's agent has not taken yet, if any, and leaves it
+/// there.
+pub fn pending_command(user: &str) -> Option<AgentCommand> {
+    AgentCommand::parse(&std::fs::read_to_string(command_path(user)).ok()?)
+}
+
+/// Takes back the order the bee's agent has not taken yet, if any.
+pub fn clear_command(user: &str) {
+    let _ = std::fs::remove_file(command_path(user));
+}
+
 /// Takes the pending order, if any, on the agent's side, and deletes the
-/// file so the order runs once. Text that is not an order (unknown, or a
-/// file caught empty while Queenbee writes it) is deleted and ignored.
+/// file so the order runs once. Text that is not an order is deleted and
+/// ignored.
 pub fn take_command(user: &str) -> Option<AgentCommand> {
-    let path = command_path(user);
-    let text = std::fs::read_to_string(&path).ok()?;
+    take_command_from(&command_path(user))
+}
+
+/// Does `take_command` on the order file at `path`.
+fn take_command_from(path: &Path) -> Option<AgentCommand> {
+    let text = std::fs::read_to_string(path).ok()?;
+    // Caught empty while Queenbee writes it: deleting it now would lose the
+    // order, so it is read at the next check.
+    if text.is_empty() {
+        return None;
+    }
     // When the file can't be deleted, the same order is taken again at the
     // next check. The agent has nowhere to report the error, and the bee's
     // own folder is writable by the bee, so it is ignored.
-    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path);
     AgentCommand::parse(&text)
 }
 
@@ -800,6 +874,60 @@ mod tests {
             assert_eq!(AgentCommand::parse(command.as_str()), Some(command));
         }
         assert_eq!(AgentCommand::parse("format c:"), None);
+    }
+
+    /// A program is replaced while it runs: the running one goes on, its
+    /// name holds the new file, and the old file is deleted by a later call
+    /// once it ended. This is what lets an update reach open sessions.
+    #[test]
+    fn a_running_program_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("queenbee-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let target = dir.join("queenbee.exe");
+        std::fs::copy(system.join("ping.exe"), &target).unwrap();
+        let mut running = Command::new(&target)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let source = system.join("whoami.exe");
+        replace_program(&source, &target).unwrap();
+        assert!(running.try_wait().unwrap().is_none(), "it still runs");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            std::fs::read(&source).unwrap()
+        );
+        let files = || std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(files(), 2, "the old file waits");
+
+        running.kill().unwrap();
+        running.wait().unwrap();
+        // Windows may hold the file a moment after the program ended.
+        for _ in 0..50 {
+            replace_program(&source, &target).unwrap();
+            if files() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(files(), 1, "the old file is gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An order is taken once, and a file caught empty while Queenbee writes
+    /// it is left for the next check: deleting it lost the order.
+    #[test]
+    fn an_order_being_written_is_not_lost() {
+        let path = std::env::temp_dir().join(format!("queenbee-order-{}", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(take_command_from(&path), None);
+        assert!(path.exists());
+        std::fs::write(&path, AgentCommand::SignOut.as_str()).unwrap();
+        assert_eq!(take_command_from(&path), Some(AgentCommand::SignOut));
+        assert_eq!(take_command_from(&path), None);
+        assert!(!path.exists());
     }
 
     /// Checks that a bee's folder uses its account name in lowercase under

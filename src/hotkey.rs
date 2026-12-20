@@ -7,15 +7,23 @@
 //! Revolution writes "F1" or "Ctrl+Shift+F1", and AutoHotkey uses its
 //! short form, where "^", "!", "+" and "#" in front of the key stand for
 //! Ctrl, Alt, Shift and Windows ("^F1"). `parse` reads both into a `Hotkey`,
-//! and `press` types it with `SendInput`: modifiers down, key down and up,
-//! modifiers up. Only function keys, letters and digits are understood,
-//! which covers the keys the macros offer for Start.
+//! and `press` types it with `SendInput`: modifiers down, key down, a short
+//! hold, key up, modifiers up. Only function keys, letters and digits are
+//! understood, which covers the keys the macros offer for Start.
+
+use std::time::Duration;
 
 use anyhow::bail;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_F1, VK_LWIN, VK_MENU, VK_SHIFT,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+    MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_F1, VK_LWIN, VK_MENU,
+    VK_SHIFT,
 };
+
+/// How long `press` holds the key down. A program that looks at the keyboard
+/// from time to time, instead of being told of each key, misses a key
+/// released at once.
+const HOLD: Duration = Duration::from_millis(80);
 
 /// Hotkey is one key with the modifiers held while it is pressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +94,10 @@ fn virtual_key(name: &str) -> Option<VIRTUAL_KEY> {
     }
 }
 
-/// press types `hotkey` into this session, as if it came from the keyboard.
+/// press types `hotkey` into this session, as if it came from the keyboard,
+/// and blocks for `HOLD`. Success only means Windows took the keys, not that
+/// the macro saw them: the agent checks the macro's log for that.
+///
 /// It fails when Windows refuses part of the input, which happens when the
 /// session has no keyboard input right now (locked, or no window shows it
 /// and Windows stopped its input); the agent then tries again later.
@@ -96,27 +107,31 @@ pub fn press(hotkey: &Hotkey) -> anyhow::Result<()> {
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: key,
+                // SAFETY: plain call.
+                wScan: unsafe { MapVirtualKeyW(u32::from(key.0), MAPVK_VK_TO_VSC) } as u16,
                 dwFlags: flags,
                 ..Default::default()
             },
         },
     };
-    let mut inputs: Vec<INPUT> = Vec::new();
-    for &modifier in &hotkey.modifiers {
-        inputs.push(event(modifier, KEYBD_EVENT_FLAGS(0)));
-    }
-    inputs.push(event(hotkey.key, KEYBD_EVENT_FLAGS(0)));
-    inputs.push(event(hotkey.key, KEYEVENTF_KEYUP));
-    for &modifier in hotkey.modifiers.iter().rev() {
-        inputs.push(event(modifier, KEYEVENTF_KEYUP));
-    }
-    // SAFETY: `inputs` is a valid array of INPUT structures of the size given.
-    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-    if sent as usize != inputs.len() {
-        bail!(
-            "Windows refused the key ({sent} of {} events sent)",
-            inputs.len()
-        );
+    let keys = || hotkey.modifiers.iter().chain([&hotkey.key]);
+    let down: Vec<INPUT> = keys()
+        .map(|&key| event(key, KEYBD_EVENT_FLAGS(0)))
+        .collect();
+    let up: Vec<INPUT> = keys()
+        .rev()
+        .map(|&key| event(key, KEYEVENTF_KEYUP))
+        .collect();
+    // SAFETY: each is a valid array of INPUT structures of the size given.
+    let send = |inputs: &[INPUT]| unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    let mut sent = send(&down);
+    std::thread::sleep(HOLD);
+    // Released even if part of the press was refused: a modifier left down
+    // would change every key after it.
+    sent += send(&up);
+    let expected = down.len() + up.len();
+    if sent as usize != expected {
+        bail!("Windows refused the key ({sent} of {expected} events sent)");
     }
     Ok(())
 }

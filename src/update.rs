@@ -3,7 +3,9 @@
 //! background thread (`check`), and shows the answer in Settings > General.
 //! Install downloads the setup (`download`), checks it against the SHA-256
 //! fingerprint GitHub computed for it, starts it and closes Queenbee: the
-//! setup replaces queenbee.exe and keeps the sessions and settings.
+//! setup replaces queenbee.exe, opens the new one (`ARG`) and keeps the
+//! settings. The sessions go on meanwhile, and their agents then give their
+//! place to the new version's (`handover.rs`).
 //!
 //! The running version is `VERSION`: the release tag that the release
 //! workflow passes as `QUEENBEE_VERSION` when it builds, or Cargo.toml's
@@ -21,6 +23,10 @@ pub const VERSION: &str = match option_env!("QUEENBEE_VERSION") {
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),
 };
+
+/// ARG tells Queenbee that the setup opens it after an update
+/// (`installer/queenbee.iss`).
+pub const ARG: &str = "--updated";
 
 /// How often Queenbee asks GitHub again while it stays open.
 pub const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);

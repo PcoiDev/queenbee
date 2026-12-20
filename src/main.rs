@@ -23,6 +23,7 @@
 //! - `admin`       : Windows accounts (create, rename, delete) and other
 //!   tasks that need admin rights
 //! - `agent`       : the in-session macro starter
+//! - `handover`    : an agent giving its session to a newer one
 //! - `jobs`        : process groups with a memory limit (macro + Roblox)
 //! - `sessions`    : which bee sessions are open
 //! - `light`       : keeps a bee session down to Roblox and its macro
@@ -51,6 +52,7 @@ mod alerts;
 mod app;
 mod config;
 mod credentials;
+mod handover;
 mod hotkey;
 mod jobs;
 mod light;
@@ -84,7 +86,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--agent") => {
-            if let Err(e) = agent::run() {
+            if let Err(e) = agent::run(&args[1..]) {
                 eprintln!("agent: {e:#}");
             }
             return Ok(());
@@ -115,7 +117,8 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     // A fixed-size window (720 x 520, see `ui/app.slint`).
-    app::run(args.first().is_some_and(|arg| arg == startup::ARG))
+    let opened_by = |arg: &str| args.first().is_some_and(|first| first == arg);
+    app::run(opened_by(startup::ARG), opened_by(update::ARG))
 }
 
 /// WINDOW_MUTEX is held by the Queenbee window for as long as it runs.
@@ -202,9 +205,8 @@ fn prepare_this_pc() {
         "RemoteDesktop_SuppressWhenMinimized",
         2,
     );
-    // Keep the agent copy (started in the bee sessions) up to date. A copy
-    // that fails because a running agent holds the file is skipped quietly
-    // by `copy_if_changed`; the next start tries again.
+    // Keep the agent copy (started in the bee sessions) up to date: the
+    // agents already running hand their session over to it.
     if let Err(e) = shared::install_agent() {
         eprintln!("cannot update the agent: {e:#}");
     }

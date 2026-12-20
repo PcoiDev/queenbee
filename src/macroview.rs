@@ -16,7 +16,8 @@
 //!    event per line (`send`); the agent takes the file every 10 ms (`take`)
 //!    and posts the events as window messages to the window under the
 //!    pointer inside the one shown. Never SendInput, never the real cursor,
-//!    never the focus.
+//!    never the focus (only `bring_to_front`, which is not part of the view,
+//!    takes it, to start the macro).
 //!
 //! Revolution opens more than its main window: dialogs (AI Studio's Import),
 //! Explorer folders (AI Studio's Folder), and in a browser its account's
@@ -66,19 +67,21 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, IsWindowEnabled, MAPVK_VK_TO_VSC, MapVirtualKeyW,
+    GetDoubleClickTime, INPUT, INPUT_MOUSE, IsWindowEnabled, MAPVK_VK_TO_VSC, MapVirtualKeyW,
+    SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
     EnumChildWindows, EnumWindows, GCL_STYLE, GWL_EXSTYLE, GetClassLongPtrW, GetClassNameW,
-    GetClientRect, GetSystemMetrics, GetWindowLongW, GetWindowPlacement, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, IsIconic, IsWindow, IsWindowVisible,
-    PW_RENDERFULLCONTENT, PostMessageW, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowPlacement,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, IsIconic, IsWindow,
+    IsWindowVisible, PW_RENDERFULLCONTENT, PostMessageW, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
+    WINDOWPLACEMENT, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 use windows::core::BOOL;
 
@@ -476,6 +479,48 @@ fn take_from(path: &Path) -> Vec<(u64, Input)> {
 /// session, for the agent's status.
 pub fn window_open() -> bool {
     !find_windows().is_empty()
+}
+
+/// bring_to_front puts Revolution's window in front in this session, so the
+/// Start key the agent presses next reaches it: Revolution misses the key
+/// when another window took the focus after it loaded. It returns whether a
+/// window of Revolution is in front at the end, after waiting a moment for
+/// it; without any window it returns `false` at once.
+///
+/// Windows lets a program change the front window only if it made the last
+/// input, so an empty mouse move (it moves nothing) is sent first. The view
+/// itself never does any of this (see the top of this file): the agent calls
+/// it only while the macro stands idle, when nobody plays in the session.
+pub fn bring_to_front() -> bool {
+    let (own, _) = jobs::family_here(revolution::EXE_NAME, &HIDDEN_HELPERS, &BROWSERS);
+    let is_own = |window: HWND| {
+        let mut pid = 0;
+        // SAFETY: plain call with a valid out-pointer; a null window gives 0.
+        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        own.contains(&pid)
+    };
+    // SAFETY: plain call.
+    let in_front = || is_own(unsafe { GetForegroundWindow() });
+    if in_front() {
+        return true;
+    }
+    let Some((window, _)) = find_windows().into_iter().find(|(w, _)| is_own(*w)) else {
+        return false;
+    };
+    let nothing = INPUT {
+        r#type: INPUT_MOUSE,
+        ..Default::default()
+    };
+    // SAFETY: plain calls on a window handle and a valid INPUT structure.
+    unsafe {
+        if IsIconic(window).as_bool() {
+            let _ = ShowWindowAsync(window, SW_RESTORE);
+        }
+        SendInput(&[nothing], size_of::<INPUT>() as i32);
+        let _ = SetForegroundWindow(window);
+    }
+    wait_until(in_front);
+    in_front()
 }
 
 /// serve is the agent's view thread: it never returns. While Queenbee

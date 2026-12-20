@@ -32,7 +32,9 @@
 use std::path::Path;
 
 use anyhow::Context;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -78,6 +80,20 @@ impl BeeJob {
         let mut bee_job = Self { job, limit_mb: 0 };
         bee_job.set_limit(0)?;
         Ok(bee_job)
+    }
+
+    /// Takes over the job another agent shared with `share`, with its
+    /// programs and its limit (`handover.rs`). Fails when `number` is not a
+    /// job's handle in this process.
+    pub fn from_shared(number: usize) -> anyhow::Result<Self> {
+        let (job, limit_mb) = shared_job(number)?;
+        Ok(Self { job, limit_mb })
+    }
+
+    /// Lets the programs this process starts with inherited handles use this
+    /// job (`on`), or not any more, and returns its handle's number.
+    pub fn share(&self, on: bool) -> anyhow::Result<usize> {
+        share_handle(self.job, on)
     }
 
     /// Returns the memory limit currently applied, in MB (0 = no limit).
@@ -258,11 +274,30 @@ pub struct MacroJob {
 }
 
 impl MacroJob {
+    /// Does `BeeJob::from_shared` for the macro's job.
+    pub fn from_shared(number: usize) -> anyhow::Result<Self> {
+        let (job, _) = shared_job(number)?;
+        Ok(Self { job })
+    }
+
+    /// Does `BeeJob::share` for the macro's job.
+    pub fn share(&self, on: bool) -> anyhow::Result<usize> {
+        share_handle(self.job, on)
+    }
+
     /// The macro itself is still running. Roblox doesn't count: if the macro
     /// crashed but left Roblox open, the macro must still be restarted.
+    ///
+    /// When Windows can't list the PC's programs for a moment, anything left
+    /// in the job counts as the macro: taken for a crash, that moment would
+    /// open a second macro next to the first.
     pub fn is_running(&self) -> bool {
         let ids = job_process_ids(self.job);
-        processes()
+        let processes = processes();
+        if processes.is_empty() {
+            return !ids.is_empty();
+        }
+        processes
             .iter()
             .any(|p| ids.contains(&p.pid) && !p.name.to_lowercase().starts_with("roblox"))
     }
@@ -282,6 +317,52 @@ impl Drop for MacroJob {
         // SAFETY: created by CreateJobObjectW, closed once.
         let _ = unsafe { CloseHandle(self.job) };
     }
+}
+
+/// Makes `job` inheritable or not, and returns its number, which is the same
+/// in a process that inherits it.
+fn share_handle(job: HANDLE, on: bool) -> anyhow::Result<usize> {
+    let flags = if on {
+        HANDLE_FLAG_INHERIT
+    } else {
+        HANDLE_FLAGS(0)
+    };
+    // SAFETY: plain call on a handle this process owns.
+    unsafe { SetHandleInformation(job, HANDLE_FLAG_INHERIT.0, flags) }
+        .context("cannot share the job")?;
+    Ok(job.0 as usize)
+}
+
+/// Returns the inherited job handle `number` and its memory limit in MB,
+/// after checking that it is a job. The programs this process starts don't
+/// inherit it in turn.
+fn shared_job(number: usize) -> anyhow::Result<(HANDLE, u32)> {
+    let job = HANDLE(number as *mut _);
+    // SAFETY: zero is a valid structure, and its real size is passed; a wrong
+    // handle only makes the call fail.
+    let info = unsafe {
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        QueryInformationJobObject(
+            Some(job),
+            JobObjectExtendedLimitInformation,
+            (&mut info as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            None,
+        )
+        .context("no job was handed over")?;
+        info
+    };
+    share_handle(job, false)?;
+    let limited = info
+        .BasicLimitInformation
+        .LimitFlags
+        .contains(JOB_OBJECT_LIMIT_JOB_MEMORY);
+    let limit_mb = if limited {
+        (info.JobMemoryLimit as u64 / MB) as u32
+    } else {
+        0
+    };
+    Ok((job, limit_mb))
 }
 
 /// Starts `command_line` suspended, puts it in `jobs` (in that order), then

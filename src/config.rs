@@ -115,7 +115,7 @@ pub struct General {
 /// Reminder is one notification that comes back every `every` minutes,
 /// counted from `since` (a boost to use, Puffshrooms, a Mondo Chick):
 /// it rings at `since`, `since + every`, `since + 2 × every`… and goes where
-/// the alerts go. `reminders.rs` decides when.
+/// `to` says. `reminders.rs` decides when.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reminder {
@@ -131,6 +131,44 @@ pub struct Reminder {
     /// Rings; off keeps it in the list, silent.
     #[serde(default = "default_true")]
     pub on: bool,
+    /// Where it shows up.
+    #[serde(default, skip_serializing_if = "ReminderTarget::is_default")]
+    pub to: ReminderTarget,
+}
+
+/// ReminderTarget is where a reminder shows up, written in lowercase in the
+/// TOML file. It doesn't depend on where the alerts go, but Discord needs
+/// the webhook of Settings > Discord.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReminderTarget {
+    /// A Windows notification only.
+    Windows,
+    /// A Discord message only.
+    Discord,
+    /// Both.
+    #[default]
+    Both,
+}
+
+impl ReminderTarget {
+    /// Every choice, in the order of the window's buttons.
+    pub const ALL: [Self; 3] = [Self::Windows, Self::Discord, Self::Both];
+
+    /// Reports whether this is `Both`, so serde can leave it out of the file.
+    fn is_default(&self) -> bool {
+        *self == Self::Both
+    }
+
+    /// Reports whether the reminder shows a Windows notification.
+    pub fn windows(self) -> bool {
+        self != Self::Discord
+    }
+
+    /// Reports whether the reminder is posted to Discord.
+    pub fn discord(self) -> bool {
+        self != Self::Windows
+    }
 }
 
 /// AlertSettings says which alerts `alerts.rs` sends and where. Each alert
@@ -143,9 +181,17 @@ pub struct AlertSettings {
     /// Show alerts as Windows notifications.
     #[serde(default = "default_true")]
     pub windows: bool,
-    /// Discord webhook URL that also receives them ("" = none).
+    /// Post alerts to Discord too, once there is a webhook.
+    #[serde(default = "default_true", skip_serializing_if = "Clone::clone")]
+    pub discord: bool,
+    /// Discord webhook URL of Settings > Discord, used by the alerts and the
+    /// reminders ("" = none).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub discord_webhook: String,
+    /// The Discord account every message mentions, as typed ("" = nobody);
+    /// `alerts::mention_id` reads the user ID in it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub discord_mention: String,
     /// Alerts turned on or off by you, by key; the others use their default.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub choices: BTreeMap<String, bool>,
@@ -157,11 +203,13 @@ pub struct AlertSettings {
 }
 
 impl Default for AlertSettings {
-    /// Windows notifications on, no Discord, every alert at its default.
+    /// Windows notifications on, no webhook, every alert at its default.
     fn default() -> Self {
         Self {
             windows: true,
+            discord: true,
             discord_webhook: String::new(),
+            discord_mention: String::new(),
             choices: BTreeMap::new(),
             fixes: BTreeMap::new(),
         }
@@ -620,6 +668,28 @@ mod tests {
         let text = toml::to_string(&config).unwrap();
         assert!(!text.contains("natro") && !text.contains("macro = \"")); // start_macro is fine
         assert!(text.contains("revolution_exe"));
+    }
+
+    /// A reminder written before `to` existed goes to both places, as it
+    /// did, and a chosen place survives the file.
+    #[test]
+    fn reminders_keep_where_they_go() {
+        let mut config = Config::from_toml(
+            r#"
+            [[general.reminders]]
+            name = "Boost"
+            every = 15
+            since = 0
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.general.reminders[0].to, ReminderTarget::Both);
+        assert!(!toml::to_string(&config).unwrap().contains("to = "));
+        config.general.reminders[0].to = ReminderTarget::Discord;
+        let text = toml::to_string(&config).unwrap();
+        assert!(text.contains("to = \"discord\""));
+        let loaded = Config::from_toml(&text).unwrap();
+        assert_eq!(loaded.general.reminders[0].to, ReminderTarget::Discord);
     }
 
     /// Adds two bees with the "next free" helpers, saves them to a temporary

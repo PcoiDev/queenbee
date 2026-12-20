@@ -96,6 +96,7 @@ export struct ReminderRow {
     minute: int, // minute of its first ring, 0-59
     on: bool, // it rings
     summary: string, // "Every 15 min from 14:05 · next at 14:35, in 12 min"
+    to: int, // where it goes: 0 Windows, 1 Discord, 2 both
     editing: bool, // its card is open
 }
 
@@ -111,8 +112,8 @@ export global App {
     // screen while it is 3.
     in-out property <int> bee-section;
     // system-section is the System section shown (0 General, 1 Alerts, 2
-    // Reminders, 3 Schedule, 4 Remote Desktop, 5 Folders). Rust sets 5 when the "Choose"
-    // button of the macro bar opens the Settings tab.
+    // Discord, 3 Reminders, 4 Schedule, 5 Remote Desktop, 6 Folders). Rust sets 6
+    // when the "Choose" button of the macro bar opens the Settings tab.
     in-out property <int> system-section;
     in property <[BeeRow]> bees; // rows of the Hive list
     in property <[string]> bee-names; // names for the bee picker
@@ -267,10 +268,17 @@ export global App {
     // in the order of alerts::Kind::ALL; act("alert", "index:1") turns one on.
     in property <[AlertRow]> alert-rows;
     in property <bool> alert-windows; // alerts shown as Windows notifications
-    // alert-webhook is the Discord webhook link as typed; every edit is sent
-    // with act("alert-webhook") and saved, so Rust writes back the same text.
-    in-out property <string> alert-webhook;
-    in property <string> alert-webhook-note; // what the link field says under its title
+    in property <bool> alert-discord; // alerts posted to Discord too
+
+    // ----- Discord (Settings > Discord) -----
+    // discord-webhook and discord-mention are the fields as typed; every edit
+    // is sent with act("discord-webhook") or act("discord-mention") and saved,
+    // so Rust writes back the same text.
+    in-out property <string> discord-webhook;
+    in property <string> discord-webhook-note; // what the link field says under its title
+    in-out property <string> discord-mention; // ID of the account to ping
+    in property <string> discord-mention-note; // what that field says under its title
+    in property <bool> discord-ready; // the link is a webhook: messages can be sent
 
     // ----- Reminders (Settings > Reminders) -----
     in property <[ReminderRow]> reminder-rows; // every reminder, in their order
@@ -1267,9 +1275,9 @@ component DayChips {
     }
 }
 
-// ReminderEditor is an open ReminderCard, on three lines: its name with its
+// ReminderEditor is an open ReminderCard, on four lines: its name with its
 // switch, delete button and the check mark that closes it; how often and
-// from when; then when it rings next. Every change is sent to Rust at once
+// from when; where it goes; then when it rings next. Every change is sent to Rust at once
 // with act("rem-…", "index:value"), which saves it. The boxes start from
 // the saved values and then keep what is typed.
 component ReminderEditor {
@@ -1372,6 +1380,28 @@ component ReminderEditor {
             Rectangle { horizontal-stretch: 1; }
         }
         HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: "Notify on";
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                alignment: center;
+                Segmented {
+                    items: ["Windows", "Discord", "Both"];
+                    current: root.reminder.to;
+                    picked(i) => { App.act("rem-to", root.index + ":" + i); }
+                }
+            }
+            // Discord is picked but has no webhook yet.
+            if root.reminder.to != 0 && !App.discord-ready: LinkButton {
+                text: "Set up Discord";
+                clicked => { App.system-section = 2; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
             spacing: 8px;
             Note {
                 text: root.reminder.summary;
@@ -1419,7 +1449,8 @@ component ReminderCard inherits Rectangle {
                     overflow: elide;
                 }
                 Note {
-                    text: root.reminder.summary;
+                    text: root.reminder.summary + " · " + (root.reminder.to == 0 ? "Windows" : root.reminder.to == 1 ? "Discord" : "Windows + Discord");
+                    overflow: elide;
                 }
             }
             LinkButton {
@@ -1449,8 +1480,8 @@ component ReminderCard inherits Rectangle {
     }
 }
 
-// SystemPage is the Settings tab: Queenbee's own settings in six sections
-// (General, Alerts, Reminders, Schedule, Remote Desktop, Folders). Folders
+// SystemPage is the Settings tab: Queenbee's own settings in seven sections
+// (General, Alerts, Discord, Reminders, Schedule, Remote Desktop, Folders). Folders
 // also holds where RevolutionMacro.exe is.
 component SystemPage {
     VerticalLayout {
@@ -1459,7 +1490,7 @@ component SystemPage {
             height: 36px;
             alignment: start;
             SelectorBar {
-                items: ["General", "Alerts", "Reminders", "Schedule", "Remote Desktop", "Folders"];
+                items: ["General", "Alerts", "Discord", "Reminders", "Schedule", "Remote Desktop", "Folders"];
                 current <=> App.system-section;
             }
         }
@@ -1480,7 +1511,7 @@ component SystemPage {
                     SettingCard {
                         title: "Version " + App.app-version;
                         description: App.update-text;
-                        more: "Queenbee looks for a newer version on GitHub when it opens and every 6 hours. Install downloads the setup, checks it, closes Queenbee and opens the new one; the sessions and settings stay.";
+                        more: "Queenbee looks for a newer version on GitHub when it opens and every 6 hours. Install downloads the setup, checks it, closes Queenbee and opens the new one. Your sessions and macros keep running and switch to the new version by themselves.";
                         if App.update-available: LinkButton {
                             text: "What's new";
                             clicked => { App.act("update-notes", ""); }
@@ -1614,6 +1645,10 @@ component SystemPage {
                     SettingCard {
                         title: "Windows notifications";
                         description: "Shown in the corner of your screen";
+                        LinkButton {
+                            text: "Test";
+                            clicked => { App.act("alert-test", ""); }
+                        }
                         ToggleSwitch {
                             on: App.alert-windows;
                             toggled(on) => { App.act("alert-windows", on ? "1" : "0"); }
@@ -1621,17 +1656,15 @@ component SystemPage {
                     }
                     SettingCard {
                         title: "Discord";
-                        description: App.alert-webhook-note;
-                        more: "In Discord: Edit channel > Integrations > Webhooks > New Webhook > Copy Webhook URL. The alerts are posted in that channel, on your phone too.";
-                        LineEdit {
-                            width: 230px;
-                            placeholder-text: "Webhook link";
-                            text <=> App.alert-webhook;
-                            edited(text) => { App.act("alert-webhook", text); }
+                        description: App.discord-ready ? "Posted in your channel, on your phone too" : "Needs a webhook, in the Discord tab";
+                        if !App.discord-ready: LinkButton {
+                            text: "Set up";
+                            clicked => { App.system-section = 2; }
                         }
-                        Btn {
-                            text: "Test";
-                            clicked => { App.act("alert-test", ""); }
+                        ToggleSwitch {
+                            on: App.alert-discord && App.discord-ready;
+                            enabled: App.discord-ready;
+                            toggled(on) => { App.act("alert-discord", on ? "1" : "0"); }
                         }
                     }
                     SectionHeader {
@@ -1658,16 +1691,52 @@ component SystemPage {
                         }
                     }
                 }
+                // Discord: where the messages go and who they ping, for the
+                // alerts and the reminders alike.
+                if App.system-section == 2: VerticalLayout {
+                    spacing: 3px;
+                    SettingCard {
+                        title: "Webhook link";
+                        description: App.discord-webhook-note;
+                        more: "In Discord: Edit channel > Integrations > Webhooks > New Webhook > Copy Webhook URL. The alerts and the reminders are posted in that channel, on your phone too.";
+                        LineEdit {
+                            width: 270px;
+                            placeholder-text: "https://discord.com/api/webhooks/…";
+                            text <=> App.discord-webhook;
+                            edited(text) => { App.act("discord-webhook", text); }
+                        }
+                    }
+                    SettingCard {
+                        title: "Account to mention";
+                        description: App.discord-mention-note;
+                        more: "The messages start with a mention of this account, so it gets a ping. To find its ID, turn on Settings > Advanced > Developer Mode in Discord, then right-click the account > Copy User ID.";
+                        LineEdit {
+                            width: 270px;
+                            placeholder-text: "User ID";
+                            text <=> App.discord-mention;
+                            edited(text) => { App.act("discord-mention", text); }
+                        }
+                    }
+                    SettingCard {
+                        title: "Test message";
+                        description: "Posts a message as the alerts and reminders will";
+                        Btn {
+                            text: "Send a test";
+                            enabled: App.discord-ready;
+                            clicked => { App.act("discord-test", ""); }
+                        }
+                    }
+                }
                 // Reminders: the buttons that add one, centered on top, then
                 // every reminder as a roomy card.
-                if App.system-section == 2: VerticalLayout {
+                if App.system-section == 3: VerticalLayout {
                     spacing: 10px;
                     padding-top: 6px;
                     padding-bottom: 10px;
                     Note {
                         text: App.reminder-rows.length == 0
-                            ? "No reminders yet. They come back every so often (a boost, Puffshrooms, the Mondo Chick…) and go where the alerts go."
-                            : "Each one goes where the alerts go: Windows notifications and Discord (Settings > Alerts).";
+                            ? "No reminders yet. They come back every so often: a boost, Puffshrooms, the Mondo Chick…"
+                            : "Each one shows up on Windows, on Discord or on both: click its pencil to choose.";
                         wrap: word-wrap;
                         horizontal-alignment: center;
                     }
@@ -1706,7 +1775,7 @@ component SystemPage {
                         index: i;
                     }
                 }
-                if App.system-section == 3: VerticalLayout {
+                if App.system-section == 4: VerticalLayout {
                     spacing: 3px;
                     // Without it, a PC that restarts during a run stays idle
                     // until the next start time.
@@ -1794,7 +1863,7 @@ component SystemPage {
                         }
                     }
                 }
-                if App.system-section == 4: VerticalLayout {
+                if App.system-section == 5: VerticalLayout {
                     spacing: 3px;
                     SettingCard {
                         title: "Show session windows in the taskbar";
@@ -1862,7 +1931,7 @@ component SystemPage {
                         }
                     }
                 }
-                if App.system-section == 5: VerticalLayout {
+                if App.system-section == 6: VerticalLayout {
                     spacing: 3px;
                     SettingCard {
                         title: "Revolution Macro";
@@ -2261,7 +2330,7 @@ component UpdateDialog inherits DialogFrame {
     cancel => { App.dialog-cancel("update"); }
 
     Text {
-        text: App.update-text + ". Your sessions and settings are kept.";
+        text: App.update-text + ". Your sessions and macros keep running, and your settings are kept.";
         color: Theme.text;
         wrap: word-wrap;
     }

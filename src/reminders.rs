@@ -3,14 +3,14 @@
 //! (`since`) and then every `every` minutes, forever, like a boost to use
 //! every 15 minutes or a Mondo Chick every hour from 14:00. `app.rs` asks
 //! `rings` at every tick which ones fell since its previous look, and sends
-//! them where the alerts go.
+//! them where each one says (`config::ReminderTarget`).
 //!
 //! Times are `schedule::Moment` minutes, local time, so they follow the same
 //! rules as the schedule: a look that comes late (a busy or sleeping PC)
 //! still rings for the last `CATCH_UP` minutes, and older rings are dropped
 //! instead of piling up.
 
-use crate::config::Reminder;
+use crate::config::{Reminder, ReminderTarget};
 use crate::schedule::{self, Moment};
 
 /// CATCH_UP is how many minutes back a late look still rings.
@@ -56,6 +56,7 @@ pub fn from_preset(preset: &Preset, now: Moment) -> Reminder {
         in_hours: preset.in_hours,
         since: today_at(now, preset.at_minute).minutes(),
         on: true,
+        to: ReminderTarget::default(),
     }
 }
 
@@ -158,6 +159,7 @@ mod tests {
             in_hours: false,
             since: at(14 * 60 + 5).minutes(),
             on: true,
+            to: ReminderTarget::default(),
         }
     }
 

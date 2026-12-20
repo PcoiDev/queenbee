@@ -16,7 +16,9 @@
 //! 10. in low RAM mode, sets Roblox to its lowest graphics and makes the
 //!     bee's programs give back unused memory every minute (`lowram.rs`);
 //! 11. shows Queenbee its Revolution Macro window and passes it your clicks
-//!     and keys, on a thread of its own (`macroview.rs`).
+//!     and keys, on a thread of its own (`macroview.rs`);
+//! 12. gives its place to the agent of a newer Queenbee, with the macro
+//!     still running (`handover.rs`).
 //!
 //! Queenbee and the agent never talk directly. Queenbee writes the bee's
 //! plan and leaves orders as files in the shared folder; the agent reads them
@@ -35,7 +37,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::Console::FreeConsole;
 use windows::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSLogoffSession,
@@ -43,6 +45,7 @@ use windows::Win32::System::RemoteDesktop::{
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::w;
 
+use crate::handover::{self, Handover};
 use crate::jobs::{self, BeeJob, MacroJob};
 use crate::shared::{self, AgentCommand, AgentStatus, Plan};
 use crate::{hotkey, light, live, lowram, macroview, revolution, robloxlog};
@@ -60,39 +63,35 @@ const BEAT: Duration = Duration::from_millis(250);
 /// downloaded by `install_roblox` when Roblox is missing.
 const ROBLOX_INSTALLER_URL: &str = "https://www.roblox.com/download/client?os=win";
 
-/// Entry point of `queenbee.exe --agent`. Returns `Ok(())` right away when
+/// How long after a failed handover the agent tries again.
+const HAND_OVER_AGAIN: Duration = Duration::from_secs(60);
+/// How long an agent that takes over waits for the old one to exit.
+const OLD_AGENT_EXIT: Duration = Duration::from_secs(15);
+
+/// Entry point of `queenbee.exe --agent`; `args` is what follows it: nothing
+/// at logon, or what an older agent hands over (`handover.rs`). Returns `Ok(())` right away when
 /// another agent already runs in this session. Otherwise it never returns
 /// once the loop starts: the agent lives until the session closes or Windows
 /// ends it.
 ///
 /// It fails before the loop when the single-agent mutex, `USERNAME` or the
-/// bee's job object cannot be obtained; `main.rs` prints that error.
-pub fn run() -> anyhow::Result<()> {
+/// bee's job object cannot be obtained, or when what is handed over can't be
+/// used; `main.rs` prints that error.
+pub fn run(args: &[String]) -> anyhow::Result<()> {
     // Debug builds have a console window: hide it, the agent is invisible.
     // SAFETY: plain call, failing is harmless (no console attached).
     let _ = unsafe { FreeConsole() };
 
-    // Only one agent per session ("Local\" = this session only).
-    // SAFETY: the name is a static string; the handle lives until the process ends.
-    let _mutex = unsafe { CreateMutexW(None, true, w!("Local\\QueenbeeAgent"))? };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        return Ok(());
-    }
-
-    let user = std::env::var("USERNAME").context("USERNAME is not set")?;
-    let mut agent = Agent {
-        user,
-        bee_job: BeeJob::new()?,
-        macro_job: None,
-        wanted: false,
-        last_start: None,
-        opened_at: std::time::SystemTime::now(),
-        message: "Agent started.".into(),
-        roblox_install: None,
-        after_install: AfterInstall::default(),
-        resume: None,
-        restarts: 0,
-        disconnect: robloxlog::DisconnectWatch::default(),
+    let handover = Handover::parse(args)?;
+    let mut agent = match handover {
+        Some(handover) => Agent::take_over(handover)?,
+        None => {
+            // The mutex is held until the process ends.
+            if single_agent(Duration::ZERO)?.is_none() {
+                return Ok(());
+            }
+            Agent::new(BeeJob::new()?)?
+        }
     };
     agent.apply_plan_limit();
     // Its own thread: it polls every 10 ms while Queenbee shows the view,
@@ -103,9 +102,19 @@ pub fn run() -> anyhow::Result<()> {
     // screen copy never delays the agent's work.
     let live_user = agent.user.clone();
     std::thread::spawn(move || live::serve(&live_user));
-    agent.on_session_start();
+    // An agent that took over finds its session ready.
+    if handover.is_none() {
+        // Turned off while the session was still signing in: sign out before
+        // anything opens. Any other order waits for the loop below.
+        if shared::pending_command(&agent.user) == Some(AgentCommand::SignOut) {
+            let _ = shared::take_command(&agent.user);
+            agent.obey(AgentCommand::SignOut);
+        } else {
+            agent.on_session_start();
+        }
+    }
     let started = Instant::now();
-    let mut lightened_again = false;
+    let mut lightened_again = handover.is_some();
     // One beat every 250 ms: the usual work every 8 beats (2 seconds).
     let mut beats: u32 = 0;
 
@@ -130,12 +139,46 @@ pub fn run() -> anyhow::Result<()> {
             agent.watch_crash();
             agent.watch_resume();
             agent.report();
+            agent.watch_update();
         }
         // Wrapping back to 0 after about 34 years of beats is harmless: the
         // counter only decides which work runs on this beat.
         beats = beats.wrapping_add(1);
         std::thread::sleep(BEAT);
     }
+}
+
+/// Takes the mutex that keeps one agent per session, trying for up to `wait`,
+/// or returns `None` while another agent has it. Windows frees it when this
+/// process ends.
+fn single_agent(wait: Duration) -> anyhow::Result<Option<HANDLE>> {
+    let end = Instant::now() + wait;
+    loop {
+        // "Local\" = this session only.
+        // SAFETY: the name is a static string; GetLastError is read right
+        // after the call, which sets it when the mutex existed.
+        let (mutex, taken) = unsafe {
+            let mutex = CreateMutexW(None, false, w!("Local\\QueenbeeAgent"))?;
+            (mutex, GetLastError() == ERROR_ALREADY_EXISTS)
+        };
+        if !taken {
+            return Ok(Some(mutex));
+        }
+        // Kept open, it would hold the name after the other agent is gone.
+        // SAFETY: opened above, closed once.
+        let _ = unsafe { CloseHandle(mutex) };
+        if Instant::now() >= end {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Size and date of the agent's file, which change when Queenbee puts a newer
+/// one there. `None` while it can't be read.
+fn agent_file() -> Option<(u64, std::time::SystemTime)> {
+    let meta = shared::agent_exe().metadata().ok()?;
+    Some((meta.len(), meta.modified().ok()?))
 }
 
 /// State of the agent between two beats. Only `run`'s loop and the methods
@@ -168,6 +211,10 @@ struct Agent {
     restarts: u32,
     /// Follows Roblox's log for a lost game server, reported in the status.
     disconnect: robloxlog::DisconnectWatch,
+    /// The agent's file this agent was started from (`agent_file`).
+    file: Option<(u64, std::time::SystemTime)>,
+    /// When the last handover failed, if one did.
+    hand_over_failed: Option<Instant>,
 }
 
 /// Resume follows a macro that was just opened until it runs: one that
@@ -179,6 +226,7 @@ struct Resume {
     started: Instant,                  // when the macro was opened
     started_at: std::time::SystemTime, // the same moment, to compare file dates
     loaded: Option<Instant>,           // when Revolution's log first said "Macro Loaded"
+    pressed: Option<Instant>,          // when Start was last pressed
     after_crash: bool,                 // reopened by `watch_crash` or a fix, not opened on request
 }
 
@@ -191,6 +239,7 @@ impl Resume {
             started: Instant::now(),
             started_at: opened_at,
             loaded: None,
+            pressed: None,
             after_crash,
         }
     }
@@ -200,14 +249,47 @@ impl Resume {
 /// Start anyway. Revolution loads in about 10 seconds; a busy PC may take
 /// several times longer.
 const RESUME_GIVE_UP: Duration = Duration::from_secs(120);
-/// How long a refused key press is tried again. Windows refuses keys while
-/// the session takes no input (its window still connecting, or locked for a
-/// moment): it usually comes back, and giving up at `RESUME_GIVE_UP` left the
-/// macro idle for good.
+/// How long Start is pressed again while the macro doesn't start. Windows
+/// refuses keys while the session takes no input (its window still
+/// connecting, or locked for a moment), and Revolution misses a key pressed
+/// while another window has the focus: both usually pass, and giving up at
+/// the first press left the macro idle for good.
 const PRESS_GIVE_UP: Duration = Duration::from_secs(10 * 60);
 /// How long after "Macro Loaded" Revolution gets to resume by itself before
 /// Start is pressed. Its own crash recovery starts within 2 seconds.
 const REVOLUTION_GRACE: Duration = Duration::from_secs(6);
+/// How long after Start was pressed it is pressed again, if Revolution's log
+/// doesn't say it started. It writes "Starting Macro" within a second, so
+/// a started macro never gets the key twice.
+const PRESS_AGAIN: Duration = Duration::from_secs(10);
+
+/// What `watch_resume` does now about the macro it follows.
+#[derive(Debug, PartialEq, Eq)]
+enum ResumeStep {
+    Wait,    // too early: look again at the next check
+    Started, // the macro runs, nothing left to do
+    Press,   // press Start
+}
+
+/// resume_step decides the next step from Revolution's `log` and from how
+/// long ago it was opened, said it was loaded, and last got the Start key.
+fn resume_step(
+    log: &str,
+    opened: Duration,
+    loaded: Option<Duration>,
+    pressed: Option<Duration>,
+) -> ResumeStep {
+    if log.contains("Starting Macro") {
+        return ResumeStep::Started;
+    }
+    let ready = loaded.is_some_and(|ago| ago >= REVOLUTION_GRACE) || opened >= RESUME_GIVE_UP;
+    let just_pressed = pressed.is_some_and(|ago| ago < PRESS_AGAIN);
+    if ready && !just_pressed {
+        ResumeStep::Press
+    } else {
+        ResumeStep::Wait
+    }
+}
 
 /// What waits for Roblox to be installed. The default, both `false`, means
 /// nothing waits.
@@ -218,6 +300,99 @@ struct AfterInstall {
 }
 
 impl Agent {
+    /// Returns an agent with nothing started yet, over `bee_job`. It fails
+    /// when `USERNAME` is not set.
+    fn new(bee_job: BeeJob) -> anyhow::Result<Self> {
+        Ok(Self {
+            user: std::env::var("USERNAME").context("USERNAME is not set")?,
+            bee_job,
+            macro_job: None,
+            wanted: false,
+            last_start: None,
+            opened_at: std::time::SystemTime::now(),
+            message: "Agent started.".into(),
+            roblox_install: None,
+            after_install: AfterInstall::default(),
+            resume: None,
+            restarts: 0,
+            disconnect: robloxlog::DisconnectWatch::default(),
+            file: agent_file(),
+            hand_over_failed: None,
+        })
+    }
+
+    /// Takes the place of the agent that wrote `handover`, with its macro as
+    /// it is. The old agent is told only once everything it left is in hand,
+    /// so an error before that leaves it in place; this then waits for it to
+    /// exit, since one agent at a time may take orders.
+    fn take_over(handover: Handover) -> anyhow::Result<Self> {
+        let mut agent = Self::new(BeeJob::from_shared(handover.bee_job)?)?;
+        agent.macro_job = handover.macro_job.map(MacroJob::from_shared).transpose()?;
+        agent.wanted = handover.wanted;
+        agent.restarts = handover.restarts;
+        agent.message = if agent.macro_running() {
+            "Macro running.".into()
+        } else {
+            "Queenbee's agent was updated.".into()
+        };
+        handover::ready(handover.from)?;
+        if single_agent(OLD_AGENT_EXIT)?.is_none() {
+            anyhow::bail!("the old agent is still there");
+        }
+        Ok(agent)
+    }
+
+    /// Gives the session to the agent of a newer Queenbee once its file is in
+    /// place, then exits; the macro goes on. It waits while something only
+    /// this agent knows about is under way: Roblox being installed, or a
+    /// macro being started. When the new agent doesn't take over, this one
+    /// stays and tries again after `HAND_OVER_AGAIN`.
+    fn watch_update(&mut self) {
+        if self.installing_roblox() || self.resume.is_some() {
+            return;
+        }
+        let now = agent_file();
+        let waiting = self
+            .hand_over_failed
+            .is_some_and(|at| at.elapsed() < HAND_OVER_AGAIN);
+        if now.is_none() || now == self.file || waiting {
+            return;
+        }
+        if self
+            .hand_over(&mut std::process::Command::new(shared::agent_exe()))
+            .is_ok()
+        {
+            std::process::exit(0);
+        }
+        self.hand_over_failed = Some(Instant::now());
+    }
+
+    /// Starts `command` with what `Handover` carries and returns once it is
+    /// ready to take over; the caller must then exit.
+    fn hand_over(&self, command: &mut std::process::Command) -> anyhow::Result<()> {
+        let result = self.share_jobs(true).and_then(|(bee_job, macro_job)| {
+            let handover = Handover {
+                from: std::process::id(),
+                bee_job,
+                macro_job,
+                wanted: self.wanted,
+                restarts: self.restarts,
+            };
+            handover::start(command.args(handover.args()))
+        });
+        if result.is_err() {
+            let _ = self.share_jobs(false);
+        }
+        result
+    }
+
+    /// Lets a new process inherit the jobs, or not any more, and returns
+    /// their handles' numbers.
+    fn share_jobs(&self, on: bool) -> anyhow::Result<(usize, Option<usize>)> {
+        let macro_job = self.macro_job.as_ref().map(|job| job.share(on));
+        Ok((self.bee_job.share(on)?, macro_job.transpose()?))
+    }
+
     /// Reads this bee's plan. Returns `None` and puts the error in the status
     /// message when the plan cannot be read or parsed.
     fn plan(&mut self) -> Option<Plan> {
@@ -449,6 +624,8 @@ impl Agent {
             return;
         };
         self.wanted = true;
+        // Whoever opens the macro says whether to follow it.
+        self.resume = None;
         self.last_start = Some(Instant::now());
         self.opened_at = std::time::SystemTime::now();
         match self.bee_job.start_macro(&command) {
@@ -483,6 +660,7 @@ impl Agent {
     /// wanted so `watch_crash` leaves it closed.
     fn stop_macro(&mut self) {
         self.wanted = false;
+        self.resume = None;
         if let Some(job) = self.macro_job.take() {
             job.stop();
         }
@@ -521,55 +699,77 @@ impl Agent {
     /// Revolution writes a new log at each start. Once that log says "Macro
     /// Loaded", Revolution gets `REVOLUTION_GRACE` to resume on its own
     /// ("Starting Macro" in the log), which it does after a crash it noticed;
-    /// otherwise Start is pressed. After `RESUME_GIVE_UP`, Start is pressed
-    /// whatever the log says.
+    /// otherwise Start is pressed, with Revolution's window in front. After
+    /// `RESUME_GIVE_UP`, Start is pressed whatever the log says.
     ///
-    /// The follow-up ends when the macro is stopped or closes again (then
-    /// `watch_crash` starts a new one), or once Start was pressed. A refused
-    /// key press is retried at the next call for up to `PRESS_GIVE_UP`.
+    /// A press proves nothing: Revolution can miss the key. The follow-up
+    /// ends when its log says "Starting Macro"; until then Start is pressed
+    /// again every `PRESS_AGAIN`, or at the next call when Windows refused
+    /// the key, for up to `PRESS_GIVE_UP`. Without a log to check, Start is
+    /// pressed only once: pressing it again could disturb a running macro.
+    ///
+    /// `stop_macro` and `start_macro` end the follow-up too. A macro that
+    /// doesn't seem to run only pauses it: if it really closed, `watch_crash`
+    /// opens it again and follows the new one.
     fn watch_resume(&mut self) {
-        if !self.wanted || !self.macro_running() {
-            self.resume = None;
+        if !self.macro_running() {
             return;
         }
         let Some(resume) = &mut self.resume else {
             return;
         };
-        let give_up = resume.started.elapsed() >= RESUME_GIVE_UP;
-        let press_give_up = resume.started.elapsed() >= PRESS_GIVE_UP;
         let after_crash = resume.after_crash;
-        let key = {
-            let log = revolution::latest_log(&self.user, resume.started_at).unwrap_or_default();
-            if log.contains("Starting Macro") {
-                self.message = if after_crash {
-                    "The macro restarted and resumed by itself."
-                } else {
-                    "The macro started."
+        let log = revolution::latest_log(&self.user, resume.started_at);
+        let text = log.as_deref().unwrap_or_default();
+        if text.contains("Macro Loaded") && resume.loaded.is_none() {
+            resume.loaded = Some(Instant::now());
+        }
+        let opened = resume.started.elapsed();
+        let step = resume_step(
+            text,
+            opened,
+            resume.loaded.map(|at| at.elapsed()),
+            resume.pressed.map(|at| at.elapsed()),
+        );
+        match step {
+            ResumeStep::Wait => return,
+            ResumeStep::Started => {
+                self.message = match (after_crash, resume.pressed.is_some()) {
+                    (true, true) => "The macro restarted and was started again.",
+                    (true, false) => "The macro restarted and resumed by itself.",
+                    (false, _) => "The macro started.",
                 }
                 .into();
                 self.resume = None;
                 return;
             }
-            if log.contains("Macro Loaded") && resume.loaded.is_none() {
-                resume.loaded = Some(Instant::now());
-            }
-            let ready = resume
-                .loaded
-                .is_some_and(|at| at.elapsed() >= REVOLUTION_GRACE);
-            if !ready && !give_up {
-                return;
-            }
-            revolution::start_hotkey(&self.user)
-        };
+            ResumeStep::Press => {}
+        }
+        let give_up = opened >= RESUME_GIVE_UP;
+        let press_give_up = opened >= PRESS_GIVE_UP;
+        let key = revolution::start_hotkey(&self.user);
+        // Pressed even if the window could not come in front: the key may
+        // still get through, and the log tells.
+        macroview::bring_to_front();
         let pressed = hotkey::parse(&key).and_then(|key| hotkey::press(&key));
         match pressed {
-            Ok(()) => {
-                self.message = if after_crash {
-                    format!("The macro restarted: pressed {key} to start it again.")
-                } else {
-                    format!("Pressed {key}: the macro started.")
-                };
+            Ok(()) if log.is_none() => {
+                self.message = format!("Pressed {key} to start the macro.");
                 self.resume = None;
+            }
+            Ok(()) if press_give_up => {
+                self.message = format!(
+                    "Revolution is open but doesn't start when {key} is pressed: press Start in it."
+                );
+                self.resume = None;
+            }
+            Ok(()) => {
+                self.message = if resume.pressed.is_some() {
+                    format!("Revolution didn't start: pressed {key} again.")
+                } else {
+                    format!("Pressed {key} to start the macro.")
+                };
+                resume.pressed = Some(Instant::now());
             }
             Err(e) if press_give_up => {
                 self.message = if after_crash {
@@ -668,4 +868,99 @@ fn roblox_installed() -> bool {
                 .any(|entry| entry.path().join(jobs::ROBLOX_PLAYER).exists())
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// the_macro_survives_a_new_agent does a whole handover between two
+    /// processes: a "macro" runs under a memory limit, a second process
+    /// (`new_agent`, below) takes over, and the macro must still be the same
+    /// one afterwards. The new agent then stops it, which proves it really
+    /// holds it, and finds the limit and the restart count it was left.
+    #[test]
+    fn the_macro_survives_a_new_agent() {
+        let script = std::env::temp_dir().join("queenbee-test-handover.bat");
+        std::fs::write(&script, "@ping -n 60 127.0.0.1 >nul\r\n").unwrap();
+        let mut bee_job = BeeJob::new().unwrap();
+        bee_job.set_limit(700).unwrap();
+        let mut old = Agent::new(bee_job).unwrap();
+        old.macro_job = Some(old.bee_job.start_macro(&script).unwrap());
+        old.wanted = true;
+        old.restarts = 2;
+        let mutex = single_agent(Duration::ZERO).unwrap().expect("no agent here");
+
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "agent::tests::new_agent", "--ignored"]);
+        // The test runner refuses arguments it doesn't know, so the handover
+        // goes through the environment here.
+        let (bee, macro_job) = old.share_jobs(true).unwrap();
+        let args = Handover {
+            from: std::process::id(),
+            bee_job: bee,
+            macro_job,
+            wanted: old.wanted,
+            restarts: old.restarts,
+        }
+        .args();
+        command.env("QUEENBEE_TEST_HANDOVER", args[1..].join(" "));
+        handover::start(&mut command).unwrap();
+
+        // Ready, but waiting for the old agent: the macro was not touched.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(old.macro_running());
+        // The old agent exits; the new one goes on, and stops the macro.
+        // SAFETY: the mutex is closed once.
+        let _ = unsafe { CloseHandle(mutex) };
+        let end = Instant::now() + Duration::from_secs(10);
+        while old.macro_running() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!old.macro_running(), "the new agent holds the macro");
+        let _ = std::fs::remove_file(script);
+    }
+
+    /// new_agent is the second process of `the_macro_survives_a_new_agent`,
+    /// which starts it; run alone, it does nothing.
+    #[test]
+    #[ignore]
+    fn new_agent() {
+        let Ok(text) = std::env::var("QUEENBEE_TEST_HANDOVER") else {
+            return;
+        };
+        let args: Vec<String> = text.split(' ').map(str::to_owned).collect();
+        let handover = Handover::parse(&args).unwrap().expect("a handover");
+        let mut agent = Agent::take_over(handover).unwrap();
+        // Any of these failing leaves the macro running, which the first
+        // process sees.
+        assert!(agent.macro_running() && agent.wanted);
+        assert_eq!((agent.bee_job.limit_mb(), agent.restarts), (700, 2));
+        agent.stop_macro();
+    }
+
+    /// start_is_pressed_until_the_log_says_so follows a start whose key is
+    /// missed: Start is pressed once Revolution had time to resume by
+    /// itself, again after a while, and never once the log says it started.
+    #[test]
+    fn start_is_pressed_until_the_log_says_so() {
+        let secs = Duration::from_secs;
+        let loaded = "[23:54:41] INFO: Macro Loaded\n";
+        let step = |log, opened, loaded: Option<u64>, pressed: Option<u64>| {
+            resume_step(log, secs(opened), loaded.map(secs), pressed.map(secs))
+        };
+        // Still loading, then loaded a moment ago.
+        assert_eq!(step("", 5, None, None), ResumeStep::Wait);
+        assert_eq!(step(loaded, 8, Some(2), None), ResumeStep::Wait);
+        assert_eq!(step(loaded, 12, Some(6), None), ResumeStep::Press);
+        // Just pressed, then the key was missed.
+        assert_eq!(step(loaded, 14, Some(8), Some(2)), ResumeStep::Wait);
+        assert_eq!(step(loaded, 22, Some(16), Some(10)), ResumeStep::Press);
+        // Started, by the key or by itself.
+        let started = "[23:54:41] INFO: Macro Loaded\n[23:54:48] INFO: Starting Macro\n";
+        assert_eq!(step(started, 22, Some(16), Some(10)), ResumeStep::Started);
+        assert_eq!(step(started, 8, Some(1), None), ResumeStep::Started);
+        // No log to read: pressed after the long wait.
+        assert_eq!(step("", 120, None, None), ResumeStep::Press);
+    }
 }

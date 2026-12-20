@@ -428,6 +428,19 @@ pub fn is_discord_webhook(url: &str) -> bool {
     .any(|start| url.starts_with(start))
 }
 
+/// mention_id returns the Discord user ID in `text`, or `None` when there is
+/// none: the ID alone, or a whole mention ("<@123…>"). Discord's IDs are
+/// numbers of 17 to 20 digits.
+pub fn mention_id(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let id = text
+        .strip_prefix("<@")
+        .and_then(|rest| rest.strip_suffix('>'))
+        .map_or(text, |id| id.trim_start_matches('!'));
+    let is_id = (17..=20).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit());
+    is_id.then_some(id)
+}
+
 /// Tone is how bad an alert is, shown as the color of its Discord embed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -456,6 +469,7 @@ pub struct DiscordAlert {
     pub text: String,            // what happened
     pub action: Option<String>,  // what Queenbee does about it
     pub tone: Tone,
+    pub mention: Option<String>, // ID of the Discord account to ping (`mention_id`)
 }
 
 /// Discord's limits for an embed's description and a field's value.
@@ -492,12 +506,18 @@ impl DiscordAlert {
         if pictured {
             embed["image"] = serde_json::json!({ "url": "attachment://session.png" });
         }
-        serde_json::json!({
+        let mut message = serde_json::json!({
             "username": "Queenbee",
             "embeds": [embed],
             // Nobody gets pinged by what a Roblox error says.
             "allowed_mentions": { "parse": [] },
-        })
+        });
+        if let Some(id) = &self.mention {
+            // Next to the embed: Discord pings nobody from inside one.
+            message["content"] = format!("<@{id}>").into();
+            message["allowed_mentions"]["users"] = serde_json::json!([id]);
+        }
+        message
     }
 }
 
@@ -829,6 +849,7 @@ mod tests {
             text: without_session("bot1: the macro stopped a minute ago.", "bot1"),
             action: Some(Fix::StartMacro.doing().to_owned()),
             tone: Tone::Warning,
+            mention: None,
         };
         let at = std::time::UNIX_EPOCH + Duration::from_secs(1_796_565_909);
         let json = alert.payload(true, at);
@@ -844,6 +865,35 @@ mod tests {
         assert_eq!(embed["image"]["url"], "attachment://session.png");
         assert_eq!(embed["timestamp"], "2026-12-06T14:05:09Z");
         assert!(alert.payload(false, at)["embeds"][0].get("image").is_none());
+        assert!(json.get("content").is_none());
+    }
+
+    /// only_the_chosen_account_is_pinged reads the ID as people paste it,
+    /// and checks the message pings that account and nobody else, even when
+    /// the text holds another mention.
+    #[test]
+    fn only_the_chosen_account_is_pinged() {
+        let id = "123456789012345678";
+        assert_eq!(mention_id(id), Some(id));
+        assert_eq!(mention_id(" <@123456789012345678> "), Some(id));
+        assert_eq!(mention_id("<@!123456789012345678>"), Some(id));
+        for bad in ["", "pcoi", "1234", "<@123456789012345678", "@everyone"] {
+            assert_eq!(mention_id(bad), None, "{bad}");
+        }
+        let alert = DiscordAlert {
+            title: "Boost".to_owned(),
+            session: None,
+            text: "@everyone".to_owned(),
+            action: None,
+            tone: Tone::Good,
+            mention: Some(id.to_owned()),
+        };
+        let json = alert.payload(false, std::time::UNIX_EPOCH);
+        assert_eq!(json["content"], "<@123456789012345678>");
+        assert_eq!(
+            json["allowed_mentions"],
+            serde_json::json!({ "parse": [], "users": [id] })
+        );
     }
 
     /// texts_are_cut_and_dates_written checks the helpers the embed uses.

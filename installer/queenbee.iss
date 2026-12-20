@@ -76,5 +76,6 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupA
 ; "Launch Queenbee" on the last page; a silent install skips it.
 Filename: "{app}\queenbee.exe"; Description: "{cm:LaunchProgram,Queenbee}"; Flags: nowait postinstall skipifsilent
 ; A silent install is Queenbee updating itself (System > General > Install,
-; src/update.rs), which closed itself for it: open the new one.
-Filename: "{app}\queenbee.exe"; Flags: nowait skipifnotsilent
+; src/update.rs), which closed itself for it: open the new one. --updated
+; tells it so, and it leaves the sessions as they are.
+Filename: "{app}\queenbee.exe"; Parameters: "--updated"; Flags: nowait skipifnotsilent
