@@ -53,6 +53,10 @@ export struct BeeRow {
     // memory-tone turns to warning from 80% of the bee's memory limit and to
     // error from 95%, and stays normal when there is no limit.
     memory-tone: Tone,
+    // rdp is what the session takes on top of `memory`, outside the limit
+    // ("+ 1.7 GB RDP"): Windows in it and its Remote Desktop window. "" until
+    // its agent answers.
+    rdp: string,
     agent: bool, // its agent answers (the session is open and ready)
     managed: bool, // account made by Queenbee: its password is random, Reset gives a new one
 }
@@ -156,12 +160,14 @@ export global App {
     // Rust.
     in-out property <bool> hive-open;
     in property <string> stat-running; // bees running, "2 of 3"
-    in property <string> stat-used; // memory all bees use
+    in property <string> stat-used; // memory all bees use, RDP included
+    in property <string> stat-rdp; // "1.7 GB of it for RDP", "" when none
     in property <string> stat-total; // "of 16 GB": this PC's RAM
     in property <string> stat-allowed; // limits added up, or "No limits"
     // mem-used and mem-allowed are fractions of this PC's RAM for the Hive
     // gauge; mem-warning is true when the limits add up to more than 90% of it.
     in property <float> mem-used; // used memory / total RAM
+    in property <float> mem-rdp; // the RDP part of mem-used / total RAM
     in property <float> mem-allowed; // limits added up / total RAM
     in property <bool> mem-warning; // limits over 90% of RAM
     in property <bool> some-off; // some bee's session is off
@@ -543,12 +549,20 @@ component BeeRowView inherits Rectangle {
             overflow: elide;
             horizontal-stretch: 1;
         }
-        Text {
+        VerticalLayout {
             width: 92px;
-            text: root.bee.memory;
-            color: Theme.tone(root.bee.memory-tone);
-            vertical-alignment: center;
-            horizontal-alignment: right;
+            alignment: center;
+            Text {
+                text: root.bee.memory;
+                color: Theme.tone(root.bee.memory-tone);
+                horizontal-alignment: right;
+            }
+            if root.bee.rdp != "": Text {
+                text: root.bee.rdp;
+                font-size: 11px;
+                color: Theme.text-secondary;
+                horizontal-alignment: right;
+            }
         }
         HorizontalLayout {
             width: 84px;
@@ -1146,6 +1160,7 @@ component HivePage {
                             alignment: center;
                             Gauge {
                                 used: App.mem-used;
+                                extra: App.mem-rdp;
                                 allowed: App.mem-allowed;
                                 allowed-warning: App.mem-warning;
                             }
@@ -1155,6 +1170,7 @@ component HivePage {
                             wrap: no-wrap;
                         }
                     }
+                    if App.stat-rdp != "": Note { text: App.stat-rdp; }
                 }
                 StatTile {
                     glyph: "\u{E72E}";

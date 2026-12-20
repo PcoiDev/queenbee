@@ -234,6 +234,10 @@ pub struct QueenbeeApp {
     sessions: HashMap<String, Session>,
     /// Last status written by each bee's agent, fresh or not.
     statuses: HashMap<String, AgentStatus>,
+    /// Memory each open session takes besides its macro and Roblox, in MB,
+    /// by bee: Windows in the session and the Remote Desktop window. Only
+    /// the bees whose agent answers have one.
+    rdp_memory: HashMap<String, u64>,
     /// When `poll_states` last read the sessions and statuses. Actions that
     /// change a bee set it to `None` so the next tick reads them at once
     /// instead of up to `POLL_INTERVAL` later.
@@ -748,6 +752,7 @@ impl QueenbeeApp {
             mstsc_windows: HashMap::new(),
             sessions: HashMap::new(),
             statuses: HashMap::new(),
+            rdp_memory: HashMap::new(),
             last_poll: None,
             total_ram_mb: total_ram_mb(),
             selected: None,
@@ -946,12 +951,33 @@ impl QueenbeeApp {
                     .map(|status| (user, status))
             })
             .collect();
+        self.rdp_memory = self.measure_rdp();
         self.stop_again();
         #[cfg(debug_assertions)]
         if std::env::var_os("QUEENBEE_DEMO").is_some() {
             self.fake_states();
         }
         self.watch_alerts();
+    }
+
+    /// Measures `rdp_memory`. The agent can't: it has no right to look at the
+    /// Remote Desktop window, which runs in your session.
+    fn measure_rdp(&self) -> HashMap<String, u64> {
+        // The process list is only read when a session is there to measure.
+        let mut list = None;
+        self.config
+            .bees
+            .iter()
+            .filter_map(|bee| {
+                let used = self.agent_status(&bee.windows_user)?.memory_used_mb;
+                let user = key(&bee.windows_user);
+                let session = self.sessions.get(&user)?.id;
+                let pid = self.mstsc_windows.get(&user).map(Child::id);
+                let viewer = rdp::viewer_pid(pid, bee.host);
+                let list = list.get_or_insert_with(jobs::processes_memory);
+                Some((user, jobs::rdp_memory_mb(list, session, viewer, used)))
+            })
+            .collect()
     }
 
     /// Asks again the agents that took the order to sign out `STOP_AGAIN`
@@ -1471,6 +1497,7 @@ impl QueenbeeApp {
             let user = key(&bee.windows_user);
             self.sessions
                 .insert(user.clone(), Session { id: 99, state });
+            self.rdp_memory.insert(user.clone(), 1200 + used / 8);
             self.statuses.insert(
                 user,
                 AgentStatus {
@@ -4191,6 +4218,10 @@ impl QueenbeeApp {
             Some(status) => (gigabytes(status.memory_used_mb), Tone::Normal),
             None => (String::new(), Tone::Secondary),
         };
+        let rdp = agent
+            .and_then(|_| self.rdp_memory.get(&key(&bee.windows_user)))
+            .filter(|mb| **mb > 0)
+            .map_or_else(String::new, |mb| format!("+ {} RDP", gigabytes(*mb)));
         BeeRow {
             user: bee.windows_user.as_str().into(),
             on: state.is_on(),
@@ -4201,6 +4232,7 @@ impl QueenbeeApp {
             detail_tone,
             memory: memory.into(),
             memory_tone,
+            rdp: rdp.into(),
             agent: agent.is_some(),
             managed: bee.managed,
         }
@@ -4224,11 +4256,17 @@ impl QueenbeeApp {
         let bees = self.config.bees.clone();
         let states: Vec<BeeState> = bees.iter().map(|bee| self.state(bee)).collect();
         let running = states.iter().filter(|s| **s == BeeState::Running).count();
-        let used_mb: u64 = bees
+        let macros_mb: u64 = bees
             .iter()
             .filter_map(|bee| self.agent_status(&bee.windows_user))
             .map(|status| status.memory_used_mb)
             .sum();
+        let rdp_mb: u64 = bees
+            .iter()
+            .filter(|bee| self.agent_status(&bee.windows_user).is_some())
+            .filter_map(|bee| self.rdp_memory.get(&key(&bee.windows_user)))
+            .sum();
+        let used_mb = macros_mb + rdp_mb;
         g.set_page(self.page.index() as i32);
         update_model(
             &models.bees,
@@ -4307,6 +4345,11 @@ impl QueenbeeApp {
         let total = self.total_ram_mb.max(1) as f32;
         g.set_stat_running(format!("{running} of {}", bees.len()).into());
         g.set_stat_used(gigabytes(used_mb).into());
+        g.set_stat_rdp(if rdp_mb > 0 {
+            format!("{} of it for RDP", gigabytes(rdp_mb)).into()
+        } else {
+            SharedString::new()
+        });
         g.set_stat_total(format!("of {}", gigabytes(self.total_ram_mb)).into());
         g.set_stat_allowed(if allowed_mb == 0 {
             "No limits".into()
@@ -4314,6 +4357,7 @@ impl QueenbeeApp {
             gigabytes(allowed_mb).into()
         });
         g.set_mem_used(used_mb as f32 / total);
+        g.set_mem_rdp(rdp_mb as f32 / total);
         g.set_mem_allowed(allowed_mb as f32 / total);
         // The limits together allow more than 90 % of this PC's memory;
         // the Hive then says "More than this PC can spare".

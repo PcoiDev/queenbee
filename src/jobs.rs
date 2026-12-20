@@ -528,6 +528,97 @@ fn processes() -> Vec<ProcessInfo> {
     list
 }
 
+/// Memory of one running process, as `processes_memory` lists it.
+pub struct ProcessMemory {
+    pub pid: u32,     // process id
+    pub session: u32, // Windows session it runs in (as in `qwinsta`)
+    pub bytes: u64,   // private memory, counted like `private_bytes`
+}
+
+/// Memory of every process of the PC, including those of other accounts:
+/// `private_bytes` can't open these without admin rights, but the process
+/// list Windows gives to anyone has the same number. It is how Queenbee
+/// counts what a bee's session uses besides the macro and Roblox.
+/// Returns an empty list if Windows refuses the list.
+pub fn processes_memory() -> Vec<ProcessMemory> {
+    use windows::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SystemProcessInformation,
+    };
+    use windows::Win32::Foundation::STATUS_INFO_LENGTH_MISMATCH;
+    use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
+
+    let mut list = Vec::new();
+    // Windows tells the size it needs, but programs may start before the next
+    // call: each try asks for some more. `u64` keeps the entries aligned.
+    let mut buffer: Vec<u64> = vec![0; 64 * 1024];
+    let mut filled = false;
+    for _ in 0..5 {
+        let mut needed = 0u32;
+        // SAFETY: the size passed is the buffer's, in bytes.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SystemProcessInformation,
+                buffer.as_mut_ptr().cast(),
+                (buffer.len() * 8) as u32,
+                &mut needed,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            buffer = vec![0; needed as usize / 8 + 16 * 1024];
+            continue;
+        }
+        filled = status.is_ok();
+        break;
+    }
+    if !filled {
+        return list;
+    }
+    let size = buffer.len() * 8;
+    let mut at = 0;
+    while at + size_of::<SYSTEM_PROCESS_INFORMATION>() <= size {
+        // SAFETY: the entry lies inside the buffer (checked above), and any
+        // bytes are a valid value of this plain struct.
+        let entry = unsafe {
+            buffer
+                .as_ptr()
+                .cast::<u8>()
+                .add(at)
+                .cast::<SYSTEM_PROCESS_INFORMATION>()
+                .read_unaligned()
+        };
+        list.push(ProcessMemory {
+            pid: entry.UniqueProcessId.0 as usize as u32,
+            session: entry.SessionId,
+            bytes: entry.PagefileUsage as u64,
+        });
+        if entry.NextEntryOffset == 0 {
+            break;
+        }
+        at += entry.NextEntryOffset as usize;
+    }
+    list
+}
+
+/// Memory a bee's session takes besides its macro and Roblox, in MB: the
+/// Windows desktop and background programs of session `session`, and the
+/// Remote Desktop window `viewer` that shows it here. `job_mb` is the macro
+/// and Roblox memory its agent reports, part of the session's total.
+pub fn rdp_memory_mb(
+    list: &[ProcessMemory],
+    session: u32,
+    viewer: Option<u32>,
+    job_mb: u64,
+) -> u64 {
+    let sum = |wanted: &dyn Fn(&ProcessMemory) -> bool| -> u64 {
+        list.iter().filter(|p| wanted(p)).map(|p| p.bytes).sum()
+    };
+    let inside = sum(&|p| p.session == session) / MB;
+    let window = sum(&|p| p.session != session && Some(p.pid) == viewer) / MB;
+    // The agent measured its part up to a few seconds earlier: it can be
+    // more than the total when Roblox just closed.
+    inside.saturating_sub(job_mb) + window
+}
+
 /// Remote Desktop session id of a process, or `None` if Windows cannot tell.
 fn session_of(pid: u32) -> Option<u32> {
     let mut session = 0;
@@ -633,6 +724,42 @@ pub fn close_here(names: &[&str]) -> usize {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// The list must hold this test with about the memory `private_bytes`
+    /// reads, and programs of Windows' own session, which this account
+    /// can't open: that is what makes it work for the bees' accounts.
+    #[test]
+    fn processes_memory_sees_every_account() {
+        let list = processes_memory();
+        let pid = std::process::id();
+        let me = list.iter().find(|p| p.pid == pid).expect("this process");
+        assert_eq!(Some(me.session), current_session());
+        let mine = private_bytes(pid);
+        assert!(me.bytes.abs_diff(mine) < 64 * MB, "{} {mine}", me.bytes);
+        assert!(list.iter().any(|p| p.session == 0 && p.bytes > MB));
+    }
+
+    /// The macro's part is taken out of the session's total, the Remote
+    /// Desktop window is added, and other sessions don't count.
+    #[test]
+    fn rdp_memory_is_the_session_without_its_macro() {
+        let process = |pid, session, mb: u64| ProcessMemory {
+            pid,
+            session,
+            bytes: mb * MB,
+        };
+        let list = [
+            process(10, 1, 500), // the viewer, in your session
+            process(11, 1, 900), // yours
+            process(20, 5, 4000), // the macro and Roblox
+            process(21, 5, 1200), // Windows in the bee's session
+            process(30, 6, 700), // another bee
+        ];
+        assert_eq!(rdp_memory_mb(&list, 5, Some(10), 4000), 1700);
+        assert_eq!(rdp_memory_mb(&list, 5, None, 4000), 1200);
+        assert_eq!(rdp_memory_mb(&list, 5, Some(10), 9000), 500);
+        assert_eq!(rdp_memory_mb(&[], 5, Some(10), 4000), 0);
+    }
 
     /// Starts a batch file that waits about 5 seconds as the "macro". It must
     /// show as running, use little memory, and leave no process in the bee's

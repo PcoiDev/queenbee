@@ -34,7 +34,7 @@ Windows asks for admin rights only when Queenbee creates a session's account or 
 
 ## How many sessions can I run?
 
-RAM is the real limit. Plan on about 6 GB per session, plus what you need for yourself. The Sessions tab shows how much memory your sessions use and how much their caps add up to.
+RAM is the real limit. Plan on about 6 GB per session for the macro and Roblox, about 2 GB more for the Remote Desktop session itself, plus what you need for yourself. The Sessions tab shows both for each session, how much they use together and how much their caps add up to.
 
 For the CPU, open Task Manager > Performance > CPU and note the number of logical processors. Keep 4 for Windows and your own game, then divide the rest by 2. With 16 logical processors, that's 6 sessions. If your base speed is under 2.5 GHz, run fewer.
 

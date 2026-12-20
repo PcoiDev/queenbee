@@ -603,6 +603,17 @@ pub fn main_window(pid: Option<u32>, host: Ipv4Addr) -> Option<HWND> {
     })
 }
 
+/// viewer_pid returns the id of the mstsc process that shows the bee's
+/// session, also when Queenbee restarted since and lost its `pid`.
+pub fn viewer_pid(pid: Option<u32>, host: Ipv4Addr) -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let window = main_window(pid, host)?;
+    let mut owner = 0;
+    // SAFETY: plain call on a window handle with a valid out-pointer.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
+    (owner != 0).then_some(owner)
+}
+
 /// is_in_front reports whether the bee's session is what you are using:
 /// its mstsc window, or the session window holding it, is in front.
 pub fn is_in_front(pid: Option<u32>, host: Ipv4Addr) -> bool {
