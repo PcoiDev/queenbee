@@ -22,12 +22,13 @@
 //! up without an agent because of an update.
 
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
+    CreateEventW, EVENT_MODIFY_STATE, OpenEventW, ResetEvent, SetEvent, WaitForSingleObject,
 };
 use windows::core::HSTRING;
 
@@ -93,8 +94,15 @@ fn event_name(from: u32) -> HSTRING {
 /// The job handles must be inheritable when it is called; `Command` lets its
 /// child inherit them.
 pub fn start(command: &mut Command) -> anyhow::Result<()> {
+    // The event is named after this process: two handovers at once would hear
+    // each other's answer (the tests run several in one process).
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     // SAFETY: plain call; the handle is closed below.
     let event = unsafe { CreateEventW(None, true, false, &event_name(std::process::id()))? };
+    // An agent started earlier may still hold the event it has just set.
+    // SAFETY: valid event handle.
+    unsafe { ResetEvent(event)? };
     let result = command
         .spawn()
         .context("cannot start the new agent")
