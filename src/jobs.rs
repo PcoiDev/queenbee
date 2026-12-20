@@ -25,6 +25,11 @@
 //! launchers keep working), which is why the agent calls `BeeJob::adopt` for
 //! Roblox every couple of seconds.
 //!
+//! The memory shown for a bee doesn't depend on that group alone. A macro
+//! opened by hand in the session is never in the `BeeJob`, and Windows can
+//! refuse to put Roblox in it: `BeeJob::memory_used_mb` finds both by name
+//! too, so the figure stays right even when the limit can't apply.
+//!
 //! Closing a job handle does not close its programs: no job here asks Windows
 //! to kill on close. Dropping a `MacroJob` therefore leaves the macro running
 //! inside the `BeeJob`; only `MacroJob::stop` closes it.
@@ -218,15 +223,41 @@ impl BeeJob {
         failed
     }
 
-    /// Memory used by all the bee's programs, in MB ("commit": what the
-    /// limit counts), rounded down. Programs that cannot be read count as 0,
-    /// so the value can be a little low.
-    pub fn memory_used_mb(&self) -> u64 {
-        job_process_ids(self.job)
+    /// Returns the memory used by the bee's programs, in MB ("commit": what
+    /// the limit counts), rounded down. `names` are the programs that count
+    /// even outside the job, see `program_ids`.
+    ///
+    /// The sizes come from the list of all processes, which Windows gives
+    /// without opening each program. One missing from it is opened instead,
+    /// and counts as 0 if that fails too (it has usually just closed).
+    pub fn memory_used_mb(&self, names: &[&str]) -> u64 {
+        let list = processes_memory();
+        self.program_ids(names)
             .into_iter()
-            .map(private_bytes)
+            .map(|pid| {
+                list.iter()
+                    .find(|p| p.pid == pid)
+                    .map_or_else(|| private_bytes(pid), |p| p.bytes)
+            })
             .sum::<u64>()
             / MB
+    }
+
+    /// Returns the ids of the bee's programs, each once: those in the job,
+    /// then the programs of this session named in `names` and what they
+    /// started, which may run outside it.
+    fn program_ids(&self, names: &[&str]) -> Vec<u32> {
+        let mut ids = job_process_ids(self.job);
+        for name in names {
+            // Explorer's parent has ended, and Windows may give its id to one
+            // of these programs: without this, the whole desktop would count.
+            let (own, started) = family_here(name, &["explorer.exe"], &[]);
+            ids.extend(own);
+            ids.extend(started);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     /// Asks every program of the bee to give back the memory it isn't using
@@ -773,11 +804,41 @@ mod tests {
         let macro_job = job.start_macro(&script).unwrap();
         std::thread::sleep(Duration::from_millis(500));
         assert!(macro_job.is_running());
-        assert!(job.memory_used_mb() < 100);
+        assert!(job.memory_used_mb(&[]) < 100);
         macro_job.stop();
         std::thread::sleep(Duration::from_millis(500));
         assert!(job_process_ids(job.job).is_empty());
         let _ = std::fs::remove_file(script);
+    }
+
+    /// Starts a program outside the job, as Roblox is when Windows refuses to
+    /// put it in. It must count once its name is given, only once even when
+    /// named twice, and not at all otherwise.
+    #[test]
+    fn a_program_outside_the_job_counts_by_name() {
+        let job = BeeJob::new().unwrap();
+        // A copy under its own name, so no other ping of the PC counts.
+        let name = format!("queenbee-outside-{}.exe", std::process::id());
+        let exe = std::env::temp_dir().join(&name);
+        let system = std::env::var("SystemRoot").unwrap();
+        std::fs::copy(Path::new(&system).join(r"System32\ping.exe"), &exe).unwrap();
+        let mut outside = std::process::Command::new(&exe)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = outside.id();
+        let unnamed = job.program_ids(&[]);
+        let named = job.program_ids(&[&name, &name]);
+        let listed = processes_memory()
+            .iter()
+            .any(|p| p.pid == pid && p.bytes > 0);
+        let _ = outside.kill();
+        let _ = outside.wait();
+        let _ = std::fs::remove_file(exe);
+        assert!(!unnamed.contains(&pid));
+        assert_eq!(named.iter().filter(|id| **id == pid).count(), 1);
+        assert!(listed);
     }
 
     /// Runs a script that allocates 400 MB under a 250 MB limit, then under a

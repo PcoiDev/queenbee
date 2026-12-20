@@ -95,10 +95,13 @@ fn main() -> Result<(), slint::PlatformError> {
         _ => {}
     }
 
-    // Debug previews drawn off-screen (`QUEENBEE_SNAPSHOT`) leave this PC
-    // alone: they must not replace the bees' agent with a debug build.
+    // Debug previews, drawn off-screen (`QUEENBEE_SNAPSHOT`) or with made-up
+    // bees (`QUEENBEE_DEMO`), leave this PC alone: they must not replace the
+    // bees' agent with a debug build. They open next to a real Queenbee.
     #[cfg(debug_assertions)]
-    let preview = std::env::var_os("QUEENBEE_SNAPSHOT").is_some();
+    let preview = ["QUEENBEE_SNAPSHOT", "QUEENBEE_DEMO"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
     #[cfg(not(debug_assertions))]
     let preview = false;
     if !preview {

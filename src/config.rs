@@ -89,7 +89,7 @@ pub struct General {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_sleep: bool,
     /// Show the window when Windows opens Queenbee at sign-in (Settings >
-    /// General > Open minimized off); by default it opens minimized.
+    /// Startup > Open minimized off); by default it opens minimized.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub show_window_at_startup: bool,
     /// Keep a session open when you close its Remote Desktop window ("Closing
@@ -97,17 +97,17 @@ pub struct General {
     /// closing the window signs the session out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_session_on_window_close: bool,
-    /// Do Start all as soon as Queenbee opens (Settings > General > Start
+    /// Do Start all as soon as Queenbee opens (Settings > Startup > Start
     /// every session on launch).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub start_all_on_open: bool,
-    /// Notifications that come back every so often (Settings > Reminders).
+    /// Notifications that come back every so often (Automation > Reminders).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reminders: Vec<Reminder>,
-    /// Which alerts are on and where they go (Settings > Alerts).
+    /// Which alerts are on and where they go (Automation > Alerts).
     #[serde(default, skip_serializing_if = "AlertSettings::is_default")]
     pub alerts: AlertSettings,
-    /// When the sessions start and stop by themselves (Settings > Schedule).
+    /// When the sessions start and stop by themselves (Automation > Schedule).
     #[serde(default, skip_serializing_if = "Schedule::is_default")]
     pub schedule: Schedule,
 }
@@ -138,7 +138,7 @@ pub struct Reminder {
 
 /// ReminderTarget is where a reminder shows up, written in lowercase in the
 /// TOML file. It doesn't depend on where the alerts go, but Discord needs
-/// the webhook of Settings > Discord.
+/// the webhook of Automation > Discord.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReminderTarget {
@@ -184,7 +184,7 @@ pub struct AlertSettings {
     /// Post alerts to Discord too, once there is a webhook.
     #[serde(default = "default_true", skip_serializing_if = "Clone::clone")]
     pub discord: bool,
-    /// Discord webhook URL of Settings > Discord, used by the alerts and the
+    /// Discord webhook URL of Automation > Discord, used by the alerts and the
     /// reminders ("" = none).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub discord_webhook: String,
@@ -366,7 +366,7 @@ pub struct Bee {
     /// Roblox starts (see `lowram::cap_fps`).
     #[serde(default = "default_fps_cap")]
     pub fps_cap: u32,
-    /// The schedule starts and stops this session (Settings > Schedule).
+    /// The schedule starts and stops this session (Automation > Schedule).
     #[serde(default = "default_true", skip_serializing_if = "Clone::clone")]
     pub follow_schedule: bool,
 }

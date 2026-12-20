@@ -1,4 +1,4 @@
-//! reminders.rs decides when the reminders of Settings > Reminders ring and
+//! reminders.rs decides when the reminders of Automation > Reminders ring and
 //! describes them. A reminder (`config::Reminder`) rings at its first time
 //! (`since`) and then every `every` minutes, forever, like a boost to use
 //! every 15 minutes or a Mondo Chick every hour from 14:00. `app.rs` asks
@@ -19,7 +19,7 @@ const CATCH_UP: i64 = 10;
 /// MAX_EVERY is the longest gap between two rings, in minutes: a week.
 pub const MAX_EVERY: u32 = 7 * 24 * 60;
 
-/// Preset is a ready-made reminder of Settings > Reminders, added in one click.
+/// Preset is a ready-made reminder of Automation > Reminders, added in one click.
 pub struct Preset {
     pub label: &'static str, // the button's text
     pub name: &'static str,  // the reminder's name

@@ -227,6 +227,7 @@ struct Resume {
     started_at: std::time::SystemTime, // the same moment, to compare file dates
     loaded: Option<Instant>,           // when Revolution's log first said "Macro Loaded"
     pressed: Option<Instant>,          // when Start was last pressed
+    tries: u32,                        // how many times it was pressed
     after_crash: bool,                 // reopened by `watch_crash` or a fix, not opened on request
 }
 
@@ -240,6 +241,7 @@ impl Resume {
             started_at: opened_at,
             loaded: None,
             pressed: None,
+            tries: 0,
             after_crash,
         }
     }
@@ -261,7 +263,7 @@ const REVOLUTION_GRACE: Duration = Duration::from_secs(6);
 /// How long after Start was pressed it is pressed again, if Revolution's log
 /// doesn't say it started. It writes "Starting Macro" within a second, so
 /// a started macro never gets the key twice.
-const PRESS_AGAIN: Duration = Duration::from_secs(10);
+const PRESS_AGAIN: Duration = Duration::from_secs(5);
 
 /// What `watch_resume` does now about the macro it follows.
 #[derive(Debug, PartialEq, Eq)]
@@ -269,6 +271,15 @@ enum ResumeStep {
     Wait,    // too early: look again at the next check
     Started, // the macro runs, nothing left to do
     Press,   // press Start
+}
+
+/// clicks_start tells how Start is pressed at try number `tries` (from 0):
+/// by clicking Revolution's button, or (`false`) with its key. The key only
+/// gets through for sure while Revolution is `in_front`, so it goes first
+/// then, and the click goes first otherwise. They take turns after that,
+/// whatever made the first one fail.
+fn clicks_start(tries: u32, in_front: bool) -> bool {
+    (tries % 2 == 1) == in_front
 }
 
 /// resume_step decides the next step from Revolution's `log` and from how
@@ -702,7 +713,9 @@ impl Agent {
     /// otherwise Start is pressed, with Revolution's window in front. After
     /// `RESUME_GIVE_UP`, Start is pressed whatever the log says.
     ///
-    /// A press proves nothing: Revolution can miss the key. The follow-up
+    /// Start is pressed with its key or by clicking its button, in turns
+    /// (`clicks_start`). Neither proves anything: Revolution can miss the key,
+    /// and the button can be somewhere else. The follow-up
     /// ends when its log says "Starting Macro"; until then Start is pressed
     /// again every `PRESS_AGAIN`, or at the next call when Windows refused
     /// the key, for up to `PRESS_GIVE_UP`. Without a log to check, Start is
@@ -748,27 +761,31 @@ impl Agent {
         let give_up = opened >= RESUME_GIVE_UP;
         let press_give_up = opened >= PRESS_GIVE_UP;
         let key = revolution::start_hotkey(&self.user);
-        // Pressed even if the window could not come in front: the key may
-        // still get through, and the log tells.
-        macroview::bring_to_front();
-        let pressed = hotkey::parse(&key).and_then(|key| hotkey::press(&key));
+        let in_front = macroview::bring_to_front();
+        // Without a window to click, the key is all there is.
+        let pressed = if clicks_start(resume.tries, in_front) && macroview::click_start() {
+            Ok(())
+        } else {
+            hotkey::parse(&key).and_then(|key| hotkey::press(&key))
+        };
+        resume.tries += 1;
         match pressed {
             Ok(()) if log.is_none() => {
-                self.message = format!("Pressed {key} to start the macro.");
+                self.message = "Pressed Start in Revolution.".into();
                 self.resume = None;
             }
             Ok(()) if press_give_up => {
-                self.message = format!(
-                    "Revolution is open but doesn't start when {key} is pressed: press Start in it."
-                );
+                self.message =
+                    "Revolution is open but doesn't start by itself: press Start in it.".into();
                 self.resume = None;
             }
             Ok(()) => {
                 self.message = if resume.pressed.is_some() {
-                    format!("Revolution didn't start: pressed {key} again.")
+                    "Revolution didn't start yet: pressed Start again."
                 } else {
-                    format!("Pressed {key} to start the macro.")
-                };
+                    "Pressed Start in Revolution."
+                }
+                .into();
                 resume.pressed = Some(Instant::now());
             }
             Err(e) if press_give_up => {
@@ -805,7 +822,9 @@ impl Agent {
                 updated: shared::now_seconds(),
                 macro_running: self.macro_running(),
                 roblox_running,
-                memory_used_mb: self.bee_job.memory_used_mb(),
+                memory_used_mb: self
+                    .bee_job
+                    .memory_used_mb(&[jobs::ROBLOX_PLAYER, revolution::EXE_NAME]),
                 memory_limit_mb: self.bee_job.limit_mb(),
                 message: self.message.clone(),
                 revolution_window: Some(macroview::window_open()),
@@ -955,12 +974,23 @@ mod tests {
         assert_eq!(step(loaded, 12, Some(6), None), ResumeStep::Press);
         // Just pressed, then the key was missed.
         assert_eq!(step(loaded, 14, Some(8), Some(2)), ResumeStep::Wait);
-        assert_eq!(step(loaded, 22, Some(16), Some(10)), ResumeStep::Press);
+        assert_eq!(step(loaded, 17, Some(11), Some(5)), ResumeStep::Press);
         // Started, by the key or by itself.
         let started = "[23:54:41] INFO: Macro Loaded\n[23:54:48] INFO: Starting Macro\n";
         assert_eq!(step(started, 22, Some(16), Some(10)), ResumeStep::Started);
         assert_eq!(step(started, 8, Some(1), None), ResumeStep::Started);
         // No log to read: pressed after the long wait.
         assert_eq!(step("", 120, None, None), ResumeStep::Press);
+    }
+
+    /// The button is clicked at once when another program is in front, and
+    /// both ways are tried within two tries in every case.
+    #[test]
+    fn start_is_clicked_when_the_key_cannot_work() {
+        assert!(clicks_start(0, false));
+        assert!(!clicks_start(0, true));
+        for in_front in [true, false] {
+            assert_ne!(clicks_start(0, in_front), clicks_start(1, in_front));
+        }
     }
 }

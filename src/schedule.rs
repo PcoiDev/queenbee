@@ -1,4 +1,4 @@
-//! schedule.rs decides when the schedule of Settings > Schedule starts and
+//! schedule.rs decides when the schedule of Automation > Schedule starts and
 //! stops the sessions that follow it, and describes it in words. The times
 //! and days live in `config::Schedule`; `app.rs` asks `due` at every tick
 //! which events fell since its previous look, and acts on them.

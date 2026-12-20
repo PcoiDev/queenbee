@@ -599,11 +599,11 @@ export component StatTile inherits Rectangle {
 }
 
 // Gauge is a thin horizontal bar with two fills: `allowed` (light) under `used`
-// (accent), whose last part, `extra`, is paler. All are fractions of the whole bar and are clamped to 0..1, so a
-// value above 1 fills the bar and stops there.
+// (accent), whose first part, `extra`, is green. All are fractions of the whole
+// bar and are clamped to 0..1, so a value above 1 fills the bar and stops there.
 export component Gauge inherits Rectangle {
     in property <float> used; // fraction in use, accent fill
-    in property <float> extra; // part of `used` painted paler, at its end
+    in property <float> extra; // part of `used` painted green, at its start
     in property <float> allowed; // fraction allowed, light fill
     in property <bool> allowed-warning; // paints allowed in the warning color
     min-width: 60px;
@@ -615,7 +615,8 @@ export component Gauge inherits Rectangle {
 
     Rectangle {
         x: 0;
-        width: parent.width * clamp(root.allowed, 0, 1);
+        // The limits don't cover `extra`: what they still allow starts after it.
+        width: parent.width * clamp(root.allowed > 0 ? root.allowed + root.extra : 0, 0, 1);
         border-radius: 3px;
         background: root.allowed-warning ? Theme.warning.transparentize(0.5) : Theme.accent.transparentize(0.7);
         animate width { duration: 500ms; easing: ease-out; }
@@ -624,14 +625,14 @@ export component Gauge inherits Rectangle {
         x: 0;
         width: parent.width * clamp(root.used, 0, 1);
         border-radius: 3px;
-        background: root.extra > 0 ? Theme.accent.mix(Theme.track, 0.6) : Theme.accent;
+        background: Theme.accent;
         animate width { duration: 500ms; easing: ease-out; }
     }
     if root.extra > 0: Rectangle {
         x: 0;
-        width: parent.width * clamp(root.used - root.extra, 0, 1);
+        width: parent.width * clamp(min(root.extra, root.used), 0, 1);
         border-radius: 3px;
-        background: Theme.accent;
+        background: Theme.success;
         animate width { duration: 500ms; easing: ease-out; }
     }
 }

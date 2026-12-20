@@ -19,6 +19,9 @@
 //!    never the focus (only `bring_to_front`, which is not part of the view,
 //!    takes it, to start the macro).
 //!
+//! The agent also uses these messages by itself, to click Revolution's Start
+//! button when its key doesn't get through (`click_start`).
+//!
 //! Revolution opens more than its main window: dialogs (AI Studio's Import),
 //! Explorer folders (AI Studio's Folder), and in a browser its account's
 //! sign-in and its links. The agent lists them all
@@ -64,7 +67,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, INPUT, INPUT_MOUSE, IsWindowEnabled, MAPVK_VK_TO_VSC, MapVirtualKeyW,
@@ -74,14 +77,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
     EnumChildWindows, EnumWindows, GCL_STYLE, GWL_EXSTYLE, GetClassLongPtrW, GetClassNameW,
     GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowPlacement,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, IsIconic, IsWindow,
-    IsWindowVisible, PW_RENDERFULLCONTENT, PostMessageW, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
-    WINDOWPLACEMENT, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST,
+    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, PW_RENDERFULLCONTENT, PostMessageW,
+    SM_CXDOUBLECLK, SM_CYDOUBLECLK, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetForegroundWindow, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WM_CHAR, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::core::BOOL;
 
@@ -111,6 +114,8 @@ const QUEUE_LIMIT: u64 = 64 * 1024;
 /// Window class of the web view inside Revolution's windows, which gets the
 /// mouse and keyboard messages.
 const WEB_VIEW: &str = "Chrome_RenderWidgetHostHWND";
+/// How the title of Revolution's main window starts.
+const MAIN_TITLE: &str = "Revolution Macro";
 /// The only keys the agent presses (virtual key codes): Backspace, Tab,
 /// Enter, Escape, Page Up, Page Down, End, Home, the arrows, Insert, Delete.
 /// Never a function key: F1 to F3 start, pause and stop the macro.
@@ -521,6 +526,90 @@ pub fn bring_to_front() -> bool {
     }
     wait_until(in_front);
     in_front()
+}
+
+/// click_start clicks the Start button in Revolution's main window, with
+/// the messages the view uses for your own clicks, and reports whether there
+/// was a window to click. It needs neither the focus nor the keyboard:
+/// when a program with more rights than the agent is in front (an antivirus,
+/// an admin prompt), Windows drops the keys `hotkey.rs` sends without saying
+/// so and refuses to bring Revolution back in front, but Revolution still
+/// gets these messages.
+///
+/// The button has a fixed place, so nothing tells it was really there: the
+/// agent checks Revolution's log. While the macro runs the button is
+/// disabled, and a click does nothing.
+pub fn click_start() -> bool {
+    // Positions in real pixels, as for the view; only for this call.
+    // SAFETY: plain call for this thread only.
+    let before =
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // By title: AI Studio and the dialogs are Revolution's too.
+    let clicked = find_windows()
+        .into_iter()
+        .find(|(_, title)| title.starts_with(MAIN_TITLE))
+        .is_some_and(|(window, _)| click_start_in(window));
+    // SAFETY: as above, with the context the thread had.
+    unsafe { SetThreadDpiAwarenessContext(before) };
+    clicked
+}
+
+/// click_start_in is `click_start` in `window`, once positions are in real
+/// pixels. A minimized window can't be clicked: `bring_to_front`, called
+/// before, restores it.
+///
+/// A window covered by others loses its web view until it shows again, so
+/// this one goes above them for the click, still without the focus.
+fn click_start_in(window: HWND) -> bool {
+    // SAFETY: plain calls on a window handle; failures change nothing.
+    let (minimized, on_top) = unsafe {
+        let style = GetWindowLongW(window, GWL_EXSTYLE) as u32;
+        (
+            IsIconic(window).as_bool(),
+            style & WS_EX_TOPMOST.0 != 0, // Revolution's own "on top" setting
+        )
+    };
+    if minimized {
+        return false;
+    }
+    let place = |after: HWND| {
+        let quiet = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        // SAFETY: plain call on a window handle; a refusal changes nothing.
+        let _ = unsafe { SetWindowPos(window, Some(after), 0, 0, 0, 0, quiet) };
+    };
+    place(HWND_TOPMOST);
+    wait_until(|| find_child(window, WEB_VIEW).is_some());
+    let target = Target::of(window).filter(|target| target.web_view.is_some());
+    if let Some(target) = &target {
+        // SAFETY: plain call on a window handle; 0 for a window just closed.
+        let dpi = unsafe { GetDpiForWindow(window) };
+        let (x, y) = start_button(target.client.3 - target.client.1, dpi);
+        let button = Button::Left;
+        let mut view = View::default();
+        for input in [
+            Input::Move { x, y },
+            Input::Down { button, x, y },
+            Input::Up { button, x, y },
+            Input::Leave,
+        ] {
+            view.apply(target, now_ms(), input);
+            // Long enough for the page to see the pointer, then the press.
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+    if !on_top {
+        place(HWND_NOTOPMOST);
+    }
+    target.is_some()
+}
+
+/// start_button returns the middle of Revolution's Start button in picture
+/// pixels, for a client area `height` pixels high on a screen of `dpi`. The
+/// button is at the bottom left: 6 to 111 pixels from the left and 6 to 32
+/// from the bottom at 96 dpi (seen in 0.9d).
+fn start_button(height: i32, dpi: u32) -> (i32, i32) {
+    let scale = |pixels: i32| pixels * dpi.max(96) as i32 / 96;
+    (scale(58), height - scale(19))
 }
 
 /// serve is the agent's view thread: it never returns. While Queenbee
@@ -1477,6 +1566,94 @@ mod tests {
         send_to(&path, 1, &big).unwrap();
         send_to(&path, 2, &[Input::Leave]).unwrap();
         assert_eq!(take_from(&path), vec![(2, Input::Leave)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Start button of a 596 x 392 window is where it was seen at 100 %,
+    /// and follows the bottom of the window and the screen's scale.
+    #[test]
+    fn start_button_follows_the_window() {
+        assert_eq!(start_button(392, 96), (58, 373));
+        assert_eq!(start_button(500, 96), (58, 481));
+        assert_eq!(start_button(588, 144), (87, 560));
+    }
+
+    /// Clicks the Start button of a page laid out as Revolution's, shown by
+    /// Edge (the engine of Revolution's window) outside the screen: the page
+    /// must get the click although its window never has the focus. Opens an
+    /// Edge window for a few seconds.
+    /// `cargo test clicks_start_without -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn clicks_start_without_the_focus() {
+        use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+        use windows::core::{HSTRING, PCWSTR};
+        // SAFETY: plain call for this thread only.
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let dir = std::env::temp_dir().join("queenbee-test-click");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = dir.join("page.html");
+        std::fs::write(
+            &page,
+            "<title>queenbee-test-idle</title><button style='position:fixed;left:6px;bottom:6px;\
+             width:105px;height:26px' onclick=\"document.title='queenbee-test-started'\">Start</button>",
+        )
+        .unwrap();
+        let mut edge = std::process::Command::new(
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        )
+        .arg(format!("--user-data-dir={}", dir.join("profile").display()))
+        .args([
+            "--no-first-run",
+            "--window-position=-3000,0",
+            "--window-size=620,440",
+            // Outside the screen, the page would count as covered.
+            "--disable-features=CalculateNativeWinOcclusion",
+        ])
+        .arg(format!("--app={}", page.display()))
+        .spawn()
+        .unwrap();
+        let find = |title: &str| {
+            let end = Instant::now() + Duration::from_secs(15);
+            loop {
+                // SAFETY: plain call with a valid string.
+                let found = unsafe { FindWindowW(PCWSTR::null(), &HSTRING::from(title)) };
+                match found {
+                    Ok(window) => return Some(window),
+                    Err(_) if Instant::now() > end => return None,
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        };
+        let window = find("queenbee-test-idle");
+        // Edge keeps its window disabled while it starts, and the page comes
+        // last: as the agent does, click again until it started.
+        let end = Instant::now() + Duration::from_secs(20);
+        let is_started = || {
+            let title = HSTRING::from("queenbee-test-started");
+            // SAFETY: plain call with a valid string.
+            unsafe { FindWindowW(PCWSTR::null(), &title) }.is_ok()
+        };
+        let mut clicks = 0;
+        while !is_started() && Instant::now() < end {
+            // Looked for again each time, as `click_start` does.
+            // SAFETY: plain call with a valid string.
+            let now =
+                unsafe { FindWindowW(PCWSTR::null(), &HSTRING::from("queenbee-test-idle")) }.ok();
+            clicks += u32::from(now.is_some_and(click_start_in));
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let started = is_started();
+        // SAFETY: plain call.
+        let front = unsafe { GetForegroundWindow() };
+        let _ = edge.kill();
+        let _ = edge.wait();
+        println!("window {window:?}, in front {front:?}, clicks {clicks}, started {started}");
+        assert!(started);
+        // Edge sometimes takes the focus as it opens: run it again then.
+        assert_ne!(Some(front), window, "it had the focus: proves nothing");
+        std::thread::sleep(Duration::from_millis(500));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

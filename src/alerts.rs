@@ -1,7 +1,7 @@
 //! alerts.rs tells you when a session needs you: it watches each session's
 //! state as `app.rs` polls it, decides which changes deserve an alert, and
 //! sends them as Windows notifications and, if set, to a Discord webhook.
-//! Settings > Alerts turns each kind of alert on or off (`Kind`).
+//! Automation > Alerts turns each kind of alert on or off (`Kind`).
 //!
 //! The hard part is telling a problem from something you asked for. A
 //! session you stop closes too, and a macro you pause stops too. So
@@ -29,7 +29,7 @@ use crate::live;
 /// enough for a sign-out or a macro restart to finish.
 const QUIET: Duration = Duration::from_secs(90);
 
-/// Kind is one kind of alert, as listed in Settings > Alerts in this order.
+/// Kind is one kind of alert, as listed in Automation > Alerts in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     SessionClosed,      // the session turned off by itself
@@ -45,7 +45,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// ALL lists every kind in the order Settings > Alerts shows them.
+    /// ALL lists every kind in the order Automation > Alerts shows them.
     pub const ALL: [Kind; 10] = [
         Kind::SessionClosed,
         Kind::WindowLost,
@@ -75,7 +75,7 @@ impl Kind {
         }
     }
 
-    /// title is the kind's name in Settings > Alerts and in the notification.
+    /// title is the kind's name in Automation > Alerts and in the notification.
     pub fn title(self) -> &'static str {
         match self {
             Kind::SessionClosed => "Session closed",
@@ -91,7 +91,7 @@ impl Kind {
         }
     }
 
-    /// description says when the kind alerts, for Settings > Alerts.
+    /// description says when the kind alerts, for Automation > Alerts.
     pub fn description(self) -> &'static str {
         match self {
             Kind::SessionClosed => "A session turned off without you stopping it",
@@ -200,8 +200,8 @@ impl Kind {
     }
 }
 
-/// Fix is what Queenbee does about a problem an alert reports, when Settings >
-/// Alerts says to (`Kind::fixes`).
+/// Fix is what Queenbee does about a problem an alert reports, when Automation
+/// > Alerts says to (`Kind::fixes`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fix {
     StartSession,  // open the session again, macro included

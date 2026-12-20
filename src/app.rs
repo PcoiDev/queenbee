@@ -7,25 +7,25 @@
 //!
 //! Layout (a fixed-size window):
 //! ```text
-//! ┌ Hive · Macro · Settings ──────────────────────── New bee ┐
+//! ┌ Sessions · Automation · Settings ────────── New session ┐
 //! │ page of the selected tab                              │
-//! │   Macro page: sections on the left, bee picker right  │
 //! ├───────────────────────────────────────────────────────┤
 //! │ ▶ Start all  ⏸ Pause all  ■ Stop all   2 of 3 │
 //! └───────────────────────────────────────────────────────┘
 //! ```
-//! - Hive: running bees and memory at a glance, then every bee with an
+//! - Sessions (`Page::Hive`): running bees and memory at a glance, then every bee with an
 //!   on/off switch; click one to open its settings right under it (saved
 //!   as you change them), in four sections: Account, Session, Macro (the
 //!   bee's Revolution Macro window, used from here) and Live (a picture of
 //!   the bee's screen);
-//! - Macro: the selected bee's Revolution presets and the copy window;
-//! - Settings: General (theme, opening at Windows startup, closing), Alerts
-//!   (which alerts, and where), Discord (the webhook and the account its
-//!   messages mention), Reminders, Schedule (when the sessions start
-//!   and stop, and the PC shuts down), Remote Desktop (RDPWrapKit, the
-//!   Remote Desktop warning, session windows), Folders (where
-//!   RevolutionMacro.exe is, and the shared folders).
+//! - Automation: what Queenbee does by itself. Alerts (which alerts, and
+//!   where), Reminders, Schedule (when the sessions start and stop, and the
+//!   PC shuts down), Discord (the webhook and the account its messages
+//!   mention);
+//! - Settings (`Page::System`): General (version, theme, closing), Startup
+//!   (opening at Windows startup), Remote Desktop (RDPWrapKit, the Remote
+//!   Desktop warning, session windows), Folders (where RevolutionMacro.exe
+//!   is, and the shared folders).
 //!
 //! Everything here runs on the window's thread, so a slow job would freeze
 //! the window. Admin tasks (with their UAC prompt), copying a bee's macro
@@ -127,6 +127,8 @@ fn key(user: &str) -> String {
 enum Page {
     /// The sessions ("bees" in the code), their switches and their settings.
     Hive,
+    /// What Queenbee does by itself: alerts, reminders, schedule, Discord.
+    Automation,
     /// Queenbee's own settings, macro locations, Remote Desktop, folders.
     System,
 }
@@ -134,7 +136,7 @@ enum Page {
 impl Page {
     /// Every tab, in tab order: the window's `show` click and its `page`
     /// property use the position in this array.
-    const ALL: [Page; 2] = [Page::Hive, Page::System];
+    const ALL: [Page; 3] = [Page::Hive, Page::Automation, Page::System];
 
     /// Returns the page's position in `ALL`, which is also its tab's index
     /// in the window.
@@ -148,6 +150,7 @@ impl Page {
     fn label(self) -> &'static str {
         match self {
             Page::Hive => "Sessions",
+            Page::Automation => "Automation",
             Page::System => "Settings",
         }
     }
@@ -322,7 +325,7 @@ pub struct QueenbeeApp {
     /// A session asked to show in its own window (`viewer`) before its
     /// mstsc window existed: the bee, how, and when it was asked.
     pending_viewer: Option<(String, Show, Instant)>,
-    /// The reminder whose card is open in Settings > Reminders, if any.
+    /// The reminder whose card is open in Automation > Reminders, if any.
     editing_reminder: Option<usize>,
     /// When Ctrl+Alt+F was last handled (`viewer_key`).
     viewer_key_at: Option<Instant>,
@@ -1068,7 +1071,7 @@ impl QueenbeeApp {
     }
 
     /// Handles an alert about `user`'s session that `watcher` raised: when
-    /// its kind is on and Settings > Alerts says to fix it, does the fix
+    /// its kind is on and Automation > Alerts says to fix it, does the fix
     /// (`apply_fix`) and says so in the alert, at most `MAX_FIXES` times an
     /// hour per session; then sends the alert. A disconnected Roblox's alert
     /// also gives the reason Roblox wrote.
@@ -1131,7 +1134,7 @@ impl QueenbeeApp {
         self.last_poll = None;
     }
 
-    /// Sends one alert where Settings > Alerts says, if its kind is on: a
+    /// Sends one alert where Automation > Alerts says, if its kind is on: a
     /// Windows notification and the Discord webhook. Nothing waits: the
     /// webhook is posted on its own thread.
     fn alert(&mut self, kind: Kind, text: &str) {
@@ -1215,7 +1218,7 @@ impl QueenbeeApp {
         }
     }
 
-    /// Rings the reminders of Settings > Reminders whose time came since the
+    /// Rings the reminders of Automation > Reminders whose time came since the
     /// previous tick (see `reminders::rings`), where each one says: a
     /// Windows notification, a Discord message or both. Discord needs its
     /// webhook. The first tick only notes the time.
@@ -3574,9 +3577,9 @@ impl QueenbeeApp {
             "new-bee" => Action::NewBee,
             "browse-revolution" => Action::BrowseRevolution,
             "choose-macro" => {
-                // Section 6 of Settings is "Folders", where RevolutionMacro.exe
+                // Section 3 of Settings is "Folders", where RevolutionMacro.exe
                 // is chosen (see `ui/app.slint`).
-                ui.global::<App>().set_system_section(6);
+                ui.global::<App>().set_system_section(3);
                 Action::Show(Page::System)
             }
             "select" => Action::Select(user),
@@ -3713,7 +3716,7 @@ impl QueenbeeApp {
         self.handle(action);
     }
 
-    /// Handles the clicks of Settings > Alerts, Discord and Schedule, which
+    /// Handles the clicks of Automation > Alerts, Discord and Schedule, which
     /// only change settings: each saves them at once, and the window shows
     /// the saved values at the next sync. `arg` is "index:1" or "index:0"
     /// for an alert's switch, "1" or "0" for the other switches, the typed
@@ -3793,7 +3796,7 @@ impl QueenbeeApp {
         self.save_config();
     }
 
-    /// Handles the clicks of Settings > Reminders, which only change settings
+    /// Handles the clicks of Automation > Reminders, which only change settings
     /// and save them at once; the window shows the saved values at the next
     /// sync. `arg` starts with the reminder's index, then ":" and the value
     /// where there is one: "1"/"0" for the switch and the hours box, the
@@ -4218,10 +4221,6 @@ impl QueenbeeApp {
             Some(status) => (gigabytes(status.memory_used_mb), Tone::Normal),
             None => (String::new(), Tone::Secondary),
         };
-        let rdp = agent
-            .and_then(|_| self.rdp_memory.get(&key(&bee.windows_user)))
-            .filter(|mb| **mb > 0)
-            .map_or_else(String::new, |mb| format!("+ {} RDP", gigabytes(*mb)));
         BeeRow {
             user: bee.windows_user.as_str().into(),
             on: state.is_on(),
@@ -4232,7 +4231,6 @@ impl QueenbeeApp {
             detail_tone,
             memory: memory.into(),
             memory_tone,
-            rdp: rdp.into(),
             agent: agent.is_some(),
             managed: bee.managed,
         }
@@ -4345,8 +4343,9 @@ impl QueenbeeApp {
         let total = self.total_ram_mb.max(1) as f32;
         g.set_stat_running(format!("{running} of {}", bees.len()).into());
         g.set_stat_used(gigabytes(used_mb).into());
+        g.set_stat_macros(format!("Macros {}", gigabytes(macros_mb)).into());
         g.set_stat_rdp(if rdp_mb > 0 {
-            format!("{} of it for RDP", gigabytes(rdp_mb)).into()
+            format!("RDP {}", gigabytes(rdp_mb)).into()
         } else {
             SharedString::new()
         });
@@ -4738,13 +4737,13 @@ struct Models {
     sources: Rc<VecModel<SharedString>>,   // places to copy from
     copy_presets: Rc<VecModel<PresetRow>>, // presets of the source
     targets: Rc<VecModel<CopyTarget>>,     // places to copy to, ticked or not
-    // Settings > Alerts and Settings > Schedule: every kind of alert with its
+    // Automation > Alerts and Automation > Schedule: every kind of alert with its
     // switch (`alerts`), the days the schedule runs (`days`), and every
     // session ticked if it follows the schedule (`schedule_bees`).
     alerts: Rc<VecModel<AlertRow>>, // kinds of alerts, on or off, fixed or not
     days: Rc<VecModel<bool>>,       // days of the schedule, Monday first
     schedule_bees: Rc<VecModel<CopyTarget>>, // sessions, ticked if they follow it
-    reminders: Rc<VecModel<ReminderRow>>,    // Settings > Reminders, in their order
+    reminders: Rc<VecModel<ReminderRow>>,    // Automation > Reminders, in their order
 }
 
 impl Models {
@@ -5030,8 +5029,11 @@ pub fn run(startup_launch: bool, updated: bool) -> Result<(), slint::PlatformErr
             app.set_status(format!("Updated to Queenbee {}.", update::VERSION), false);
         }
         // The icon's window now, so a second Queenbee finds this one. A
-        // debug preview drawn off-screen puts no icon next to the clock.
-        let preview = cfg!(debug_assertions) && std::env::var_os("QUEENBEE_SNAPSHOT").is_some();
+        // debug preview (see `main`) puts no icon next to the clock.
+        let preview = cfg!(debug_assertions)
+            && ["QUEENBEE_SNAPSHOT", "QUEENBEE_DEMO"]
+                .iter()
+                .any(|name| std::env::var_os(name).is_some());
         if !preview {
             app.notifier.open();
             let shown = !app.config.general.quit_on_close;
@@ -5041,8 +5043,8 @@ pub fn run(startup_launch: bool, updated: bool) -> Result<(), slint::PlatformErr
     let models = Rc::new(Models::new(&ui));
     let g = ui.global::<App>();
 
-    // Debug builds: `QUEENBEE_PAGE=macro` opens on that tab (`hive:2`: the
-    // first bee's settings open on their third section), `new` on the New
+    // Debug builds: `QUEENBEE_PAGE=settings:1` opens that tab on its second
+    // section (`sessions:2`: the first bee's settings, third section), `new` on the New
     // bee dialog, `warn` on the freeze warning, `copy` on the copy window
     // (for previews).
     #[cfg(debug_assertions)]
@@ -5059,6 +5061,7 @@ pub fn run(startup_launch: bool, updated: bool) -> Result<(), slint::PlatformErr
                 g.set_bee_section(section);
                 g.set_hive_open(true);
             }
+            Page::Automation => g.set_automation_section(section),
             Page::System => g.set_system_section(section),
             _ => {}
         }
