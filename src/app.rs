@@ -304,6 +304,19 @@ pub struct QueenbeeApp {
     /// When Queenbee fixed each session lately (`on_alert`), by account name
     /// in lowercase, to stop after `MAX_FIXES` an hour.
     fixes_done: HashMap<String, Vec<Instant>>,
+    /// Sessions Queenbee fixed, by account name in lowercase, and when:
+    /// `check_fixes` looks `FIX_CHECK` later whether they are back.
+    fixing: HashMap<String, Instant>,
+    /// The mstsc process showing each connected session, by account name in
+    /// lowercase, also the ones opened before Queenbee restarted. How it
+    /// ended tells a window you closed from one that broke.
+    window_processes: HashMap<String, rdp::WindowProcess>,
+    /// Sessions that lost their window and have none yet, by account name
+    /// in lowercase (`watch_windows`).
+    lost_windows: HashMap<String, LostWindow>,
+    /// Sessions that ended while their mstsc process stayed, by account
+    /// name in lowercase, and when (`drop_leftover_windows`).
+    ended: HashMap<String, Instant>,
     /// When `run_schedule` last looked at the clock; `None` before the
     /// first tick.
     schedule_checked: Option<Moment>,
@@ -371,6 +384,39 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(15 * 60);
 /// (`on_alert`). A problem that comes back faster isn't one a restart
 /// fixes: the alert then asks for you instead of restarting in a loop.
 const MAX_FIXES: usize = 3;
+
+/// How long after a fix `check_fixes` looks at the session again: longer
+/// than a slow sign-in, and than the watcher's quiet time.
+const FIX_CHECK: Duration = Duration::from_secs(120);
+
+/// How long mstsc gets to exit after its session was disconnected. One you
+/// closed exits at once; one that lost its connection stays, to reconnect
+/// or to show its error.
+const WINDOW_EXIT_WAIT: Duration = Duration::from_secs(6);
+
+/// How long a session must be gone before the mstsc process it left is
+/// closed: Windows can leave a session out of its list for a moment.
+const ENDED_WAIT: Duration = Duration::from_secs(10);
+
+/// LostWindow is a session whose Remote Desktop window went away.
+struct LostWindow {
+    since: Instant,
+    judged: bool, // `closed_by_you` answered, and it wasn't you
+}
+
+/// closed_by_you tells whether a session's window went away because you
+/// closed it, from its mstsc process and how long ago the session was
+/// disconnected. `None` means it is too early to say. An mstsc still there,
+/// or ended by a crash, lost the session by itself. One nobody could follow
+/// (`process` is `None`) counts as closed by you.
+fn closed_by_you(process: Option<rdp::ProcessState>, since: Duration) -> Option<bool> {
+    match process {
+        Some(rdp::ProcessState::Running) if since < WINDOW_EXIT_WAIT => None,
+        Some(rdp::ProcessState::Running) => Some(false),
+        Some(rdp::ProcessState::Exited(code)) => Some(!rdp::is_crash(code)),
+        None => Some(true),
+    }
+}
 
 /// Shortest time between two sessions opened by the queue
 /// (`run_start_queue`), so the PC gets over one sign-in before the next.
@@ -789,6 +835,10 @@ impl QueenbeeApp {
             editing_reminder: None,
             viewer_key_at: None,
             fixes_done: HashMap::new(),
+            fixing: HashMap::new(),
+            window_processes: HashMap::new(),
+            lost_windows: HashMap::new(),
+            ended: HashMap::new(),
             shutdown_since: None,
             startup_launch: false,
             startup_on: startup::is_on(),
@@ -926,7 +976,8 @@ impl QueenbeeApp {
         for user in late {
             self.stop(&user);
         }
-        self.stop_closed_windows(&before);
+        self.drop_leftover_windows(&before);
+        self.watch_windows(&before);
         // Minimized session windows stay out of the taskbar. Windows may put
         // a button back (Explorer restarting…), so this runs at every poll.
         if !self.config.general.session_windows_in_taskbar {
@@ -961,6 +1012,7 @@ impl QueenbeeApp {
             self.fake_states();
         }
         self.watch_alerts();
+        self.check_fixes();
     }
 
     /// Measures `rdp_memory`. The agent can't: it has no right to look at the
@@ -998,38 +1050,140 @@ impl QueenbeeApp {
         }
     }
 
-    /// Stops the sessions whose window you closed: a session that was
-    /// connected at the previous poll (`before`) and is now disconnected,
-    /// without Queenbee asking, lost its Remote Desktop window, which only
-    /// happens when it is closed. Left alone it would stay open as "No
-    /// window", its macro blind. Runs before the alerts see the poll, so
-    /// the stop (kept quiet by `stop`) raises no "window lost" alert.
-    /// Settings > General > "Closing a session's window stops it" turns it
-    /// off, for the old behavior: the session waits, and the alert's fix
-    /// may open its window again.
-    fn stop_closed_windows(&mut self, before: &HashMap<String, Session>) {
-        if self.config.general.keep_session_on_window_close {
-            return;
+    /// Closes the mstsc process a session left behind when it ended by
+    /// itself: it stays to show an error, and the session would read as
+    /// Opening for good, with no alert and nothing able to start it again.
+    /// Once closed, the session is Off and the alert's fix reopens it.
+    fn drop_leftover_windows(&mut self, before: &HashMap<String, Session>) {
+        for user in before.keys() {
+            if !self.sessions.contains_key(user) && self.mstsc_windows.contains_key(user) {
+                self.ended.entry(user.clone()).or_insert_with(Instant::now);
+            }
         }
-        let closed: Vec<String> = self
+        let (sessions, windows) = (&self.sessions, &self.mstsc_windows);
+        self.ended
+            .retain(|user, _| !sessions.contains_key(user) && windows.contains_key(user));
+        let over: Vec<String> = self
+            .ended
+            .iter()
+            .filter(|(_, at)| at.elapsed() >= ENDED_WAIT)
+            .map(|(user, _)| user.clone())
+            .collect();
+        for user in over {
+            self.ended.remove(&user);
+            self.drop_window(&user);
+        }
+    }
+
+    /// Ends the mstsc process of `user` (lowercase), if one is left, so
+    /// `open_window` opens a new one.
+    fn drop_window(&mut self, user: &str) {
+        self.lost_windows.remove(user);
+        if let Some(process) = self.window_processes.remove(user) {
+            process.end();
+        }
+        if let Some(mut child) = self.mstsc_windows.remove(user) {
+            let _ = child.kill();
+        }
+    }
+
+    /// Follows the sessions that lose their window: connected at the
+    /// previous poll (`before`), disconnected now, without Queenbee asking.
+    ///
+    /// When you closed the window (`closed_by_you`), the session is stopped:
+    /// left alone it would stay open as "No window", its macro blind.
+    /// Settings > General > "Closing a session's window stops it" turns that
+    /// off. When mstsc crashed or lost its connection, the session is kept,
+    /// and the "Session window lost" alert opens its window again.
+    fn watch_windows(&mut self, before: &HashMap<String, Session>) {
+        let bees: Vec<(String, Ipv4Addr)> = self
             .config
             .bees
             .iter()
-            .map(|bee| bee.windows_user.clone())
-            .filter(|user| {
-                let user = key(user);
-                before.get(&user).map(|s| s.state) == Some(SessionState::Connected)
-                    && self.sessions.get(&user).map(|s| s.state)
-                        == Some(SessionState::Disconnected)
-                    && !self.stopping.contains_key(&user)
-            })
+            .map(|bee| (bee.windows_user.clone(), bee.host))
             .collect();
-        for user in closed {
-            self.stop(&user);
-            self.set_status(
-                format!("{user}: its window was closed, so its session is closing."),
-                false,
-            );
+        for (name, host) in bees {
+            let user = key(&name);
+            let state = self.sessions.get(&user).map(|session| session.state);
+            if state == Some(SessionState::Connected) {
+                self.lost_windows.remove(&user);
+                let child = self.mstsc_windows.get(&user).map(Child::id);
+                if let Some(pid) = child.or_else(|| rdp::viewer_pid(None, host))
+                    && self.window_processes.get(&user).map(|p| p.pid) != Some(pid)
+                    && let Some(process) = rdp::WindowProcess::open(pid)
+                {
+                    self.window_processes.insert(user, process);
+                }
+                continue;
+            }
+            if state.is_none() || self.stopping.contains_key(&user) {
+                self.lost_windows.remove(&user);
+                self.window_processes.remove(&user);
+                continue;
+            }
+            if before.get(&user).map(|s| s.state) == Some(SessionState::Connected) {
+                self.lost_windows.insert(
+                    user.clone(),
+                    LostWindow {
+                        since: Instant::now(),
+                        judged: false,
+                    },
+                );
+            }
+            let process = self.window_processes.get(&user).map(|p| p.state());
+            let Some(lost) = self.lost_windows.get_mut(&user).filter(|l| !l.judged) else {
+                continue;
+            };
+            let Some(yours) = closed_by_you(process, lost.since.elapsed()) else {
+                continue;
+            };
+            lost.judged = true;
+            if yours && !self.config.general.keep_session_on_window_close {
+                self.stop(&name);
+                self.set_status(
+                    format!("{name}: its window was closed, so its session is closing."),
+                    false,
+                );
+            }
+        }
+    }
+
+    /// Looks again at each session Queenbee fixed, `FIX_CHECK` after: one
+    /// still off or without a window raises its alert again, which fixes it
+    /// again, within `MAX_FIXES`. The watcher can't see it: the session was
+    /// quiet during the fix, so a fix that failed looked like nothing.
+    fn check_fixes(&mut self) {
+        let due: Vec<String> = self
+            .fixing
+            .iter()
+            .filter(|(_, at)| at.elapsed() >= FIX_CHECK)
+            .map(|(user, _)| user.clone())
+            .collect();
+        for user in due {
+            // Its turn hasn't come: the time counts from its start.
+            if self.queued(&user) || self.being_prepared(&user) {
+                self.fixing.insert(user, Instant::now());
+                continue;
+            }
+            self.fixing.remove(&user);
+            let Some(bee) = self.bee(&user).cloned() else {
+                continue;
+            };
+            let name = bee.windows_user.clone();
+            let (kind, text) = match self.state(&bee) {
+                BeeState::Off | BeeState::Opening => (
+                    Kind::SessionClosed,
+                    format!("{name}: its session didn't open again."),
+                ),
+                BeeState::NoWindow => (
+                    Kind::WindowLost,
+                    format!("{name}: its Remote Desktop window didn't open again."),
+                ),
+                _ => continue,
+            };
+            self.watcher.expect(&name);
+            self.drop_window(&user);
+            self.on_alert(kind, text, &name);
         }
     }
 
@@ -1049,7 +1203,8 @@ impl QueenbeeApp {
                 let fresh = self.agent_status(&bee.windows_user);
                 let snapshot = alerts::Snapshot {
                     on: self.state(bee).is_on(),
-                    session_open: session.is_some(),
+                    // One being stopped loses its window on the way.
+                    session_open: session.is_some() && !self.stopping.contains_key(&user),
                     connected: session == Some(SessionState::Connected),
                     has_status: status.is_some(),
                     answering: fresh.is_some(),
@@ -1115,12 +1270,16 @@ impl QueenbeeApp {
             return;
         };
         self.watcher.expect(user);
+        self.fixing.insert(key(user), Instant::now());
         let command = match fix {
             Fix::StartSession => {
+                self.drop_window(&key(user));
                 self.start_soon(user, bee.start_macro);
                 return;
             }
             Fix::OpenWindow => {
+                // An mstsc that lost its connection may still be there.
+                self.drop_window(&key(user));
                 self.open_window(&bee, Show::Minimized);
                 return;
             }
@@ -2247,6 +2406,7 @@ impl QueenbeeApp {
         };
         let name = bee.windows_user.clone();
         self.watcher.expect(&name);
+        self.fixing.remove(&key(&name));
         // A session still waiting its turn just leaves the queue.
         self.start_queue.retain(|(queued, _)| *queued != key(&name));
         if let Some(preparing) = self.preparing.get_mut(&key(&name)) {
@@ -2323,6 +2483,10 @@ impl QueenbeeApp {
             return false;
         }
         let user = key(&bee.windows_user);
+        // One that lost its session shows nothing any more: replaced.
+        if self.lost_windows.get(&user).is_some_and(|lost| lost.judged) {
+            self.drop_window(&user);
+        }
         if self.mstsc_windows.contains_key(&user) {
             return true; // already open
         }
@@ -2597,6 +2761,7 @@ impl QueenbeeApp {
         };
         // Its session closing now was asked for: no alert.
         self.watcher.expect(&user);
+        self.fixing.remove(&key(&user));
         // The session ends: forget its window. It is forgotten even if
         // `kill` fails, since the bee is going away.
         if let Some(mut child) = self.mstsc_windows.remove(&key(&user)) {
@@ -5401,5 +5566,24 @@ mod preview {
     fn crc32_of_iend() {
         // Every PNG ends with this chunk and checksum.
         assert_eq!(crc32(b"IEND"), 0xAE42_6082);
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    /// only_a_window_you_closed_stops_its_session checks the three ways a
+    /// window goes away: closed, crashed, and disconnected with mstsc still
+    /// there, which is only judged once mstsc had the time to exit.
+    #[test]
+    fn only_a_window_you_closed_stops_its_session() {
+        use rdp::ProcessState::{Exited, Running};
+        let now = Duration::ZERO;
+        assert_eq!(closed_by_you(Some(Exited(0)), now), Some(true));
+        assert_eq!(closed_by_you(Some(Exited(0xC000_0005)), now), Some(false));
+        assert_eq!(closed_by_you(Some(Running), now), None);
+        assert_eq!(closed_by_you(Some(Running), WINDOW_EXIT_WAIT), Some(false));
+        assert_eq!(closed_by_you(None, now), Some(true));
     }
 }

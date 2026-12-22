@@ -614,6 +614,65 @@ pub fn viewer_pid(pid: Option<u32>, host: Ipv4Addr) -> Option<u32> {
     (owner != 0).then_some(owner)
 }
 
+/// ProcessState is where a `WindowProcess` is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessState {
+    Running,
+    Exited(u32), // with this exit code
+}
+
+/// is_crash reports whether a process that exited with `code` crashed:
+/// Windows then gives the error itself as exit code (0xC0000005…), whose
+/// highest bit is set. Ending it from the Task Manager gives 1.
+pub fn is_crash(code: u32) -> bool {
+    code & 0x8000_0000 != 0
+}
+
+/// WindowProcess keeps hold of an mstsc process, started by this Queenbee or
+/// an earlier one, to know how it ended after it is gone.
+pub struct WindowProcess {
+    pub pid: u32,
+    handle: windows::core::Owned<windows::Win32::Foundation::HANDLE>,
+}
+
+impl WindowProcess {
+    /// open takes hold of the process `pid`, or returns `None` when it is
+    /// gone or Windows refuses.
+    pub fn open(pid: u32) -> Option<Self> {
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        };
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
+        // SAFETY: the handle returned is ours alone; `Owned` closes it once.
+        let handle = unsafe { windows::core::Owned::new(OpenProcess(access, false, pid).ok()?) };
+        Some(Self { pid, handle })
+    }
+
+    /// state reads whether the process still runs, or how it ended.
+    pub fn state(&self) -> ProcessState {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+        let mut code = 0;
+        // SAFETY: plain calls on our open handle, with a valid out-pointer.
+        unsafe {
+            if WaitForSingleObject(*self.handle, 0) == WAIT_OBJECT_0
+                && GetExitCodeProcess(*self.handle, &mut code).is_ok()
+            {
+                return ProcessState::Exited(code);
+            }
+        }
+        ProcessState::Running
+    }
+
+    /// end closes the process; one already gone is left as it is.
+    pub fn end(&self) {
+        // SAFETY: plain call on our open handle.
+        let _ = unsafe {
+            windows::Win32::System::Threading::TerminateProcess(*self.handle, 1)
+        };
+    }
+}
+
 /// is_in_front reports whether the bee's session is what you are using:
 /// its mstsc window, or the session window holding it, is in front.
 pub fn is_in_front(pid: Option<u32>, host: Ipv4Addr) -> bool {
@@ -683,6 +742,26 @@ fn with_taskbar(f: impl FnOnce(&windows::Win32::UI::Shell::ITaskbarList)) {
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    /// a_window_process_tells_how_it_ended follows real processes: one that
+    /// exits with a crash's code, and one ended while it runs.
+    #[test]
+    fn a_window_process_tells_how_it_ended() {
+        let run = |line: &str| Command::new("cmd").args(["/c", line]).spawn().unwrap();
+        let mut crashed = run("ping -n 2 127.0.0.1 >nul & exit -1073741819");
+        let process = WindowProcess::open(crashed.id()).unwrap();
+        assert_eq!(process.state(), ProcessState::Running);
+        crashed.wait().unwrap();
+        assert_eq!(process.state(), ProcessState::Exited(0xC000_0005));
+        assert!(is_crash(0xC000_0005));
+
+        let mut ended = run("ping -n 3 127.0.0.1 >nul");
+        let process = WindowProcess::open(ended.id()).unwrap();
+        process.end();
+        ended.wait().unwrap();
+        assert_eq!(process.state(), ProcessState::Exited(1));
+        assert!(!is_crash(1) && !is_crash(0));
+    }
 
     /// titles_name_the_address checks real mstsc titles: opened from
     /// Queenbee's .rdp file (the account name first, as seen on a French
