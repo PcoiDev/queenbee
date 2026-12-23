@@ -45,6 +45,7 @@ export struct BeeRow {
     user: string, // Windows account, the bee's id in actions
     on: bool, // session open or opening: the switch is on
     running: bool, // its macro is running
+    stopped: bool, // Revolution is open with its macro stopped or paused
     state: string, // state label for the badge
     state-tone: Tone, // color of the badge and dot
     detail: string, // what it does now (on), or its Roblox account and macro (off)
@@ -560,7 +561,7 @@ component BeeRowView inherits Rectangle {
             horizontal-alignment: right;
         }
         HorizontalLayout {
-            width: 84px;
+            width: 104px; // "Macro stopped", the longest
             alignment: end;
             VerticalLayout {
                 alignment: center;
@@ -1069,6 +1070,13 @@ component BeeEditor inherits Rectangle {
                     glyph: "\u{E768}";
                     primary: true;
                     clicked => { App.act("start", App.sel.user); }
+                }
+                if App.sel.stopped: LinkButton {
+                    text: "Start macro";
+                    clicked => { App.act("open-macro", App.sel.user); }
+                    Tooltip {
+                        text: @markdown("Start the macro again");
+                    }
                 }
                 if App.sel.running: LinkButton {
                     text: "Pause";
@@ -2814,7 +2822,13 @@ export component AppWindow inherits Window {
                 text: "Show session window";
                 glyph: "\u{E8A7}";
                 clicked => { App.act("open-window", root.menu-bee.user); }
-            }            if root.menu-bee.on: MenuEntry {
+            }
+            if root.menu-bee.stopped: MenuEntry {
+                text: "Start the macro";
+                glyph: "\u{E768}";
+                clicked => { App.act("open-macro", root.menu-bee.user); }
+            }
+            if root.menu-bee.on && !root.menu-bee.stopped: MenuEntry {
                 text: "Pause the macro";
                 glyph: "\u{E769}";
                 enabled: root.menu-bee.running;

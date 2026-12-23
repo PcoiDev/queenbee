@@ -83,6 +83,24 @@ fn command_path(user: &str) -> PathBuf {
     bee_dir(user).join("command.txt")
 }
 
+/// Returns the path of the file whose date says when you last used the bee.
+fn in_use_path(user: &str) -> PathBuf {
+    bee_dir(user).join("in-use")
+}
+
+/// Notes that you are using the bee's session right now: its window is in
+/// front, or you clicked in the Macro view. The agent can't see that itself,
+/// and needs it to tell a macro you stopped from one that stopped on a bug.
+/// A failed write is ignored: the stop then counts as a bug.
+pub fn mark_in_use(user: &str) {
+    let _ = std::fs::write(in_use_path(user), b"1");
+}
+
+/// Returns when `mark_in_use` was last called for the bee.
+pub fn in_use_at(user: &str) -> Option<SystemTime> {
+    in_use_path(user).metadata().ok()?.modified().ok()
+}
+
 /// Returns the path of the status file the bee's agent writes.
 fn status_path(user: &str) -> PathBuf {
     bee_dir(user).join("status.toml")
@@ -768,6 +786,12 @@ pub struct AgentStatus {
     /// until it joins a game again (`robloxlog.rs`). `None` from older
     /// agents.
     pub roblox_disconnected: Option<String>,
+    /// You turned the macro off (in Revolution, or with Pause): nothing may
+    /// start it again but you. Always false from older agents.
+    pub macro_off_by_you: bool,
+    /// Revolution is open but its macro was stopped or paused, whoever did
+    /// it. Always false from older agents.
+    pub macro_stopped: bool,
 }
 
 impl AgentStatus {

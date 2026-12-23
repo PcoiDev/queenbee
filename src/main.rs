@@ -58,6 +58,7 @@ mod jobs;
 mod light;
 mod live;
 mod lowram;
+mod macrolog;
 mod macroview;
 mod rdp;
 mod rdpwrapkit;

@@ -230,19 +230,18 @@ pub fn set_roblox_fps(user: &str, fps: u32) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// latest_log returns the text of the newest log the bee's Revolution
+/// latest_log_path returns the newest log the bee's Revolution
 /// started after `since`. Revolution starts a new log file each time it
 /// starts, in `logs` next to its exe, so a log created after `since`
-/// belongs to the run opened then. Unreadable bytes are replaced, and a
-/// missing folder or file gives `None`.
+/// belongs to the run opened then. A missing folder or file gives `None`.
 ///
 /// Logs are told apart by their creation date, not their last change: the
 /// previous run, closed just before a restart, may still write its last
 /// lines (and the date Windows lists for an open file lags behind), so
 /// "changed after `since`" could pick the old log and its "Starting Macro".
 /// Only `.log` files count: Revolution also keeps a `debug` folder there.
-pub fn latest_log(user: &str, since: std::time::SystemTime) -> Option<String> {
-    let newest = std::fs::read_dir(bee_folder(user).join("logs"))
+pub fn latest_log_path(user: &str, since: std::time::SystemTime) -> Option<PathBuf> {
+    std::fs::read_dir(bee_folder(user).join("logs"))
         .ok()?
         .flatten()
         .filter(|entry| {
@@ -254,8 +253,14 @@ pub fn latest_log(user: &str, since: std::time::SystemTime) -> Option<String> {
             let born = meta.created().or_else(|_| meta.modified()).ok()?;
             (born >= since).then(|| (born, entry.path()))
         })
-        .max_by_key(|(born, _)| *born)?;
-    let bytes = std::fs::read(newest.1).ok()?;
+        .max_by_key(|(born, _)| *born)
+        .map(|(_, path)| path)
+}
+
+/// latest_log returns the text of the log `latest_log_path` finds.
+/// Unreadable bytes are replaced.
+pub fn latest_log(user: &str, since: std::time::SystemTime) -> Option<String> {
+    let bytes = std::fs::read(latest_log_path(user, since)?).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 

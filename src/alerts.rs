@@ -212,6 +212,11 @@ pub enum Fix {
 }
 
 impl Fix {
+    /// starts_macro reports whether the fix is there to have the macro run.
+    pub fn starts_macro(self) -> bool {
+        matches!(self, Fix::StartMacro | Fix::RestartMacro | Fix::RestartRoblox)
+    }
+
     /// explain says what "Fix it" does, for its info tooltip.
     pub fn explain(self) -> &'static str {
         match self {
@@ -251,6 +256,7 @@ pub struct Snapshot {
     pub macro_running: bool,  // the agent reports the macro running
     pub roblox_running: bool, // the agent reports Roblox running
     pub disconnected: bool,   // the agent reports Roblox lost the game server
+    pub off_by_you: bool,     // the agent reports you turned the macro off
     pub restarts: u32,        // crashed macros the agent restarted so far
     pub memory_used_mb: u64,  // macro + Roblox memory, in MB
     pub memory_limit_mb: u32, // their limit, in MB (0 = none)
@@ -279,20 +285,20 @@ const RULES: [Rule; 6] = [
     Rule {
         kind: Kind::MacroStopped,
         delay: Duration::from_secs(60),
-        holds: |s| s.connected && s.answering && !s.macro_running,
+        holds: |s| s.connected && s.answering && !s.macro_running && !s.off_by_you,
         began: |before, _| before.macro_running,
     },
     Rule {
         kind: Kind::RobloxClosed,
         delay: Duration::from_secs(300),
-        holds: |s| s.answering && s.macro_running && !s.roblox_running,
+        holds: |s| s.answering && s.macro_running && !s.roblox_running && !s.off_by_you,
         began: |before, _| before.roblox_running,
     },
     // Revolution may rejoin by itself: 30 s gives it the time.
     Rule {
         kind: Kind::RobloxDisconnected,
         delay: Duration::from_secs(30),
-        holds: |s| s.answering && s.roblox_running && s.disconnected,
+        holds: |s| s.answering && s.roblox_running && s.disconnected && !s.off_by_you,
         began: |_, _| true,
     },
     Rule {
@@ -1001,6 +1007,30 @@ mod tests {
             kinds(watcher.observe("bot1", lost, at(96))),
             [Kind::RobloxDisconnected]
         );
+    }
+
+    /// a_macro_you_turned_off_never_alerts stops the macro, then closes
+    /// Roblox and loses its game: none may alert, since each alert's fix
+    /// would start the macro again.
+    #[test]
+    fn a_macro_you_turned_off_never_alerts() {
+        let start = Instant::now();
+        let off = Snapshot {
+            off_by_you: true,
+            ..running()
+        };
+        let cases = [
+            Snapshot { macro_running: false, ..off },
+            Snapshot { roblox_running: false, ..off },
+            Snapshot { disconnected: true, ..off },
+        ];
+        for now_seen in cases {
+            let mut watcher = Watcher::default();
+            for (after, seen) in [(0, running()), (2, now_seen), (400, now_seen)] {
+                let alerts = watcher.observe("bot1", seen, start + Duration::from_secs(after));
+                assert!(alerts.is_empty(), "{alerts:?}");
+            }
+        }
     }
 
     /// fixes_follow_defaults_and_choices checks "Fix it": on by default for

@@ -55,7 +55,7 @@
 //! Right-click menus on the bees and on the empty part of a page.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -173,8 +173,10 @@ enum BeeState {
     Stopping,
     /// Session open, waiting for the agent.
     Starting,
-    /// Session open, macro stopped.
+    /// Session open, Revolution closed.
     Idle,
+    /// Session open, Revolution open but its macro stopped or paused.
+    MacroStopped,
     /// Session open and the agent reports the macro running.
     Running,
 }
@@ -189,6 +191,7 @@ impl BeeState {
             BeeState::Stopping => "Stopping",
             BeeState::Starting => "Starting",
             BeeState::Idle => "Idle",
+            BeeState::MacroStopped => "Macro stopped",
             BeeState::Running => "Running",
         }
     }
@@ -199,7 +202,7 @@ impl BeeState {
         match self {
             BeeState::Off | BeeState::Stopping => Tone::Secondary,
             BeeState::Opening | BeeState::Starting | BeeState::Idle => Tone::Accent,
-            BeeState::NoWindow => Tone::Warning,
+            BeeState::NoWindow | BeeState::MacroStopped => Tone::Warning,
             BeeState::Running => Tone::Success,
         }
     }
@@ -318,6 +321,9 @@ pub struct QueenbeeApp {
     /// lowercase, and when (`OTHER_STOP_WAIT`). One stopped because you
     /// closed its window doesn't count: you may close the next one too.
     last_stop: Option<(String, Instant)>,
+    /// Sessions whose macro you turned off, by account name in lowercase, as
+    /// their agents last said: nothing starts it again but you.
+    macro_off: HashSet<String>,
     /// Sessions that ended while their mstsc process stayed, by account
     /// name in lowercase, and when (`drop_leftover_windows`).
     ended: HashMap<String, Instant>,
@@ -856,6 +862,7 @@ impl QueenbeeApp {
             window_processes: HashMap::new(),
             lost_windows: HashMap::new(),
             last_stop: None,
+            macro_off: HashSet::new(),
             ended: HashMap::new(),
             shutdown_since: None,
             startup_launch: false,
@@ -1024,6 +1031,21 @@ impl QueenbeeApp {
                     .map(|status| (user, status))
             })
             .collect();
+        let mut macro_off = std::mem::take(&mut self.macro_off);
+        for bee in &self.config.bees {
+            let user = key(&bee.windows_user);
+            // Signing out stops the macro too: that isn't turning it off.
+            if self.stopping.contains_key(&user) {
+                macro_off.remove(&user);
+            } else if let Some(status) = self.agent_status(&user) {
+                if status.macro_off_by_you {
+                    macro_off.insert(user);
+                } else {
+                    macro_off.remove(&user);
+                }
+            }
+        }
+        self.macro_off = macro_off;
         self.rdp_memory = self.measure_rdp();
         self.stop_again();
         #[cfg(debug_assertions)]
@@ -1052,6 +1074,19 @@ impl QueenbeeApp {
                 Some((user, jobs::rdp_memory_mb(list, session, viewer, used)))
             })
             .collect()
+    }
+
+    /// Tells the agent of the session in front, if one is, that you are using
+    /// it: a macro stopped there meanwhile was stopped by you.
+    fn note_use(&self) {
+        for bee in &self.config.bees {
+            let user = key(&bee.windows_user);
+            if self.sessions.get(&user).map(|s| s.state) == Some(SessionState::Connected)
+                && rdp::is_in_front(self.mstsc_windows.get(&user).map(Child::id), bee.host)
+            {
+                shared::mark_in_use(&user);
+            }
+        }
     }
 
     /// Asks again the agents that took the order to sign out `STOP_AGAIN`
@@ -1246,6 +1281,7 @@ impl QueenbeeApp {
                     macro_running: fresh.is_some_and(|s| s.macro_running),
                     roblox_running: fresh.is_some_and(|s| s.roblox_running),
                     disconnected: fresh.is_some_and(|s| s.roblox_disconnected.is_some()),
+                    off_by_you: self.macro_off.contains(&user),
                     restarts: status.map_or(0, |s| s.macro_restarts),
                     memory_used_mb: fresh.map_or(0, |s| s.memory_used_mb),
                     memory_limit_mb: fresh.map_or(0, |s| s.memory_limit_mb),
@@ -1279,6 +1315,7 @@ impl QueenbeeApp {
         if let Some(fix) = kind.fix()
             && kind.enabled(settings)
             && kind.fixes(settings)
+            && !(fix.starts_macro() && self.macro_off.contains(&key(user)))
         {
             let done = self.fixes_done.entry(key(user)).or_default();
             done.retain(|at| at.elapsed() < Duration::from_secs(60 * 60));
@@ -1309,7 +1346,8 @@ impl QueenbeeApp {
         let command = match fix {
             Fix::StartSession => {
                 self.drop_window(&key(user));
-                self.start_soon(user, bee.start_macro);
+                let with_macro = bee.start_macro && !self.macro_off.contains(&key(user));
+                self.start_soon(user, with_macro);
                 return;
             }
             Fix::OpenWindow => {
@@ -1383,13 +1421,18 @@ impl QueenbeeApp {
     /// Starts every session that isn't running, each with its macro if its
     /// settings say so: Start all, without the freeze warning (`handle`
     /// shows it first for a click). Sessions to open wait in the queue.
-    fn start_all(&mut self) {
+    /// Unless it is `by_you`, a macro you turned off stays off.
+    fn start_all(&mut self, by_you: bool) {
         let users: Vec<(String, bool)> = self
             .config
             .bees
             .iter()
             .filter(|bee| self.state(bee) != BeeState::Running)
-            .map(|bee| (bee.windows_user.clone(), bee.start_macro))
+            .map(|bee| {
+                let off = !by_you && self.macro_off.contains(&key(&bee.windows_user));
+                let stopped = by_you && self.state(bee) == BeeState::MacroStopped;
+                (bee.windows_user.clone(), (bee.start_macro || stopped) && !off)
+            })
             .collect();
         for (user, with_macro) in &users {
             self.start_soon(user, *with_macro);
@@ -1408,7 +1451,7 @@ impl QueenbeeApp {
     /// opened Queenbee at sign-in), so none is shown.
     fn run_open_start(&mut self) {
         if std::mem::take(&mut self.open_start_pending) && self.config.general.start_all_on_open {
-            self.start_all();
+            self.start_all(false);
         }
     }
 
@@ -1680,7 +1723,8 @@ impl QueenbeeApp {
 
     /// Debug builds only, with `QUEENBEE_DEMO` set: pretend the bees are in
     /// various states, to see what the interface looks like
-    /// (`QUEENBEE_DEMO=idle`: sessions open, no macro running).
+    /// (`QUEENBEE_DEMO=idle`: sessions open, no macro running; `stopped`: the
+    /// macros stopped in Revolution).
     #[cfg(debug_assertions)]
     fn fake_states(&mut self) {
         let states = [
@@ -1688,7 +1732,8 @@ impl QueenbeeApp {
             (SessionState::Connected, true, 3850, "Macro running."),
             (SessionState::Disconnected, true, 1700, "Macro running."),
         ];
-        let idle = std::env::var("QUEENBEE_DEMO").is_ok_and(|demo| demo == "idle");
+        let demo = std::env::var("QUEENBEE_DEMO").unwrap_or_default();
+        let (idle, stopped) = (demo == "idle", demo == "stopped");
         for (bee, (state, running, used, message)) in self.config.bees.iter().zip(states) {
             let running = running && !idle;
             let user = key(&bee.windows_user);
@@ -1703,10 +1748,17 @@ impl QueenbeeApp {
                     roblox_running: running,
                     memory_used_mb: used,
                     memory_limit_mb: bee.memory_limit_mb,
-                    message: message.into(),
+                    message: if stopped {
+                        "You stopped the macro in Revolution: it stays stopped until you start it."
+                    } else {
+                        message
+                    }
+                    .into(),
                     revolution_window: Some(running),
                     macro_restarts: 0,
                     roblox_disconnected: None,
+                    macro_off_by_you: stopped,
+                    macro_stopped: stopped,
                 },
             );
         }
@@ -1748,6 +1800,7 @@ impl QueenbeeApp {
             Some(_) if self.stopping.contains_key(&user) => BeeState::Stopping,
             Some(SessionState::Disconnected) => BeeState::NoWindow,
             Some(SessionState::Connected) => match self.agent_status(&bee.windows_user) {
+                Some(status) if status.macro_stopped => BeeState::MacroStopped,
                 Some(status) if status.macro_running => BeeState::Running,
                 Some(_) => BeeState::Idle,
                 None => BeeState::Starting,
@@ -1918,7 +1971,10 @@ impl QueenbeeApp {
                 self.page = page;
             }
             Action::Start(user) => {
-                let with_macro = self.bee(&user).is_some_and(|bee| bee.start_macro);
+                // On a stopped macro, Start can only mean the macro.
+                let with_macro = self.bee(&user).is_some_and(|bee| {
+                    bee.start_macro || self.state(bee) == BeeState::MacroStopped
+                });
                 self.start(&user, with_macro);
             }
             Action::OpenMacro(user) => self.start(&user, true),
@@ -1939,7 +1995,7 @@ impl QueenbeeApp {
                 }
             }
             Action::Stop(user) => self.stop(&user),
-            Action::StartAll => self.start_all(),
+            Action::StartAll => self.start_all(true),
             Action::PauseAll => {
                 let users: Vec<String> = self
                     .config
@@ -2307,7 +2363,10 @@ impl QueenbeeApp {
         // would reconnect it, and freeze the PC for nothing.
         let connected = matches!(
             self.state(&bee),
-            BeeState::Starting | BeeState::Idle | BeeState::Running
+            BeeState::Starting
+                | BeeState::Idle
+                | BeeState::MacroStopped
+                | BeeState::Running
         );
         if connected || self.open_window(&bee, Show::Minimized) {
             self.set_status(format!("Starting {}…", bee.windows_user), false);
@@ -3452,6 +3511,8 @@ impl QueenbeeApp {
         }
         view.pending.push(event);
         if !matches!(event, macroview::Input::Move { .. }) {
+            // First, so the agent knows it when the click stops the macro.
+            shared::mark_in_use(&view.user);
             view.send_pending();
         }
     }
@@ -3731,6 +3792,7 @@ impl QueenbeeApp {
         self.poll_preparing();
         self.poll_task();
         self.poll_states();
+        self.note_use();
         self.startup_on = startup::is_on();
         // Awake while a session is on, unless sleep is allowed.
         let awake = !self.config.general.allow_sleep
@@ -4426,6 +4488,7 @@ impl QueenbeeApp {
             user: bee.windows_user.as_str().into(),
             on: state.is_on(),
             running: state == BeeState::Running,
+            stopped: state == BeeState::MacroStopped,
             state: state.label().into(),
             state_tone: state.tone(),
             detail: detail.into(),

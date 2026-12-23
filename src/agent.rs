@@ -47,6 +47,7 @@ use windows::core::w;
 
 use crate::handover::{self, Handover};
 use crate::jobs::{self, BeeJob, MacroJob};
+use crate::macrolog::{MacroLog, MacroState, TurnedOff};
 use crate::shared::{self, AgentCommand, AgentStatus, Plan};
 use crate::{hotkey, light, live, lowram, macroview, revolution, robloxlog};
 
@@ -136,6 +137,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             if let Some(command) = shared::take_command(&agent.user) {
                 agent.obey(command);
             }
+            agent.watch_log();
             agent.watch_crash();
             agent.watch_resume();
             agent.report();
@@ -196,6 +198,10 @@ struct Agent {
     /// The same moment as a date, taken just before the launch, to find the
     /// log that run writes (`Resume`).
     opened_at: std::time::SystemTime,
+    /// What Revolution's log says of the macro, to leave one you turned off.
+    macro_log: MacroLog,
+    /// The stop that log tells, while the macro is stopped or closed there.
+    off: Option<TurnedOff>,
     /// Last message worth showing in Queenbee; each step overwrites it and
     /// `report` sends the current one with the status.
     message: String,
@@ -228,6 +234,7 @@ struct Resume {
     loaded: Option<Instant>,           // when Revolution's log first said "Macro Loaded"
     pressed: Option<Instant>,          // when Start was last pressed
     tries: u32,                        // how many times it was pressed
+    in_place: bool,                    // already open and stopped: only Start is missing
     after_crash: bool,                 // reopened by `watch_crash` or a fix, not opened on request
 }
 
@@ -242,10 +249,26 @@ impl Resume {
             loaded: None,
             pressed: None,
             tries: 0,
+            in_place: false,
             after_crash,
         }
     }
+
+    /// Follows a macro stopped in a Revolution still open: there is nothing
+    /// to load, so Start is pressed at once.
+    fn in_place() -> Self {
+        let now = Instant::now();
+        Self {
+            loaded: Some(now.checked_sub(REVOLUTION_GRACE).unwrap_or(now)),
+            in_place: true,
+            ..Self::new(std::time::SystemTime::now(), false)
+        }
+    }
 }
+
+/// Said while the macro is off because you stopped it in Revolution.
+const STOPPED_BY_YOU: &str =
+    "You stopped the macro in Revolution: it stays stopped until you start it.";
 
 /// How long `watch_resume` waits for a restarted macro before it presses
 /// Start anyway. Revolution loads in about 10 seconds; a busy PC may take
@@ -321,6 +344,8 @@ impl Agent {
             wanted: false,
             last_start: None,
             opened_at: std::time::SystemTime::now(),
+            macro_log: MacroLog::new(std::time::SystemTime::now()),
+            off: None,
             message: "Agent started.".into(),
             roblox_install: None,
             after_install: AfterInstall::default(),
@@ -341,7 +366,17 @@ impl Agent {
         agent.macro_job = handover.macro_job.map(MacroJob::from_shared).transpose()?;
         agent.wanted = handover.wanted;
         agent.restarts = handover.restarts;
-        agent.message = if agent.macro_running() {
+        if agent.macro_running() {
+            // Opened before this agent: its log is the newest there is.
+            agent.macro_log = MacroLog::new(std::time::UNIX_EPOCH);
+            // Who stopped it was the old agent's to see.
+            if shared::read_status(&agent.user).is_some_and(|status| status.macro_off_by_you) {
+                agent.off = Some(TurnedOff::by_you_at(std::time::SystemTime::now()));
+            }
+        }
+        agent.message = if agent.off_by_you() {
+            STOPPED_BY_YOU.into()
+        } else if agent.macro_running() {
             "Macro running.".into()
         } else {
             "Queenbee's agent was updated.".into()
@@ -561,6 +596,16 @@ impl Agent {
                 if !self.macro_running() {
                     self.start_macro();
                     self.follow_start();
+                } else if self.macro_log.state() == MacroState::Paused {
+                    // Start doesn't resume a paused macro for sure: it is
+                    // opened again.
+                    self.stop_macro();
+                    self.start_macro();
+                    self.follow_restart();
+                } else if self.macro_log.turned_off() {
+                    self.wanted = true;
+                    self.message = "Starting the macro…".into();
+                    self.resume = Some(Resume::in_place());
                 }
             }
             // Both are fixes for a bee that was farming: Revolution opens
@@ -589,13 +634,16 @@ impl Agent {
             AgentCommand::ImportSettings => {
                 // Revolution writes its settings back when it runs: close it.
                 let was_running = self.wanted;
+                let turned_off = self.off_by_you();
                 self.stop_macro();
                 self.apply_revolution_settings();
                 if was_running {
                     self.start_macro();
                     // Reopened like a macro opened at startup: "Start macro
-                    // when opened" decides.
-                    self.follow_start();
+                    // when opened" decides, unless you had stopped it.
+                    if !turned_off {
+                        self.follow_start();
+                    }
                 }
             }
             AgentCommand::SignOut => {
@@ -639,6 +687,8 @@ impl Agent {
         self.resume = None;
         self.last_start = Some(Instant::now());
         self.opened_at = std::time::SystemTime::now();
+        self.macro_log = MacroLog::new(self.opened_at);
+        self.off = None;
         match self.bee_job.start_macro(&command) {
             Ok(job) => {
                 self.macro_job = Some(job);
@@ -682,6 +732,55 @@ impl Agent {
         self.macro_job.as_ref().is_some_and(MacroJob::is_running)
     }
 
+    /// Reads what Revolution's log says of the macro and follows what you did
+    /// there: a macro you closed is not wanted any more, so `watch_crash`
+    /// leaves it closed, and one started again is. One stopped or closed
+    /// while you weren't using the session is a bug's: nothing changes.
+    fn watch_log(&mut self) {
+        let before = self.macro_log.state();
+        // Before the log: what closed writes its last lines first.
+        let running = self.macro_running();
+        self.macro_log.update(&self.user);
+        let state = self.macro_log.state();
+        if !self.macro_log.turned_off() {
+            if self.off.is_some() && state == MacroState::Running {
+                self.message = "Macro running.".into();
+            }
+            self.off = None;
+            if running && state == MacroState::Running {
+                self.wanted = true;
+            }
+            return;
+        }
+        // A stop of yours stays yours; another one is judged again when more
+        // happens, like you closing a macro that had stopped on a bug.
+        if state != before && !self.off_by_you() {
+            self.off = Some(TurnedOff::new(std::time::SystemTime::now()));
+            if running {
+                self.message = "The macro stopped in Revolution.".into();
+            }
+        }
+        let known = self.off_by_you();
+        if let Some(off) = &mut self.off {
+            off.judge(shared::in_use_at(&self.user));
+        }
+        if !self.off_by_you() {
+            return;
+        }
+        if self.wanted && !running {
+            self.wanted = false;
+            self.resume = None;
+            self.message = "You closed the macro: it stays closed until you start it.".into();
+        } else if running && !known {
+            self.message = STOPPED_BY_YOU.into();
+        }
+    }
+
+    /// Reports whether you turned the macro off in Revolution.
+    fn off_by_you(&self) -> bool {
+        self.off.is_some_and(|off| off.by_you())
+    }
+
     /// Restarts the macro if it closed on its own (crash), at most once
     /// every 30 seconds, then hands it to `watch_resume` so it runs again.
     /// A macro that hits the bee's memory limit is refused memory by
@@ -690,7 +789,10 @@ impl Agent {
         let recently_started = self
             .last_start
             .is_some_and(|at| at.elapsed() < Duration::from_secs(30));
-        if self.wanted && !self.macro_running() && !recently_started {
+        let undecided = self
+            .off
+            .is_some_and(|off| off.undecided(std::time::SystemTime::now()));
+        if self.wanted && !self.macro_running() && !recently_started && !undecided {
             self.start_macro();
             if self.macro_running() {
                 self.message =
@@ -732,7 +834,14 @@ impl Agent {
             return;
         };
         let after_crash = resume.after_crash;
-        let log = revolution::latest_log(&self.user, resume.started_at);
+        let log = if resume.in_place {
+            // Its log tells the starts before the stop too: only what the
+            // macro does now counts.
+            let running = self.macro_log.state() == MacroState::Running;
+            Some(if running { "Starting Macro" } else { "" }.to_owned())
+        } else {
+            revolution::latest_log(&self.user, resume.started_at)
+        };
         let text = log.as_deref().unwrap_or_default();
         if text.contains("Macro Loaded") && resume.loaded.is_none() {
             resume.loaded = Some(Instant::now());
@@ -819,6 +928,7 @@ impl Agent {
         shared::write_status(
             &self.user,
             &AgentStatus {
+                macro_stopped: self.macro_log.turned_off() && self.macro_running(),
                 updated: shared::now_seconds(),
                 macro_running: self.macro_running(),
                 roblox_running,
@@ -830,6 +940,8 @@ impl Agent {
                 revolution_window: Some(macroview::window_open()),
                 macro_restarts: self.restarts,
                 roblox_disconnected,
+                macro_off_by_you: self.off_by_you()
+                    || (!self.wanted && !self.after_install.start_macro),
             },
         );
     }
