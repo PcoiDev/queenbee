@@ -314,6 +314,10 @@ pub struct QueenbeeApp {
     /// Sessions that lost their window and have none yet, by account name
     /// in lowercase (`watch_windows`).
     lost_windows: HashMap<String, LostWindow>,
+    /// The last session you or the schedule stopped, by account name in
+    /// lowercase, and when (`OTHER_STOP_WAIT`). One stopped because you
+    /// closed its window doesn't count: you may close the next one too.
+    last_stop: Option<(String, Instant)>,
     /// Sessions that ended while their mstsc process stayed, by account
     /// name in lowercase, and when (`drop_leftover_windows`).
     ended: HashMap<String, Instant>,
@@ -398,6 +402,11 @@ const WINDOW_EXIT_WAIT: Duration = Duration::from_secs(6);
 /// closed: Windows can leave a session out of its list for a moment.
 const ENDED_WAIT: Duration = Duration::from_secs(10);
 
+/// How long after a session was asked to stop another one losing its window
+/// counts as cut by Windows, not closed by you: a sign-out can disconnect the
+/// other sessions, whose mstsc then exits as if you had closed it.
+const OTHER_STOP_WAIT: Duration = Duration::from_secs(30);
+
 /// LostWindow is a session whose Remote Desktop window went away.
 struct LostWindow {
     since: Instant,
@@ -416,6 +425,14 @@ fn closed_by_you(process: Option<rdp::ProcessState>, since: Duration) -> Option<
         Some(rdp::ProcessState::Exited(code)) => Some(!rdp::is_crash(code)),
         None => Some(true),
     }
+}
+
+/// cut_by_other_stop reports whether `user` lost its window at `since` right
+/// after `last_stop`, the stop of another session.
+fn cut_by_other_stop(user: &str, since: Instant, last_stop: Option<&(String, Instant)>) -> bool {
+    last_stop.is_some_and(|(stopped, at)| {
+        stopped != user && since.saturating_duration_since(*at) < OTHER_STOP_WAIT
+    })
 }
 
 /// Shortest time between two sessions opened by the queue
@@ -838,6 +855,7 @@ impl QueenbeeApp {
             fixing: HashMap::new(),
             window_processes: HashMap::new(),
             lost_windows: HashMap::new(),
+            last_stop: None,
             ended: HashMap::new(),
             shutdown_since: None,
             startup_launch: false,
@@ -950,7 +968,8 @@ impl QueenbeeApp {
         }
         self.last_poll = Some(Instant::now());
         self.system_dark = system_dark();
-        let before = std::mem::replace(&mut self.sessions, sessions::list());
+        let now = sessions::list_after(&self.sessions);
+        let before = std::mem::replace(&mut self.sessions, now);
         // A stop is over once its session is gone, or given up after
         // `STOP_WAIT`. The mstsc window of a session that is gone goes with
         // it: left to close by itself, it would show the session as Opening
@@ -1094,7 +1113,9 @@ impl QueenbeeApp {
     /// left alone it would stay open as "No window", its macro blind.
     /// Settings > General > "Closing a session's window stops it" turns that
     /// off. When mstsc crashed or lost its connection, the session is kept,
-    /// and the "Session window lost" alert opens its window again.
+    /// and the "Session window lost" alert opens its window again. One cut
+    /// while another session was stopping (`OTHER_STOP_WAIT`) is kept too,
+    /// and its window opens again at once.
     fn watch_windows(&mut self, before: &HashMap<String, Session>) {
         let bees: Vec<(String, Ipv4Addr)> = self
             .config
@@ -1138,8 +1159,22 @@ impl QueenbeeApp {
                 continue;
             };
             lost.judged = true;
-            if yours && !self.config.general.keep_session_on_window_close {
+            let since = lost.since;
+            if yours && cut_by_other_stop(&user, since, self.last_stop.as_ref()) {
+                if let Some(bee) = self.bee(&name).cloned()
+                    && self.open_window(&bee, Show::Minimized)
+                {
+                    self.set_status(
+                        format!(
+                            "{name}: Windows closed its window with the other session's. Opening it again."
+                        ),
+                        false,
+                    );
+                }
+            } else if yours && !self.config.general.keep_session_on_window_close {
+                let last_stop = self.last_stop.take();
                 self.stop(&name);
+                self.last_stop = last_stop;
                 self.set_status(
                     format!("{name}: its window was closed, so its session is closing."),
                     false,
@@ -2427,6 +2462,7 @@ impl QueenbeeApp {
         };
         // Shown as Stopping from now until the session is gone.
         self.stopping.insert(key(&name), Instant::now());
+        self.last_stop = Some((key(&name), Instant::now()));
         let signing_in = !self.statuses.contains_key(&key(&name))
             && shared::pending_command(&name) != Some(AgentCommand::SignOut);
         if self.agent_status(&name).is_some() || signing_in {
@@ -5585,5 +5621,18 @@ mod window_tests {
         assert_eq!(closed_by_you(Some(Running), now), None);
         assert_eq!(closed_by_you(Some(Running), WINDOW_EXIT_WAIT), Some(false));
         assert_eq!(closed_by_you(None, now), Some(true));
+    }
+
+    /// stopping_one_session_keeps_the_others checks that a window lost right
+    /// after another session was stopped isn't taken for one you closed.
+    #[test]
+    fn stopping_one_session_keeps_the_others() {
+        let at = Instant::now();
+        let stop = ("bot1".to_owned(), at);
+        let soon = at + Duration::from_secs(3);
+        assert!(cut_by_other_stop("bot2", soon, Some(&stop)));
+        assert!(!cut_by_other_stop("bot1", soon, Some(&stop)));
+        assert!(!cut_by_other_stop("bot2", at + OTHER_STOP_WAIT, Some(&stop)));
+        assert!(!cut_by_other_stop("bot2", soon, None));
     }
 }

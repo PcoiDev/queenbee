@@ -35,6 +35,13 @@ pub struct Session {
 /// refuses to enumerate the sessions, the map is empty, the same answer as
 /// "no bee session open".
 pub fn list() -> HashMap<String, Session> {
+    list_after(&HashMap::new())
+}
+
+/// list_after is `list` for a caller that polls: what Windows refuses to say
+/// for a moment, as it can while a session signs out, is taken from
+/// `before`, so an open session never looks closed because of it.
+pub fn list_after(before: &HashMap<String, Session>) -> HashMap<String, Session> {
     let mut sessions = HashMap::new();
     let mut infos: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
     let mut count = 0u32;
@@ -51,7 +58,7 @@ pub fn list() -> HashMap<String, Session> {
         )
         .is_err()
         {
-            return sessions;
+            return before.clone();
         }
         for info in std::slice::from_raw_parts(infos, count as usize) {
             let state = if info.State == WTSActive {
@@ -85,6 +92,14 @@ pub fn list() -> HashMap<String, Session> {
                         },
                     );
                 }
+            } else if let Some((user, _)) = before.iter().find(|(_, s)| s.id == info.SessionId) {
+                sessions.insert(
+                    user.clone(),
+                    Session {
+                        id: info.SessionId,
+                        state,
+                    },
+                );
             }
         }
         WTSFreeMemory(infos.cast());

@@ -369,7 +369,12 @@ unsafe extern "system" fn procedure(
             WM_DESTROY => release(frame),
             // The mstsc window inside was destroyed: close, but not from
             // inside its destruction, which runs on mstsc's thread.
-            WM_PARENTNOTIFY if (wparam.0 & 0xFFFF) as u32 == WM_DESTROY => {
+            // Windows also says so for the windows inside mstsc's, which come
+            // and go: closing for one of them would cut the session.
+            WM_PARENTNOTIFY
+                if (wparam.0 & 0xFFFF) as u32 == WM_DESTROY
+                    && by_frame(frame).is_some_and(|h| h.session == lparam.0) =>
+            {
                 forget(frame);
                 let _ = PostMessageW(Some(frame), GONE, WPARAM(0), LPARAM(0));
             }
